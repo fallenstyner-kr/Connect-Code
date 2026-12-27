@@ -112,13 +112,18 @@ impl SmartRouter {
         }
     }
 
-    /// `chat` 요청 본문 → 라우팅(도구 수에서 `tools` 배열 길이 사용).
+    /// `chat` 요청 본문 → 라우팅(도구 수에서 `tools` 배열 길이 사용). 그림·첨부가 있으면 큰 모델이다.
     pub fn route_request(&self, request: &Value) -> Option<RoutingDecision> {
-        let prompt = request["messages"]
-            .as_array()
-            .and_then(|m| m.last())
-            .and_then(|m| m["content"].as_str())
-            .unwrap_or("");
+        let content = request["messages"].as_array().and_then(|m| m.last()).map(|m| &m["content"]);
+        let prompt = content.and_then(Value::as_str).unwrap_or("");
+        let attached = prompt.contains("[Attachment:")
+            || content.and_then(Value::as_array).is_some_and(|blocks| {
+                blocks.iter().any(|b| matches!(b["type"].as_str(), Some("image" | "image_url")))
+            });
+        if attached {
+            let largest = self.models.iter().max_by_key(|m| m.window_tokens)?;
+            return Some(RoutingDecision { model: largest.id.clone(), reason: "첨부가 있는 지시 → 큰 창 모델".into() });
+        }
         let tool_count = request["tools"].as_array().map(|t| t.len()).unwrap_or(0);
         self.route(prompt, tool_count)
     }
@@ -190,6 +195,16 @@ mod tests {
         // 빈 모델 — None.
         let empty = SmartRouter::new(vec![], 100);
         assert!(empty.route("hi", 0).is_none());
+    }
+
+    /// CTX-03: 그림·첨부가 붙은 짧은 지시는 가벼운 모델로 보내지 않는다.
+    #[test]
+    fn attachments_go_to_the_largest_model() {
+        let r = SmartRouter::default();
+        for content in [json!("look\n[Attachment: C:/x.png]"), json!([{ "type": "image_url", "image_url": { "url": "data:," } }])] {
+            let req = json!({ "messages": [ { "role": "user", "content": content } ], "tools": [] });
+            assert_eq!(r.route_request(&req).unwrap().model, "large");
+        }
     }
 
     /// 배선 검증 — 원본 규칙: 첫 선택은 커밋, 커밋이 바뀌어야 failover, 소비하면 리셋.

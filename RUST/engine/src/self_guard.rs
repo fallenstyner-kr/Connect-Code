@@ -49,9 +49,9 @@ pub(crate) fn targets_self(command: &str, pids: &[u32]) -> bool {
 }
 
 fn check(command: &str, pids: &[u32], depth: usize) -> bool {
-    let command = without_comments(command);
+    let text = shell_parse::plain(command);
     let mut tainted: Vec<String> = Vec::new();
-    for statement in statements(&command) {
+    for statement in statements(&text) {
         let segments = shell_parse::segments(statement);
         if let Some(killer) = segments.iter().find_map(kill_program) {
             if ends_everything(statement) || selects_self(statement, &segments, &killer, pids) || tainted.iter().any(|v| uses_variable(statement, v)) {
@@ -63,35 +63,10 @@ fn check(command: &str, pids: &[u32], depth: usize) -> bool {
     if depth >= MAX_DEPTH {
         return false;
     }
-    let nested = shell_parse::nested(&command);
+    let nested = shell_parse::nested(command);
     let from_code = nested.code.iter().flat_map(|code| shell_parse::shell_strings_in_code(code));
-    nested.shell.iter().cloned().chain(from_code).any(|script| check(&script, pids, depth + 1))
-}
-
-/// 따옴표 밖의 `#` 주석을 지운다 — 주석 속 따옴표가 뒤의 따옴표 짝을 어긋나게 한다.
-fn without_comments(command: &str) -> String {
-    let mut out = String::with_capacity(command.len());
-    let (mut quote, mut comment, mut previous) = (None, false, ' ');
-    for ch in command.chars() {
-        if comment {
-            if ch != '\n' {
-                continue;
-            }
-            comment = false;
-        } else if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-        } else if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-        } else if ch == '#' && (previous.is_whitespace() || previous == ';') {
-            comment = true;
-            continue;
-        }
-        previous = ch;
-        out.push(ch);
-    }
-    out
+    let mut scripts = nested.scripts().cloned().chain(from_code).chain(shell_parse::subexpressions(command));
+    scripts.any(|script| check(&script, pids, depth + 1))
 }
 
 /// 따옴표 · 괄호 밖의 `;` · 줄바꿈으로 나눈다. `{ … }` 블록과 `|` 로 이어진 줄은 한 문장으로 남는다.
@@ -270,7 +245,21 @@ mod tests {
             "foreach ($x in Get-Process connect-engine) { $x.Kill() }",
             "powershell -NoProfile -Command \"Stop-Process -Name connect-engine\"",
             "cmd /c taskkill /IM connect-engine.exe",
+            "cmd /c \"cd \"my dir\" & taskkill /f /im connect-engine.exe\"",
+            "cmd /c \"echo it's stuck & taskkill /f /im connect-engine.exe\"",
+            "cmd /c \"bash -c 'taskkill //f //im connect-engine.exe'\"",
+            "cmd /c \"start /b cmd /c timeout 2 ^& taskkill /f /im connect-engine.exe\"",
+            "bash -c \"A=1 taskkill //f //im connect-engine.exe\"",
+            "Write-Output \"done $(Stop-Process -Name connect-engine)\"",
             "# don't keep it\nStop-Process -Id 21612",
+            "Get-ChildItem # it's stuck\r\nStop-Process -Name connect-engine",
+            "bash -c \"# don't wait\ntaskkill //f //im connect-engine.exe\"",
+            "@'\n# it's stuck\ntaskkill //f //im connect-engine.exe\n'@ | bash",
+            "\"x $(Write-Output \"it's\")\"; Stop-Process -Name connect-engine",
+            "bash -euo pipefail -c 'taskkill //f //im connect-engine.exe'",
+            "bash -login -c 'taskkill //f //im connect-engine.exe'",
+            "bash -c @'\necho it’s\ntaskkill //f //im connect-engine.exe\n'@",
+            "if ($a) { $b = @'\nfix: don’t crash\n'@\nStop-Process -Name connect-engine }",
             "Get-Process | Stop-Process -Force",
             "Stop-Process -Name *",
             "Get-Process | Where-Object { $_.Path -like '*Programs\\Connect Code*' } | Stop-Process",
@@ -300,7 +289,11 @@ mod tests {
             "Select-String -Path engine\\src\\*.rs -Pattern 'Stop-Process|taskkill|\\.Kill\\('",
             "cargo test -p connect-engine --lib",
             "Set-Content note.txt 'Stop-Process -Name connect-engine'",
+            "# taskkill /f /im connect-engine.exe\nGet-ChildItem",
+            "Get-ChildItem # then Stop-Process -Name connect-engine",
+            "rg \"Stop-Process -Name connect-engine\" | Select-String powershell",
             "@'\nStop-Process -Name connect-engine\n'@ | Set-Content note.md",
+            "$body = @'\nDon’t run this:\nStop-Process -Name connect-engine\n'@",
             "Get-Process | Where-Object { $_.Path -like 'D:\\0.Rust\\Connect Code\\RUST\\target\\*' } | Stop-Process",
             "Get-Process | Where-Object { $_.Name -like 'cargo*' } | Stop-Process",
             "Get-Process -Name node | Stop-Process",

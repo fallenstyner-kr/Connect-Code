@@ -21,6 +21,22 @@ namespace ConnectCode.Vs2022.Engine
     {
         private const string VirtualHost = "connect-code.invalid";
 
+        /// <summary>
+        /// 호스트가 끝나면 화면에 남기는 안내. 그대로 두면 화면은 살아 있는 것처럼 보이고 입력은 조용히 버려진다.
+        /// "다시 시작" 은 `bridge:restart` 를 보낸다 — 호스트가 아니라 이 클래스가 받는다 (VS Code 의 `hostStoppedScript` 와 같다).
+        /// </summary>
+        private const string HostStoppedScript = @"(function(){
+if(document.getElementById('connectHostStopped'))return;
+var ko=String(window.__connectLocale||navigator.language||'').toLowerCase().indexOf('ko')===0;
+var bar=document.createElement('div');bar.id='connectHostStopped';bar.setAttribute('role','alert');
+bar.style.cssText='position:fixed;left:0;right:0;top:0;z-index:2147483647;display:flex;gap:10px;align-items:center;justify-content:center;flex-wrap:wrap;padding:10px 14px;background:#3a2a0c;color:#ffd98a;border-bottom:1px solid #b7791f;font-size:12.5px';
+var text=document.createElement('span');
+text.textContent=ko?'Connect Code 호스트가 종료되었습니다. 지금 입력하는 것은 전달되지 않습니다.':'The Connect Code host has stopped. Anything you enter now is not delivered.';
+var button=document.createElement('button');button.type='button';button.textContent=ko?'다시 시작':'Restart';
+button.addEventListener('click',function(){window.chrome.webview.postMessage(JSON.stringify({type:'bridge:restart'}));});
+bar.appendChild(text);bar.appendChild(button);(document.body||document.documentElement).appendChild(bar);
+})()";
+
         private readonly string _executable;
         private readonly CoreWebView2 _web;
         private readonly Action<Action> _onUi;
@@ -94,6 +110,7 @@ namespace ConnectCode.Vs2022.Engine
             }
             if (host == null)
             {
+                Execute(HostStoppedScript);
                 var failed = Failed;
                 if (failed != null) failed("Connect Code 호스트를 시작하지 못했습니다.");
                 return;
@@ -120,7 +137,14 @@ namespace ConnectCode.Vs2022.Engine
             catch (ObjectDisposedException) { /* 창을 닫는 중 */ }
             if (!_disposed && host == _host)
             {
-                _onUi(() => { var failed = Failed; if (failed != null) failed("Connect Code 호스트가 종료되었습니다."); });
+                _onUi(() =>
+                {
+                    if (_disposed || host != _host) return;
+                    StopHost(); // 끝난 호스트를 정리한다 — `_host == null` 이 "멈춤" 이다.
+                    Execute(HostStoppedScript);
+                    var failed = Failed;
+                    if (failed != null) failed("Connect Code 호스트가 종료되었습니다.");
+                });
             }
         }
 
@@ -159,8 +183,15 @@ namespace ConnectCode.Vs2022.Engine
         /// <summary>화면이 보낸 메시지(문자열)를 호스트에 넘긴다.</summary>
         public void HandlePageMessage(string message)
         {
+            if (string.IsNullOrEmpty(message)) return;
             var host = _host;
-            if (host == null || string.IsNullOrEmpty(message)) return;
+            // 첨부가 실린 큰 메시지를 매번 풀지 않게 글자를 먼저 본다.
+            if (message.Contains("bridge:restart") && IsMessageType(message, "bridge:restart"))
+            {
+                if (host == null && !_disposed) Start(Workspace);
+                return;
+            }
+            if (host == null) return;
             try
             {
                 var bytes = Encoding.UTF8.GetBytes(message.Replace("\r", " ").Replace("\n", " ") + "\n");
@@ -170,7 +201,7 @@ namespace ConnectCode.Vs2022.Engine
             catch (IOException) { return; }
             catch (ObjectDisposedException) { return; } // V-03: StopHost() 와 겹쳐 입력이 닫힌 경우
             catch (InvalidOperationException) { return; }
-            if (!PageReady && IsReadyMessage(message))
+            if (!PageReady && IsMessageType(message, "ready"))
             {
                 PageReady = true;
                 foreach (var script in _waiting) Execute(script);
@@ -179,9 +210,9 @@ namespace ConnectCode.Vs2022.Engine
         }
 
         /// <summary>V-10: 문자열에 "ready" 가 들어 있는 일반 메시지가 아니라 `{ "type": "ready" }` 만 준비 신호로 본다.</summary>
-        private static bool IsReadyMessage(string message)
+        private static bool IsMessageType(string message, string type)
         {
-            try { return (string)JObject.Parse(message)["type"] == "ready"; }
+            try { return (string)JObject.Parse(message)["type"] == type; }
             catch (JsonReaderException) { return false; }
         }
 

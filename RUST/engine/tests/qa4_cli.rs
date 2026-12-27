@@ -287,3 +287,44 @@ fn ux02_empty_prompt_message_honors_configured_korean_language() {
     assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}");
     assert!(!was_contacted(&l), "empty prompt must never reach the model server");
 }
+
+/// LOOP-4: 상주 실행에서 같은 슬래시 명령을 두 번 보내면 두 번 다 결과를 보인다.
+#[test]
+fn a_repeated_slash_command_shows_its_result_each_time() {
+    use std::io::BufRead;
+    let sb = Sandbox::new("slashtwice");
+    let (_l, url) = listener();
+    let control = sb.root.join("control.json");
+    let mut cmd = sb.engine();
+    cmd.args(["run", "/hooks list", "--daemon", "--output-format", "json"])
+        .args(["--cwd", &path_arg(&sb.ws()), "--config", &path_arg(&sb.config(&url))])
+        .args(["--session", &path_arg(&sb.root.join("session.json"))])
+        .args(["--queue-control-file", &path_arg(&control)])
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().expect("spawn connect-engine");
+    let pipe = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(pipe).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let next_result = || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) if line.contains(r#""stage":"hooks""#) => break true,
+                Ok(_) => {}
+                Err(_) => break false,
+            }
+        }
+    };
+    let first = next_result();
+    std::fs::write(&control, r#"{"prompts":["/hooks list"]}"#).unwrap();
+    let second = first && next_result();
+    std::fs::write(&control, r#"{"shutdown":true}"#).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(first && second, "first={first} second={second}");
+}

@@ -33,6 +33,9 @@
     searchWorkspaceSeq: 0,
     brainReadCb: null,
     brainListCb: null,
+    // 답을 기다리는 노트 저장 — 요청 번호 → 처리 함수. 검색 답과 섞이지 않고, 저장한 그 노트에만 적용된다.
+    brainSaveCbs: {},
+    brainSaveSeq: 0,
     brainPathErrCb: null,
     sessionSearchCb: null,
     pendingJumpLine: null,
@@ -947,6 +950,8 @@
 
     inp.addEventListener("keydown", function (ev) {
       if (!acPopup || !acPopup.classList.contains("is-open") || !acItems.length) return;
+      // 한글 조합을 확정하는 Enter/Tab 은 항목 선택이 아니다.
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
         acIndex = (acIndex + 1) % acItems.length;
@@ -2202,9 +2207,41 @@
 
     // 찾기 / 바꾸기 로직
     var findMatchIdx = -1;
+    // 초점이 검색칸에 남으면 textarea 의 선택은 그려지지 않는다 — 찾은 줄에 띠를 깐다(0 = 지움).
+    function markFindLine(lineNo) {
+      ta.style.backgroundImage = lineNo ? "linear-gradient(rgba(250,204,21,.28),rgba(250,204,21,.28))" : "";
+      if (!lineNo) return;
+      ta.style.backgroundRepeat = "no-repeat";
+      ta.style.backgroundAttachment = "local";
+      ta.style.backgroundSize = "100% 18.75px";
+      ta.style.backgroundPosition = "0 " + (10 + (lineNo - 1) * 18.75) + "px";
+    }
+    // 강조 미리보기에서는 textarea 가 숨어 있어 찾은 자리를 보여 줄 수 없다 — 찾기는 원문 보기에서 한다.
+    function showPlainText() {
+      var t = curTab();
+      if (!t || !t.highlight || t.editing) return;
+      t.highlight = false;
+      renderActiveTabUi();
+    }
+    function openFind() {
+      var t = curTab();
+      if (!t || !t.ok || t.image) return;
+      showPlainText();
+      findBar.classList.add("is-open");
+      fIn.focus();
+      fIn.select();
+    }
+    function closeFind() {
+      findBar.classList.remove("is-open");
+      markFindLine(0);
+      ta.focus();
+    }
+    // 초점은 옮기지 않는다 — 본문으로 가면 다음 Enter 가 선택한 일치 구간을 줄바꿈으로 바꾼다.
     function runFind(dir) {
       var q = fIn.value;
+      markFindLine(0);
       if (!q) { fCount.textContent = ""; return; }
+      showPlainText();
       var txt = ta.value || "";
       var lowerTxt = txt.toLowerCase();
       var lowerQ = q.toLowerCase();
@@ -2222,18 +2259,20 @@
       else findMatchIdx = (findMatchIdx - 1 + hits.length) % hits.length;
       var pos = hits[findMatchIdx];
       fCount.textContent = (findMatchIdx + 1) + "/" + hits.length;
-      ta.focus();
       ta.setSelectionRange(pos, pos + q.length);
       var lineNo = txt.substring(0, pos).split("\n").length;
       ta.scrollTop = Math.max(0, (lineNo - 4) * 18.75);
+      markFindLine(lineNo);
       updateGutterAndCursor();
     }
     fIn.addEventListener("keydown", function (ev) {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Enter") { ev.preventDefault(); runFind(ev.shiftKey ? -1 : 1); }
-      if (ev.key === "Escape") { findBar.classList.remove("is-open"); ta.focus(); }
+      if (ev.key === "Escape") closeFind();
     });
-    fNext.addEventListener("click", function () { runFind(1); });
-    fPrev.addEventListener("click", function () { runFind(-1); });
+    fNext.addEventListener("click", function () { fIn.focus(); runFind(1); });
+    fPrev.addEventListener("click", function () { fIn.focus(); runFind(-1); });
+    ta.addEventListener("focus", function () { markFindLine(0); });
     rOne.addEventListener("click", function () {
       var t = curTab();
       if (!t || !t.editing || !fIn.value) return;
@@ -2249,36 +2288,47 @@
     rAll.addEventListener("click", function () {
       var t = curTab();
       if (!t || !t.editing || !fIn.value) return;
-      var parts = ta.value.split(fIn.value);
-      if (parts.length <= 1) return;
-      ta.value = parts.join(rIn.value);
+      // 찾기와 같이 대소문자를 구분하지 않는다. 바꿀 글의 `$` 는 그대로 넣는다(함수 치환).
+      var count = 0;
+      var next = ta.value.replace(new RegExp(fIn.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), function () {
+        count++;
+        return rIn.value;
+      });
+      if (!count) return;
+      markFindLine(0);
+      ta.value = next;
       t.content = ta.value;
       t.dirty = t.content !== t.origContent;
-      setMtStatus((parts.length - 1) + "곳을 바꿨습니다.", (parts.length - 1) + " replaced.");
+      setMtStatus(count + "곳을 바꿨습니다.", count + " replaced.");
       updateGutterAndCursor();
       renderActiveTabUi();
     });
-    fClose.addEventListener("click", function () { findBar.classList.remove("is-open"); ta.focus(); });
+    fClose.addEventListener("click", closeFind);
     findBtn.addEventListener("click", function () {
-      findBar.classList.toggle("is-open");
-      if (findBar.classList.contains("is-open")) { fIn.focus(); fIn.select(); }
+      if (findBar.classList.contains("is-open")) closeFind();
+      else openFind();
     });
 
-    ta.addEventListener("keydown", function (ev) {
-      if ((ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "f") {
+    // 단축키는 창 전체에서 받는다 — 검색칸에 초점이 있거나 강조 미리보기를 보고 있어도 동작해야 한다.
+    win.addEventListener("keydown", function (ev) {
+      if (!(ev.ctrlKey || ev.metaKey)) return;
+      var k = String(ev.key || "").toLowerCase();
+      if (k === "f" && !ev.shiftKey) {
         ev.preventDefault();
-        findBar.classList.add("is-open");
-        fIn.focus();
-        fIn.select();
-        return;
-      }
-      var t = curTab();
-      if (!t || !t.editing) return;
-      if ((ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "s") {
+        openFind();
+      } else if (k === "s") {
+        var t = curTab();
+        if (!t || !t.editing) return;
         ev.preventDefault();
         doSave(false);
-        return;
       }
+    });
+    // 미리보기를 누르면 초점이 창 안에 남아 Ctrl+F 가 닿는다.
+    hlPre.setAttribute("tabindex", "-1");
+
+    ta.addEventListener("keydown", function (ev) {
+      var t = curTab();
+      if (!t || !t.editing) return;
       if (ev.key === "Tab") {
         ev.preventDefault();
         var s = ta.selectionStart, e = ta.selectionEnd;
@@ -2465,6 +2515,7 @@
 
       // 글을 통째로 넣으면 커서가 파일 끝으로 간다 — 이 탭에서 쓰던 자리로 되돌린다.
       if (ta.value !== t.content) {
+        markFindLine(0);
         ta.value = t.content;
         ta.setSelectionRange(t.caret || 0, t.caret || 0);
       }
@@ -2690,6 +2741,8 @@
     if (!banner) return;
     info = info || {};
     var files = Array.isArray(info.conflictedFiles) ? info.conflictedFiles : [];
+    // 잠긴 파일 등 복원 실패 — 강제로도 되지 않으니 "건너뛰기" 만 보인다.
+    var restoreFailed = info.restoreFailed === true;
     var msg = info.message || (ko ? "외부 변경 충돌로 되돌릴 수 없습니다." : "Undo blocked by external changes.");
     banner.innerHTML = "";
     banner.style.display = "flex";
@@ -2702,7 +2755,9 @@
       banner.style.display = "none";
       banner.innerHTML = "";
     });
-    var skipB = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "충돌 파일 건너뛰기" : "Skip Conflicted");
+    var skipB = el("button", { type: "button", class: "connect-desktop-btn" },
+      restoreFailed ? (ko ? "건너뛰기" : "Skip") : (ko ? "충돌 파일 건너뛰기" : "Skip Conflicted")
+    );
     skipB.addEventListener("click", function () {
       post({ type: "desktop:runUndo", checkpointId: info.checkpointId || "", skip: true, keepDiffOpen: true });
     });
@@ -2721,7 +2776,7 @@
     // "건너뛰었습니다" 라는 거짓 성공만 나왔다. Redo 충돌은 안내만 하고 닫는다.
     if (info.action !== "redo") {
       actRow.appendChild(skipB);
-      actRow.appendChild(forceB);
+      if (!restoreFailed) actRow.appendChild(forceB);
     }
     banner.appendChild(txt);
     banner.appendChild(actRow);
@@ -3808,11 +3863,19 @@
     split.appendChild(editorPane);
     body.appendChild(split);
 
-    var currentRelPath = "";
+    // 편집 칸의 노트. `savedTitle` 은 열거나 저장한 때의 제목 칸 글자 — 그대로면 같은 노트를 고치고, 바꿨으면 새 이름으로
+    // 저장한다(DT-05). 노트를 바꿔 열면 새 객체가 되어, 늦게 온 저장 · 읽기의 답이 다른 노트에 닿지 않는다.
+    // `loaded` 가 거짓이면(읽는 중 · 읽기 실패) 저장하지 않는다 — 편집 칸의 글이 그 노트의 글이 아니다.
+    function openedNote(relPath, title, loaded) {
+      return { relPath: relPath, savedTitle: title, loaded: loaded, saving: false, saveAgain: false };
+    }
+    var note = openedNote("", "", true);
     var noteDirty = false;
+    var edits = 0;
+    var searches = 0;
     var lastTruncated = report;
     [noteTitleIn, noteBody].forEach(function (inp) {
-      inp.addEventListener("input", function () { noteDirty = true; });
+      inp.addEventListener("input", function () { noteDirty = true; edits += 1; });
     });
 
     // RD5-5(실행 QA 5차 2026-12-03): 스캔 상한(깊이 · 개수)에 걸려 빠진 노트가 있으면
@@ -3822,6 +3885,7 @@
       var parts = [];
       if (info.depthLimited) parts.push(ko ? ("폴더 깊이 " + info.maxDepth + "단계보다 깊은 노트") : ("notes deeper than " + info.maxDepth + " folder levels"));
       if (info.countLimited) parts.push(ko ? ("처음 " + info.maxNotes + "개 이후의 노트") : ("notes after the first " + info.maxNotes));
+      if (info.timeLimited) parts.push(ko ? "시간 안에 훑지 못한 노트" : "notes not scanned within the time limit");
       return el("div", { class: "connect-desktop-hint is-error", role: "status", style: "padding:6px 8px" },
         ko ? ("⚠ 표시되지 않은 노트가 더 있습니다 — " + parts.join(", ") + ". 검색어로 좁혀 보세요.")
           : ("⚠ Some notes are not shown — " + parts.join(", ") + ". Narrow it down with a search."));
@@ -3836,7 +3900,7 @@
         return;
       }
       notes.forEach(function (n) {
-        var btn = el("button", { type: "button", class: "connect-brain-item" + (n.relPath === currentRelPath ? " is-active" : "") });
+        var btn = el("button", { type: "button", class: "connect-brain-item" + (n.relPath === note.relPath ? " is-active" : "") });
         btn.appendChild(el("div", { style: "font-weight:600" }, (n.kind === "vault" ? "🧠 " : "📝 ") + (n.title || n.relPath)));
         if (n.excerpt) btn.appendChild(el("div", { class: "connect-desktop-hint", style: "margin-top:2px" }, n.excerpt));
         btn.addEventListener("click", function () {
@@ -3844,17 +3908,23 @@
             return;
           }
           noteDirty = false;
-          currentRelPath = n.relPath || "";
           // RD5-2(실행 QA 5차 2026-12-03): vault 노트의 `relPath` 는 `vault:<id>` 라는 경로
           // 표식이다 — 그것을 제목 칸에 넣으면 저장 때 새 제목이 되어 원래 제목이 사라졌다.
-          // vault 노트는 실제 제목을 보이고, 어느 노트인지는 `currentRelPath` 로만 기억한다.
+          // vault 노트는 실제 제목을 보이고, 어느 노트인지는 `note.relPath` 로만 기억한다.
           noteTitleIn.value = n.kind === "vault" ? (n.title || "") : (n.relPath || n.title || "");
-          if (typeof n.body === "string") {
-            noteBody.value = n.body;
-          } else {
+          var opened = openedNote(n.relPath || "", noteTitleIn.value, typeof n.body === "string");
+          note = opened;
+          noteBody.value = opened.loaded ? n.body : "";
+          setStatus("", false);
+          if (!opened.loaded) {
             state.brainReadCb = function (r) {
-              if (r && r.ok) noteBody.value = r.content || "";
-              else bStatus.textContent = (r && r.error) || "Read error";
+              if (note !== opened || (r && r.relPath && r.relPath !== opened.relPath)) return;
+              if (r && r.ok) {
+                noteBody.value = r.content || "";
+                opened.loaded = true;
+              } else {
+                setStatus((r && r.error) || "Read error", true);
+              }
               noteDirty = false;
             };
             post({ type: "desktop:readBrainNote", relPath: n.relPath });
@@ -3865,8 +3935,14 @@
       });
     }
 
+    function setStatus(text, failed) {
+      bStatus.textContent = text;
+      bStatus.classList.toggle("is-error", failed);
+    }
+
     renderNotes(report.notes || []);
     function doSearch() {
+      searches += 1;
       state.brainListCb = function (r) { lastTruncated = r; renderNotes((r && r.notes) || []); };
       post({ type: "desktop:getBrainNotes", query: qIn.value.trim() });
     }
@@ -3877,40 +3953,68 @@
         return;
       }
       noteDirty = false;
-      currentRelPath = "";
+      note = openedNote("", "", true);
+      setStatus("", false);
       noteTitleIn.value = "";
       noteBody.value = "# \n\n";
       noteTitleIn.focus();
     });
-    saveNoteBtn.addEventListener("click", function () {
-      var rel = noteTitleIn.value.trim();
+    function saveNote() {
+      var target = note;
+      var sentTitle = noteTitleIn.value;
+      var sentEdits = edits;
+      var sentSearches = searches;
+      var rel = sentTitle.trim();
       if (!rel && !noteBody.value.trim()) return;
-      bStatus.textContent = "";
-      bStatus.classList.remove("is-error");
-      state.brainListCb = function (r) {
-        if (r && r.saveError) {
-          bStatus.textContent = (ko ? "저장하지 못했습니다: " : "Not saved: ") + r.saveError;
-          bStatus.classList.add("is-error");
+      if (!target.loaded) {
+        setStatus(ko ? "노트를 읽지 못해 저장하지 않았습니다. 목록에서 다시 여세요." : "Not saved: this note was not read. Open it again from the list.", true);
+        return;
+      }
+      // 새 노트의 경로는 답이 와야 안다 — 답이 오기 전에 또 보내면 같은 노트가 두 개 생긴다. 답을 받은 뒤 다시 저장한다.
+      if (target.saving) {
+        target.saveAgain = true;
+        return;
+      }
+      target.saving = true;
+      setStatus(ko ? "저장하는 중…" : "Saving…", false);
+      var reqId = ++state.brainSaveSeq;
+      state.brainSaveCbs[reqId] = function (r) {
+        target.saving = false;
+        if (r.saveError) {
+          target.saveAgain = false;
+          setStatus((ko ? "저장하지 못했습니다: " : "Not saved: ") + r.saveError, true);
           return;
         }
-        noteDirty = false;
-        if (r && r.savedRelPath) currentRelPath = r.savedRelPath;
-        bStatus.textContent = (ko ? "노트를 저장했습니다: " : "Note saved: ") + (currentRelPath || "");
-        lastTruncated = r;
-        renderNotes((r && r.notes) || []);
+        target.relPath = r.savedRelPath || target.relPath;
+        target.savedTitle = sentTitle;
+        // 보낸 뒤에 더 고쳤으면 아직 저장하지 않은 글이 있다.
+        if (note === target) noteDirty = edits !== sentEdits;
+        setStatus((ko ? "노트를 저장했습니다: " : "Note saved: ") + target.relPath, false);
+        // 그 사이 검색했으면 검색 결과를 전체 목록으로 덮지 않는다.
+        if (searches === sentSearches) {
+          lastTruncated = r;
+          renderNotes(r.notes || []);
+        }
+        var again = target.saveAgain && note === target && noteDirty;
+        target.saveAgain = false;
+        if (again) saveNote();
       };
       // RD5-2: vault 노트는 제목 칸이 제목이다 — 경로는 고르던 노트의 `vault:<id>` 그대로 보낸다.
-      var editingVault = currentRelPath.indexOf("vault:") === 0;
-      // M-6: "+ 새 노트"(`currentRelPath === ""`)는 제목만 보낸다 — 경로(`relPath`)를 함께 보내면 엔진이
-      // "이 파일을 고친다"로 보고 같은 이름의 기존 노트를 번호 보호 없이 덮어쓴다.
-      var creatingNew = !editingVault && currentRelPath === "";
+      var editingVault = target.relPath.indexOf("vault:") === 0;
+      // M-6 · DT-05: 고치는 노트는 `target.relPath` 를 그대로 보낸다. "+ 새 노트" 와 제목을 바꾼 저장은 제목만
+      // 보낸다 — 경로를 함께 보내면 "이 파일을 고친다" 로 보고 같은 이름의 노트를 번호 보호 없이 덮어쓴다.
+      // 대소문자만 바꾼 제목이나 이 노트의 파일 이름을 적은 제목은 같은 노트다 — 새 이름으로 보면 사본이 생긴다.
+      var stem = function (s) { return s.trim().replace(/\\/g, "/").replace(/\.md$/i, "").toLowerCase(); };
+      var renamed = rel !== "" && stem(rel) !== stem(target.savedTitle) && stem(rel) !== stem(target.relPath);
       post({
         type: "desktop:saveBrainNote",
-        relPath: editingVault ? currentRelPath : (creatingNew ? "" : (rel || currentRelPath)),
+        reqId: reqId,
+        relPath: editingVault || !renamed ? target.relPath : "",
         title: editingVault ? rel : rel.replace(/\.md$/i, ""),
         content: noteBody.value
       });
-    });
+    }
+    saveNoteBtn.addEventListener("click", saveNote);
 
     var foot = el("div", { class: "connect-desktop-actions" });
     var closeB = el("button", { type: "button" }, I.TEXT.close);
@@ -4694,6 +4798,9 @@
       composer.parentNode.insertBefore(bar, composer);
     }
     var items = state.pendingQueue || [];
+    // 위로 올려 읽는 중이면 끌어내리지 않는다 — 바가 자리를 차지하기 전에 잰다.
+    var chat = document.getElementById("chat");
+    var atBottom = Boolean(chat) && chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
     if (!items.length) {
       bar.classList.remove("is-show");
       bar.innerHTML = "";
@@ -4741,9 +4848,8 @@
       bar.appendChild(row);
     });
     enhanceQueuedBubbles();
-    requestAnimationFrame(function () {
-      var chat = document.getElementById("chat");
-      if (chat) chat.scrollTop = chat.scrollHeight;
+    if (atBottom) requestAnimationFrame(function () {
+      chat.scrollTop = chat.scrollHeight;
     });
   }
 
@@ -5022,7 +5128,15 @@
     onMcpStatus: onMcpStatus,
     openSecondBrainBrowser: openSecondBrainBrowser,
     onBrainNoteRead: function (res) { if (typeof state.brainReadCb === "function") state.brainReadCb(res); },
-    onBrainNotesList: function (res) { if (typeof state.brainListCb === "function") state.brainListCb(res); },
+    onBrainNotesList: function (res) {
+      var saved = res && res.reqId != null && state.brainSaveCbs[res.reqId];
+      if (saved) {
+        delete state.brainSaveCbs[res.reqId];
+        saved(res);
+      } else if (typeof state.brainListCb === "function") {
+        state.brainListCb(res);
+      }
+    },
     // RD5-4: 볼트 경로 저장 실패 — 노트 브라우저의 상태 줄로 보낸다.
     onSecondBrainPathError: function (res) {
       var err = (res && res.error) || "";

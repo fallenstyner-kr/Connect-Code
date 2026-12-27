@@ -65,8 +65,8 @@ pub struct LspAdapter {
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
     last_stderr: Arc<Mutex<String>>,
     shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
-    /// 열린 문서 — `uri → (version, text)` (`QA14-06`: 수정 후 `didChange` 전송).
-    open: Mutex<HashMap<String, (i32, String)>>,
+    /// 열린 문서 — `uri → (version, text, 경로)` (`QA14-06`: 수정 후 `didChange` 전송).
+    open: Mutex<HashMap<String, (i32, String, PathBuf)>>,
 }
 
 impl LspAdapter {
@@ -324,44 +324,61 @@ impl LspAdapter {
         })
     }
 
-    /// 문서 열기 또는 변경 통지 — 이미 열린 파일이 수정됐으면 `didChange` 를 보낸다 (`QA14-06`).
+    /// TOOL-01: 열어 둔 문서를 모두 디스크와 맞춘다 — 서버는 연 문서를 디스크에서 다시 읽지 않으므로, 그 뒤에 고친
+    /// 파일의 옛 좌표로 이름 바꾸기를 하면 파일이 깨진다. 지워졌거나 읽을 수 없게 된 문서는 닫는다.
+    fn sync_open(&self) -> Result<(), String> {
+        let mut notices: Vec<(&str, Value)> = Vec::new();
+        {
+            let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+            open.retain(|uri, (ver, prev, path)| match std::fs::read_to_string(path) {
+                Ok(text) => {
+                    if *prev != text {
+                        *ver += 1;
+                        *prev = text.clone();
+                        notices.push((
+                            "textDocument/didChange",
+                            json!({
+                                "textDocument": { "uri": uri, "version": *ver },
+                                "contentChanges": [{ "text": text }]
+                            }),
+                        ));
+                    }
+                    true
+                }
+                Err(_) => {
+                    notices.push(("textDocument/didClose", json!({ "textDocument": { "uri": uri } })));
+                    false
+                }
+            });
+        }
+        for (method, params) in notices {
+            self.notify(method, &params)?;
+        }
+        Ok(())
+    }
+
+    /// 문서 열기 — 열린 문서는 요청 전에 모두 디스크와 맞춘다 (`QA14-06` · `TOOL-01`).
     fn ensure_open(&self, path: &str, cwd: &Path) -> Result<String, String> {
+        self.sync_open()?;
         let abs = cwd.join(path);
         let text = std::fs::read_to_string(&abs)
             .map_err(|e| format!("cannot read {path}: {e}"))?;
         let uri = path_to_uri(&abs);
-        let action = {
+        let added = {
             let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-            match open.get_mut(&uri) {
-                None => {
-                    open.insert(uri.clone(), (1, text.clone()));
-                    Some((1, false))
-                }
-                Some((ver, prev_text)) if *prev_text != text => {
-                    *ver += 1;
-                    *prev_text = text.clone();
-                    Some((*ver, true))
-                }
-                Some(_) => None,
+            let added = !open.contains_key(&uri);
+            if added {
+                open.insert(uri.clone(), (1, text.clone(), abs));
             }
+            added
         };
-        if let Some((ver, is_change)) = action {
-            if is_change {
-                self.notify(
-                    "textDocument/didChange",
-                    &json!({
-                        "textDocument": { "uri": uri, "version": ver },
-                        "contentChanges": [{ "text": text }]
-                    }),
-                )?;
-            } else {
-                self.notify(
-                    "textDocument/didOpen",
-                    &json!({
-                        "textDocument": { "uri": uri, "text": text, "version": ver, "languageId": "rust" }
-                    }),
-                )?;
-            }
+        if added {
+            self.notify(
+                "textDocument/didOpen",
+                &json!({
+                    "textDocument": { "uri": uri, "text": text, "version": 1, "languageId": "rust" }
+                }),
+            )?;
         }
         Ok(uri)
     }
@@ -606,17 +623,25 @@ fn apply_edits_for_uri(
     cwd: &Path,
     undo: &mut Option<&mut crate::undo::UndoManager>,
     changed: &mut Vec<String>,
+    skipped: &mut Vec<String>,
 ) {
-    let Some(path) = uri_to_path(uri) else { return };
+    let Some(path) = uri_to_path(uri) else {
+        skipped.push(uri.to_string());
+        return;
+    };
+    let rel = relative_path_str(&path, cwd);
     if !crate::workspace_guard::is_within_workspace(cwd, &path) {
+        skipped.push(format!("{rel} (outside the workspace)"));
         return;
     }
     let mut buf = match std::fs::read_to_string(&path) {
         Ok(c) => c,
-        Err(_) => return,
+        Err(e) => {
+            skipped.push(format!("{rel} (cannot read: {e})"));
+            return;
+        }
     };
     let line_starts = line_start_byte_offsets(&buf);
-    let rel = relative_path_str(&path, cwd);
     if let Some(u) = undo.as_deref_mut() {
         u.record_before(&rel);
     }
@@ -648,42 +673,98 @@ fn apply_edits_for_uri(
     spans.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
     let mut any_applied = false;
     let mut floor = buf.len();
+    let mut dropped = edits.len() - spans.len();
     for (start, _, end, text) in spans {
         if end > floor {
-            continue; // 이미 적용한 뒤쪽 치환과 겹친다
+            dropped += 1; // 이미 적용한 뒤쪽 치환과 겹친다
+            continue;
         }
         buf.replace_range(start..end, text);
         floor = start;
         any_applied = true;
     }
+    if dropped > 0 {
+        skipped.push(format!("{rel} ({dropped} edit(s) outside the file or overlapping)"));
+    }
     // 사용자 파일은 임시 파일을 거쳐 바꿔 끼운다(쓰다 끊겨 0바이트가 되지 않게).
-    if any_applied && crate::storage::write_user_file(&path, buf.as_bytes()).is_ok() {
-        changed.push(uri.to_string());
-        if let Some(u) = undo.as_deref_mut() {
-            u.record_after(&rel);
+    let written = any_applied.then(|| crate::storage::write_user_file(&path, buf.as_bytes()));
+    match written {
+        Some(Ok(())) => {
+            changed.push(uri.to_string());
+            if let Some(u) = undo.as_deref_mut() {
+                u.record_after(&rel);
+            }
         }
-    } else if let Some(u) = undo.as_deref_mut() {
-        u.discard_file_if_unchanged(&rel);
+        other => {
+            if let Some(Err(e)) = other {
+                skipped.push(format!("{rel} (cannot write: {e})"));
+            }
+            if let Some(u) = undo.as_deref_mut() {
+                u.discard_file_if_unchanged(&rel);
+            }
+        }
     }
 }
 
-fn apply_workspace_edit(edit: &Value, cwd: &Path, mut undo: Option<&mut crate::undo::UndoManager>) -> Vec<String> {
+/// 반환: `(바꾼 파일 uri, 적용하지 못한 항목)`.
+fn apply_workspace_edit(
+    edit: &Value,
+    cwd: &Path,
+    mut undo: Option<&mut crate::undo::UndoManager>,
+) -> (Vec<String>, Vec<String>) {
     let mut changed = Vec::new();
+    let mut skipped = Vec::new();
     // LSP 사양: `documentChanges` 가 있으면 그것만 쓴다. 둘 다 보내는 서버에서 둘 다 적용하면 같은 변경이 두 번 들어간다.
     if let Some(doc_changes) = edit["documentChanges"].as_array().filter(|d| !d.is_empty()) {
         for dc in doc_changes {
             if let (Some(uri), Some(arr)) = (dc["textDocument"]["uri"].as_str(), dc["edits"].as_array()) {
-                apply_edits_for_uri(uri, arr, cwd, &mut undo, &mut changed);
+                apply_edits_for_uri(uri, arr, cwd, &mut undo, &mut changed, &mut skipped);
+            } else {
+                // 파일 만들기 · 이름 바꾸기 · 지우기(자원 연산)는 적용하지 않는다 — 적용한 것처럼 말하지 않는다.
+                let name = |key: &str| {
+                    dc[key].as_str().and_then(uri_to_path).map(|p| relative_path_str(&p, cwd))
+                };
+                let target: Vec<String> = ["oldUri", "newUri", "uri"].iter().filter_map(|k| name(k)).collect();
+                skipped.push(format!(
+                    "{} {} (file operation not supported)",
+                    dc["kind"].as_str().unwrap_or("unknown"),
+                    target.join(" -> ")
+                ));
             }
         }
     } else if let Some(changes) = edit["changes"].as_object() {
         for (uri, edits) in changes {
             if let Some(arr) = edits.as_array() {
-                apply_edits_for_uri(uri, arr, cwd, &mut undo, &mut changed);
+                apply_edits_for_uri(uri, arr, cwd, &mut undo, &mut changed, &mut skipped);
             }
         }
     }
-    changed
+    (changed, skipped)
+}
+
+/// TOOL-06: 적용하지 못한 항목이 있으면 성공으로 말하지 않는다.
+fn finish_rename(
+    path: &str,
+    new_name: &str,
+    edit: &Value,
+    cwd: &Path,
+    undo: Option<&mut crate::undo::UndoManager>,
+) -> Result<Value, String> {
+    let (changed, skipped) = apply_workspace_edit(edit, cwd, undo);
+    if skipped.is_empty() {
+        return Ok(json!({ "path": path, "newName": new_name, "changedFiles": changed }));
+    }
+    let done: Vec<String> = changed
+        .iter()
+        .filter_map(|uri| uri_to_path(uri))
+        .map(|p| relative_path_str(&p, cwd))
+        .collect();
+    let done = if done.is_empty() { "-".to_string() } else { done.join(", ") };
+    let skipped = skipped.join("; ");
+    Err(crate::i18n::tr(
+        &format!("이름 바꾸기를 모두 적용하지 못했습니다. 적용하지 못한 항목: {skipped}. 바꾼 파일: {done}."),
+        &format!("The rename was only partly applied. Not applied: {skipped}. Changed files: {done}."),
+    ))
 }
 
 /// Undo 기록은 작업공간 기준 상대 경로를 쓴다(`write_targets_of`가 쓰는 것과 같은 규칙).
@@ -838,8 +919,7 @@ pub fn rename(
             "newName": new_name
         }),
     )?;
-    let changed = apply_workspace_edit(&edit, cwd, undo);
-    Ok(json!({ "path": path, "newName": new_name, "changedFiles": changed }))
+    finish_rename(path, new_name, &edit, cwd, undo)
 }
 
 /// 문서 심볼 — `textDocument/documentSymbol`.
@@ -1063,7 +1143,7 @@ while ($true) {
             { "range": { "start": { "line": 1, "character": 15 }, "end": { "line": 1, "character": 18 } }, "newText": "new_name" },
             { "range": { "start": { "line": 2, "character": 8 }, "end": { "line": 2, "character": 11 } }, "newText": "new_name" },
         ] } });
-        let changed = apply_workspace_edit(&edit, &cwd, None);
+        let changed = apply_workspace_edit(&edit, &cwd, None).0;
         assert_eq!(changed.len(), 1, "{changed:?}");
         let content = std::fs::read_to_string(&file).unwrap();
         assert_eq!(
@@ -1088,7 +1168,7 @@ while ($true) {
         let edit = json!({ "changes": { uri: [
             { "range": { "start": { "line": 2, "character": 4 }, "end": { "line": 2, "character": 7 } }, "newText": "renamed" },
         ] } });
-        let changed = apply_workspace_edit(&edit, &cwd, None);
+        let changed = apply_workspace_edit(&edit, &cwd, None).0;
         assert_eq!(changed.len(), 1);
         let content = std::fs::read_to_string(&file).unwrap();
         assert_eq!(
@@ -1112,7 +1192,7 @@ while ($true) {
         ] } });
         let mut undo = crate::undo::UndoManager::new(&cwd);
         undo.start_prompt();
-        let changed = apply_workspace_edit(&edit, &cwd, Some(&mut undo));
+        let changed = apply_workspace_edit(&edit, &cwd, Some(&mut undo)).0;
         assert_eq!(changed.len(), 1);
         let cps = undo.checkpoints();
         let cp = cps.last().expect("an open checkpoint must exist");
@@ -1198,7 +1278,7 @@ while ($true) {
         let _ = a.ensure_open("m.rs", &cwd);
         let uri = path_to_uri(&cwd.join("m.rs"));
         let open = a.open.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(open.get(&uri).map(|(v, t)| (*v, t.as_str())), Some((2, "fn b() {}\n")));
+        assert_eq!(open.get(&uri).map(|(v, t, _)| (*v, t.as_str())), Some((2, "fn b() {}\n")));
         drop(open);
         a.shutdown();
         let _ = std::fs::remove_dir_all(&cwd);
@@ -1235,11 +1315,63 @@ while ($true) {
                 }
             ]
         });
-        let changed = apply_workspace_edit(&edit, &ws, None);
+        let changed = apply_workspace_edit(&edit, &ws, None).0;
         assert_eq!(changed.len(), 1);
         assert_eq!(std::fs::read_to_string(&rs).unwrap(), "// 한글 let new_name = 1;\n");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "let secret = 1;\n");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// TOOL-01: 앞서 열어 둔 다른 문서가 디스크에서 바뀌었으면 다음 요청 전에 서버에도 알린다. 지워졌으면 닫는다.
+    #[test]
+    fn tool01_every_open_document_is_synced_before_a_request() {
+        let cwd = std::env::temp_dir().join(format!("connect-lsp-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            std::fs::write(cwd.join(name), "fn a() {}\n").unwrap();
+        }
+        let (command, flag) = if cfg!(windows) { ("cmd", "/c") } else { ("sh", "-c") };
+        let a = LspAdapter::spawn(command, &[flag.into(), "more".into()], &cwd).unwrap();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            a.ensure_open(name, &cwd).unwrap();
+        }
+        std::fs::write(cwd.join("b.rs"), "// added\nfn a() {}\n").unwrap();
+        std::fs::remove_file(cwd.join("c.rs")).unwrap();
+        a.ensure_open("a.rs", &cwd).unwrap();
+        let open = a.open.lock().unwrap_or_else(|e| e.into_inner());
+        let b = open.get(&path_to_uri(&cwd.join("b.rs"))).expect("b.rs stays open");
+        assert_eq!((b.0, b.1.as_str()), (2, "// added\nfn a() {}\n"));
+        assert!(!open.contains_key(&path_to_uri(&cwd.join("c.rs"))), "a deleted document must be closed");
+        drop(open);
+        a.shutdown();
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// TOOL-06: 적용하지 못한 항목(자원 연산 · 쓰기 실패)이 있으면 성공으로 말하지 않는다.
+    #[test]
+    fn tool06_skipped_items_make_the_rename_fail_and_are_listed() {
+        let cwd = std::env::temp_dir().join(format!("connect-lsp-skip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let ok = cwd.join("ok.rs");
+        let locked = cwd.join("locked.rs");
+        std::fs::write(&ok, "old\n").unwrap();
+        std::fs::write(&locked, "old\n").unwrap();
+        let mut perm = std::fs::metadata(&locked).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&locked, perm.clone()).unwrap();
+        let edits = json!([{ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } }, "newText": "new" }]);
+        let edit = json!({ "documentChanges": [
+            { "textDocument": { "uri": path_to_uri(&ok) }, "edits": edits.clone() },
+            { "textDocument": { "uri": path_to_uri(&locked) }, "edits": edits },
+            { "kind": "rename", "oldUri": path_to_uri(&ok), "newUri": path_to_uri(&cwd.join("moved.rs")) },
+        ] });
+        let message = finish_rename("ok.rs", "new", &edit, &cwd, None).expect_err("a partial rename is not a success");
+        assert!(message.contains("locked.rs") && message.contains("ok.rs") && message.contains("moved.rs"), "{message}");
+        assert_eq!(std::fs::read_to_string(&ok).unwrap(), "new\n");
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&locked, perm).unwrap();
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     /// X-01: 같은 줄을 두 번 이상 줄여 치환해도(낡은 줄 시작 오프셋으로 자르던 곳) 패닉 없이 전부 적용된다.
@@ -1256,7 +1388,7 @@ while ($true) {
             { "range": range(0, 11), "newText": "a" },
             { "range": range(12, 23), "newText": "a" },
         ] } });
-        let changed = apply_workspace_edit(&edit, &cwd, None);
+        let changed = apply_workspace_edit(&edit, &cwd, None).0;
         assert_eq!(changed.len(), 1, "{changed:?}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "a(a);\n한글\n");
         let _ = std::fs::remove_dir_all(&cwd);
@@ -1276,7 +1408,7 @@ while ($true) {
             "changes": { uri.clone(): rename.clone() },
             "documentChanges": [{ "textDocument": { "uri": uri.clone() }, "edits": rename }],
         });
-        assert_eq!(apply_workspace_edit(&edit, &cwd, None).len(), 1);
+        assert_eq!(apply_workspace_edit(&edit, &cwd, None).0.len(), 1);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "let newer = 1;\n");
 
         let at = json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } });

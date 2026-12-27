@@ -262,7 +262,7 @@ pub fn grpc_status(settings: &Value) -> GrpcServerStatus {
 fn message_for(state: GrpcServerState) -> &'static str {
     match state {
         GrpcServerState::Disabled => "gRPC headless server is disabled.",
-        GrpcServerState::MissingDependency => "gRPC headless server is enabled but optional dependency @grpc/grpc-js is not installed.",
+        GrpcServerState::MissingDependency => "gRPC is not supported in this build. Nothing is started.",
         GrpcServerState::Running => "gRPC headless server is running.",
         GrpcServerState::Stopped => "gRPC headless server is enabled and ready to start.",
     }
@@ -323,7 +323,7 @@ mod tests {
         assert_eq!(s.dependency["name"], "@grpc/grpc-js");
         // 주입 없는 기본 판정 = 이 빌드의 실측 (@grpc/grpc-js 없음) → 원본 messageFor 그대로.
         assert_eq!(s.state, "missing_dependency");
-        assert_eq!(s.message, "gRPC headless server is enabled but optional dependency @grpc/grpc-js is not installed.");
+        assert_eq!(s.message, "gRPC is not supported in this build. Nothing is started.");
         // 의존성이 주입됐을 때의 답 (ready → stop/running 플래그 기준).
         let s2 = GrpcHeadlessServer::with_options(&json!({ "optional": { "grpc": { "enabled": true } } }), std::path::Path::new("."), GrpcHeadlessServerOptions { dependency_available: Some(Box::new(|| true)) });
         let s2 = s2.status();

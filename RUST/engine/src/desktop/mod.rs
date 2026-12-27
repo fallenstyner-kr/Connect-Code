@@ -505,6 +505,8 @@ impl From<driver::DesktopError> for Stop {
 pub struct RunState {
     /// 이번 실행에서 화면 전송에 동의했는가 (실행당 1회 질문).
     pub screen_consented: bool,
+    /// 이번 실행에서 열린 앱 이름·창 제목의 전송에 동의했는가(`desktop_bind list`). 화면 캡처·입력의 동의를 대신하지 않는다.
+    pub titles_consented: bool,
     /// 이번 실행에서 화면 제어 표시(`desktop-session`)를 이미 켰는가 — 끝날 때 한 번 끈다.
     pub session_started: bool,
     /// 이번 실행에서 마지막으로 본 모니터 — 다음 스크린샷(`display` 생략)과 `desktop_act` 가 이 모니터를 쓴다. 없으면 주 모니터.

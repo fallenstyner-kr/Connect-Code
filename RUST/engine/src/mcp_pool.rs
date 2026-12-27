@@ -181,6 +181,14 @@ impl Default for McpTransportPool {
     }
 }
 
+/// AG-02: 같은 서버를 다른 호출자가 띄우는 동안 기다릴 한도. 접속은 `initialize` 와 `tools/list` 두 요청이므로
+/// 서버 요청 한도(없으면 30초)의 두 배에 여유를 더한다 — 고정 35초는 느린 서버의 접속보다 짧아, 둘째 에이전트가
+/// MCP 없이 실행됐다.
+pub fn connect_wait_limit(request_timeout_ms: Option<u64>) -> Duration {
+    let request = request_timeout_ms.filter(|&ms| ms > 0).map_or(Duration::from_secs(30), Duration::from_millis);
+    (request.max(Duration::from_secs(5)).saturating_mul(2) + Duration::from_secs(5)).max(Duration::from_secs(35))
+}
+
 impl McpTransportPool {
     pub fn new(drain_after: Duration, max_idle: Duration) -> Self {
         McpTransportPool {
@@ -204,6 +212,17 @@ impl McpTransportPool {
     pub fn acquire(
         &self,
         key: &McpPoolKey,
+        connect: impl FnOnce() -> Result<(Arc<McpClient>, Vec<Value>), McpError>,
+    ) -> Result<McpLease, McpError> {
+        self.acquire_within(key, connect_wait_limit(None), &AtomicBool::new(false), connect)
+    }
+
+    /// `acquire` 에 기다리는 한도와 중지 신호를 준다.
+    pub fn acquire_within(
+        &self,
+        key: &McpPoolKey,
+        max_wait: Duration,
+        stop: &AtomicBool,
         connect: impl FnOnce() -> Result<(Arc<McpClient>, Vec<Value>), McpError>,
     ) -> Result<McpLease, McpError> {
         let mut dead: Vec<Arc<McpClient>> = Vec::new();
@@ -256,24 +275,19 @@ impl McpTransportPool {
                     state.spawn_in_flight.insert(key.clone());
                     break;
                 }
-                // REL-H02: 무한 `Condvar::wait` 대신 제한 시간(최대 35s) 대기로 무언정지 방지.
-                let max_wait = Duration::from_secs(35);
-                let Some(rem) = max_wait.checked_sub(wait_started.elapsed()) else {
+                // REL-H02: 무한 `Condvar::wait` 대신 제한 시간 대기로 무언정지 방지. 짧게 끊어 기다리며 중지를 본다.
+                let stopped = stop.load(Ordering::SeqCst);
+                let Some(rem) = max_wait.checked_sub(wait_started.elapsed()).filter(|_| !stopped) else {
                     drop(state);
                     close_all(dead);
-                    return Err(McpError::Timeout);
+                    return Err(if stopped { McpError::Aborted } else { McpError::Timeout });
                 };
-                let (s, wait_res) = self
+                state = self
                     .inner
                     .spawn_done
-                    .wait_timeout(state, rem)
-                    .unwrap_or_else(|e| e.into_inner());
-                state = s;
-                if wait_res.timed_out() && state.spawn_in_flight.contains(key) {
-                    drop(state);
-                    close_all(dead);
-                    return Err(McpError::Timeout);
-                }
+                    .wait_timeout(state, rem.min(Duration::from_millis(100)))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
         }
         close_all(dead);
@@ -580,6 +594,39 @@ mod tests {
         let ptrs: HashSet<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(connects.load(Ordering::SeqCst), 1, "spawn_in_flight must dedupe concurrent spawns");
         assert_eq!(ptrs.len(), 1, "everyone must share the one client");
+    }
+
+    #[test]
+    fn ag02_a_waiter_follows_the_given_limit_and_stops_on_request() {
+        assert!(connect_wait_limit(None) >= Duration::from_secs(65));
+        assert!(connect_wait_limit(Some(120_000)) >= Duration::from_secs(240));
+        assert!(connect_wait_limit(Some(1_000)) >= Duration::from_secs(35));
+
+        let pool = McpTransportPool::default();
+        let key = McpPoolKey::for_config(&cfg("fs"), Path::new("/ws"), "");
+        let connecting = Arc::new(AtomicBool::new(false));
+        let owner = {
+            let (pool, key, connecting) = (pool.clone(), key.clone(), connecting.clone());
+            std::thread::spawn(move || {
+                let lease = pool.acquire(&key, || {
+                    connecting.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(700));
+                    Ok((fake_client().0, tools()))
+                });
+                drop(lease.unwrap());
+            })
+        };
+        while !connecting.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (go, stop) = (AtomicBool::new(false), AtomicBool::new(true));
+        let timed_out = pool.acquire_within(&key, Duration::from_millis(100), &go, || panic!("waits"));
+        assert!(matches!(timed_out, Err(McpError::Timeout)));
+        let aborted = pool.acquire_within(&key, Duration::from_secs(30), &stop, || panic!("waits"));
+        assert!(matches!(aborted, Err(McpError::Aborted)));
+        let lease = pool.acquire_within(&key, Duration::from_secs(30), &go, || panic!("reuses")).unwrap();
+        assert_eq!(lease.tools().len(), 1);
+        owner.join().unwrap();
     }
 
     #[test]

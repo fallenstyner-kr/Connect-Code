@@ -9,7 +9,7 @@
 import * as vscode from "vscode";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import * as readline from "node:readline";
-import { fillInputScript, isWebLink } from "./desktopBridgeSupport.js";
+import { fillInputScript, hostStoppedScript, isRestartRequest, isWebLink } from "./desktopBridgeSupport.js";
 
 const VIEW_ID = "connectCode.chatView";
 
@@ -20,6 +20,10 @@ class DesktopBridge implements vscode.WebviewViewProvider, vscode.Disposable {
   private host: ChildProcessWithoutNullStreams | undefined;
   private pageReady = false;
   private waiting: string[] = [];
+  /** 지금 호스트를 띄운 폴더. */
+  private folder: string | undefined;
+  /** 마지막으로 닫은 호스트가 정리를 끝내는 시점. */
+  private closing: Promise<void> = Promise.resolve();
 
   constructor(private readonly executable: string, private readonly output: vscode.OutputChannel) {}
 
@@ -41,6 +45,10 @@ class DesktopBridge implements vscode.WebviewViewProvider, vscode.Disposable {
     webview.onDidReceiveMessage((raw) => {
       const message = raw as { __ipc?: unknown };
       if (typeof message?.__ipc !== "string") return;
+      if (isRestartRequest(message.__ipc)) {
+        if (!this.host) this.start();
+        return;
+      }
       const stdin = this.host?.stdin;
       // V-10: 호스트가 끝나는 중이면 닫힌 파이프에 쓰지 않는다.
       if (stdin && (stdin as { writable?: boolean }).writable !== false) stdin.write(`${message.__ipc.replace(/[\r\n]+/g, " ")}\n`);
@@ -57,11 +65,17 @@ class DesktopBridge implements vscode.WebviewViewProvider, vscode.Disposable {
     this.start();
   }
 
+  /** 첫 폴더가 바뀐 때만 다시 띄운다 — 폴더를 더하기만 해도 실행 중이던 작업이 끊겼다. */
+  followWorkspace(): void {
+    if (vscode.workspace.workspaceFolders?.[0]?.uri.fsPath !== this.folder) this.start();
+  }
+
   /** 작업 폴더가 바뀌었거나 처음 열 때 호스트를 (다시) 띄운다. */
   start(): void {
-    this.stop();
+    void this.stop();
     if (!this.webview) return;
     const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    this.folder = folder;
     const args = ["--bridge", "vscode", ...(folder ? ["--workspace", folder] : [])];
     const host = spawn(this.executable, args, { windowsHide: true });
     this.host = host;
@@ -73,16 +87,18 @@ class DesktopBridge implements vscode.WebviewViewProvider, vscode.Disposable {
       this.output.appendLine(`[bridge] ${error.message}`);
       if (this.host !== host) return;
       this.host = undefined;
+      this.evaluate(hostStoppedScript());
       void vscode.window
         .showErrorMessage(`Connect Code 호스트 시작에 실패했습니다 (${error.message}).`, "다시 시작")
-        .then((choice) => choice && this.start());
+        .then((choice) => choice && !this.host && this.start());
     });
     host.once("exit", (code: number | null) => {
       if (this.host !== host) return; // 우리가 끝낸 것
       this.host = undefined;
+      this.evaluate(hostStoppedScript());
       void vscode.window
         .showErrorMessage(`Connect Code 호스트가 종료되었습니다 (code ${code ?? "?"}).`, "다시 시작")
-        .then((choice) => choice && this.start());
+        .then((choice) => choice && !this.host && this.start());
     });
   }
 
@@ -111,27 +127,37 @@ class DesktopBridge implements vscode.WebviewViewProvider, vscode.Disposable {
     else this.waiting.push(script);
   }
 
-  stop(immediate = false): void {
+  /** stdin 을 닫으면 호스트가 데스크톱 창 닫기와 같은 정리를 하고 끝난다. 끝나지 않으면 4초 뒤 강제 종료. */
+  stop(): Promise<void> {
     const host = this.host;
-    if (!host) return;
+    if (!host) return this.closing;
     this.host = undefined;
-    // stdin 을 닫으면 호스트가 데스크톱 창 닫기와 같은 정리를 하고 끝난다.
+    this.closing = new Promise((resolve) => {
+      const kill = setTimeout(() => {
+        host.kill();
+        resolve();
+      }, 4000);
+      kill.unref?.();
+      host.once("exit", () => {
+        clearTimeout(kill);
+        resolve();
+      });
+    });
     host.stdin.end();
-    if (immediate) {
-      host.kill();
-      return;
-    }
-    const kill = setTimeout(() => host.kill(), 4000);
-    kill.unref?.();
-    host.once("exit", () => clearTimeout(kill));
+    return this.closing;
   }
 
+  // 여기서 바로 죽이면 호스트가 초안 · 세션 · 되돌리기 기록을 남기지 못한다.
   dispose(): void {
-    this.stop(true);
+    void this.stop();
   }
 }
 
-export function activateDesktopBridge(context: vscode.ExtensionContext, executable: string): void {
+/**
+ * 돌려주는 함수는 `deactivate` 가 기다린다 — 확장 호스트가 먼저 끝나면 Node 가 자식 프로세스를 함께 끝내
+ * 호스트의 마무리 저장이 끊긴다.
+ */
+export function activateDesktopBridge(context: vscode.ExtensionContext, executable: string): () => Promise<void> {
   const output = vscode.window.createOutputChannel("Connect Code");
   const bridge = new DesktopBridge(executable, output);
   const command = (id: string, action: (...args: unknown[]) => unknown) => vscode.commands.registerCommand(id, action);
@@ -141,7 +167,7 @@ export function activateDesktopBridge(context: vscode.ExtensionContext, executab
     output,
     bridge,
     vscode.window.registerWebviewViewProvider(VIEW_ID, bridge, { webviewOptions: { retainContextWhenHidden: true } }),
-    vscode.workspace.onDidChangeWorkspaceFolders(() => bridge.start()),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => bridge.followWorkspace()),
     command("connectCode.newChat", click("newChatButton")),
     command("connectCode.exportChat", click("exportButton")),
     command("connectCode.focusChat", () => bridge.run(`document.getElementById("input")?.focus()`)),
@@ -167,4 +193,5 @@ export function activateDesktopBridge(context: vscode.ExtensionContext, executab
       "connectCode.showIntegrationRoadmap",
     ].map((id) => command(id, click("settingsButton"))),
   );
+  return () => bridge.stop();
 }

@@ -41,6 +41,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
+use connect_engine::mcp::{McpManager, McpServerConfig};
 use connect_engine::mcp_host::McpHost;
 use serde_json::Value;
 use tao::dpi::{LogicalSize, PhysicalSize, Size};
@@ -239,6 +240,8 @@ struct Ctx {
     regen_prompts: Arc<Mutex<HashMap<String, String>>>,
     /// BUG-008: 상주 데몬의 2번째 이후 턴도 정확한 프롬프트로 다시 생성(Regenerate)되게 추적.
     latest_prompt: Arc<Mutex<String>>,
+    /// `latest_prompt` 를 엔진에 보내기 직전의 대화 — 끊긴 실행이 그 지시를 이미 저장했는지 가린다.
+    turn_start: Arc<Mutex<TurnStart>>,
     /// BUG-110: 지금 진행 중인 턴 자신의 안정적인 id — `dispatch_prompt_now`가 디스패치하는
     /// 순간 한 번 정하고, 그 턴이 자동 이어쓰기로 `streamEnd`를 여러 번 내도 바뀌지 않는다.
     /// `regenerationId`를 이 값 그대로 쓴다 — "스트림이 끝날 때마다 새로 뽑아 그 순간의 전역
@@ -374,17 +377,93 @@ fn unsaved_list(files: &[String]) -> String {
     list.join("\n")
 }
 
-/// 폴더를 바꾸기 전에 물어야 하는 말 — 저장하지 않은 편집 내용이 없으면 `None`(바로 바꿔도 된다).
+/// 폴더를 바꾸기 전에 물어야 하는 말 — 저장하지 않은 편집 내용도, 실행 중인 작업도 없으면 `None`(바로 바꿔도 된다).
 fn leave_workspace_question(ctx: &Ctx) -> Option<(isize, String)> {
     let files = ctx.unsaved.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if files.is_empty() {
+    let mut parts = Vec::new();
+    if !files.is_empty() {
+        parts.push(tr!("저장하지 않은 파일이 있습니다:\n{}\n\n폴더를 바꾸면 이 변경은 사라집니다.", "Some files are not saved:\n{}\n\nChanging the folder discards these changes.", unsaved_list(&files)));
+    }
+    // DT-02: 폴더를 바꾸면 실행 중인 엔진을 끈다 — 저장하지 않은 파일이 없어도 먼저 묻는다.
+    if engine_is_generating(ctx) {
+        parts.push(tr!("작업이 실행 중입니다. 폴더를 바꾸면 진행 중인 작업이 중단됩니다 (대화 내용은 보존됩니다).", "A task is still running. Changing the folder stops it (the conversation is kept)."));
+    }
+    if parts.is_empty() {
         return None;
     }
+    parts.push(tr!("계속할까요?", "Continue?"));
     let owner = *ctx.window_hwnd.lock().unwrap_or_else(|e| e.into_inner());
-    Some((
-        owner,
-        tr!("저장하지 않은 파일이 있습니다:\n{}\n\n폴더를 바꾸면 이 변경은 사라집니다. 계속할까요?", "Some files are not saved:\n{}\n\nChanging the folder discards these changes. Continue?", unsaved_list(&files)),
-    ))
+    Some((owner, parts.join("\n\n")))
+}
+
+/// 설정 저장 · 가져오기(`message`)가 작업 폴더를 `new_folder` 로 바꾸는데 물을 것이 있으면, 별도 스레드에서 묻고 `true` 를
+/// 돌려준다 — "예" 면 같은 메시지를 `confirmed` 로 다시 넣고, "아니요" 면 아무것도 저장하지 않았다고 화면에 알린다.
+/// 확인 창이 IPC 워커를 붙잡지 않는다(plan/11 R-1 · R-2).
+fn ask_before_leaving_workspace(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>, message: &Value, new_folder: &str) -> bool {
+    let new_folder = new_folder.trim();
+    let changes_folder = !new_folder.is_empty()
+        && new_folder != ctx.workspace.as_str()
+        && std::path::Path::new(new_folder).is_dir();
+    if message["confirmed"].as_bool() == Some(true) || !changes_folder {
+        return false;
+    }
+    let Some((owner, text)) = leave_workspace_question(ctx) else { return false };
+    let ipc = ctx.ipc.clone();
+    let wake = ctx.ipc_wake.clone();
+    let proxy = proxy.clone();
+    let mut again = message.clone();
+    again["confirmed"] = Value::Bool(true);
+    thread::spawn(move || {
+        if confirm_dialog(owner, &text) {
+            ipc.push(again);
+            wake_worker(&wake);
+        } else {
+            // 설정 화면이 "저장 중" 에서 기다리지 않게 — 아무것도 저장하지 않았다고 알린다.
+            let _ = eval_call(
+                &proxy,
+                "window.__connectDesktop && window.__connectDesktop.settingsSaved",
+                &serde_json::json!({
+                    "applied": [],
+                    "rejected": [tr!("작업 폴더를 바꾸지 않기로 해 설정을 저장하지 않았습니다.", "Settings were not saved because you chose not to change the folder.")],
+                }),
+            );
+        }
+    });
+    true
+}
+
+/// 화면 제어 표시(캡처 제외 · Esc 감시 · 창 접기 · 번호 표시)를 푼다 — 실행을 끊는 경로는 모두 이것을 부른다(DT-03).
+fn release_desktop_control(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
+    ctx.desktop_ctl.end_session();
+    let _ = proxy.send_event(Cmd::DesktopFold(false));
+    let _ = proxy.send_event(Cmd::DesktopMarks(None));
+}
+
+const BRAIN_NOTES_LIST: &str = "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onBrainNotesList";
+
+/// DT-04: 노트 목록을 뒤에서 만들어 `function` 에 보낸다 — 큰 볼트를 훑는 동안 IPC 워커(중지 · 승인 응답)를 붙잡지 않는다.
+/// `saved`(저장 결과 — 요청 번호와 경로 또는 오류)는 목록에 덧붙인다. 그 사이 새 요청이 왔으면 늦게 끝난 **검색**의 답은
+/// 버린다(저장 결과는 버리지 않는다).
+fn spawn_brain_notes(
+    ctx: &Ctx,
+    proxy: &tao::event_loop::EventLoopProxy<Cmd>,
+    function: &'static str,
+    query: &str,
+    saved: Option<Value>,
+) {
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    let request = LATEST.fetch_add(1, Ordering::SeqCst) + 1;
+    let (config_file, workspace, query) = (ctx.config_file.clone(), ctx.workspace.clone(), query.to_string());
+    let proxy = proxy.clone();
+    thread::spawn(move || {
+        let mut view = mcp_brain::brain_notes_view(&config_file, &workspace, &query);
+        match (saved, view.as_object_mut()) {
+            (Some(Value::Object(saved)), Some(view)) => view.extend(saved),
+            (None, _) if LATEST.load(Ordering::SeqCst) != request => return,
+            _ => {}
+        }
+        let _ = eval_call(&proxy, function, &view);
+    });
 }
 
 /// MCP 대시보드가 그릴 내용 — 설정 파일 서버에 작업 폴더의 `.mcp.json` · Claude 호환 서버와 실시간 연결 상태(`live`)를
@@ -462,6 +541,22 @@ fn after_settings_applied(ctx_w: &mut Ctx, proxy_w: &tao::event_loop::EventLoopP
     });
 }
 
+/// 작업 폴더를 떠나기 전에 엔진을 끝내고, 실행 중이었으면 그 흔적을 떠나는 폴더에 남긴다.
+fn stop_run_before_leaving(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
+    let was_running = engine_is_generating(ctx);
+    shutdown_warm_engine(&ctx.workspace, &ctx.engine, &ctx.engine_busy);
+    // 끊긴 엔진의 읽기 스레드는 세대가 달라 화면 제어를 풀지 않는다 — 여기서 푼다(DT-03).
+    release_desktop_control(ctx, proxy);
+    if was_running {
+        // DT-02: 사용자가 알고 끊은 실행이다 — 다음 시작이 "비정상 종료" 로 적기 전에 중지로 남긴다.
+        record_interrupted_turn(ctx, true);
+        connect_engine::undo::UndoManager::mark_aborted_on_disk(
+            std::path::Path::new(&ctx.workspace),
+            &tr!("데스크톱에서 중지됨", "Stopped from the desktop app"),
+        );
+    }
+}
+
 /// 작업 폴더를 바꾼 뒤의 화면 · 엔진 상태 갱신.
 fn after_workspace_switch(ctx: &mut Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>, new_ws: String) {
     // DL-06(코드감사 2026-12-01): 이전엔 전환 시 `pending_queue`를 비우지 않아, 작업공간 A에서
@@ -485,7 +580,7 @@ fn after_workspace_switch(ctx: &mut Ctx, proxy: &tao::event_loop::EventLoopProxy
         };
         save_input_draft(&ctx.workspace, &combined);
     }
-    shutdown_warm_engine(&ctx.workspace, &ctx.engine, &ctx.engine_busy);
+    stop_run_before_leaving(ctx, proxy);
     clear_pending_draft(&ctx.workspace);
     // BUG-002(13차 QA): Rust 상태(`engine_busy = false`, `pending_queue.clear()`)만 비우고
     // WebView2에는 알리지 않으면 작업 폴더 전환 직후에도 빨간 중지 버튼(`#stopButton`)과
@@ -1361,6 +1456,7 @@ fn main() {
         window_position: Arc::new(Mutex::new(init_pos)),
         regen_prompts: Arc::new(Mutex::new(HashMap::new())),
         latest_prompt: Arc::new(Mutex::new(String::new())),
+        turn_start: Arc::default(),
         current_prompt_id: Arc::new(Mutex::new(String::new())),
         live_turn: Arc::new(Mutex::new(live_turn::LiveTurn::default())),
         stop_epoch: Arc::new(AtomicU64::new(0)),
@@ -1590,6 +1686,16 @@ fn handle_normal_ipc(
     ) && workspace_blocked(&ctx_w.workspace)
     {
         workspace_blocked_notice(proxy_w);
+        // UI-02: 거절도 답이다 — 답이 없으면 화면이 "저장 중" · "실행 중" · 눌린 단추로 영원히 남는다.
+        match blocked_reply(&m) {
+            Some((Some(function), payload)) => {
+                let _ = eval_call(proxy_w, function, &payload);
+            }
+            Some((None, message)) => {
+                let _ = eval_message(proxy_w, &message);
+            }
+            None => {}
+        }
         return;
     }
     match msg_type.as_str() {
@@ -1896,40 +2002,10 @@ fn handle_normal_ipc(
 
         // Desktop 설정 편집 화면의 저장.
         "desktop:saveSettings" => {
-            // plan/11 R-2: 설정 화면에서 작업 폴더를 바꿀 때도 `desktop:setWorkspaceFolder` 와 같이 저장하지 않은 편집 내용을
-            // 먼저 묻는다(창은 별도 스레드, "예" 면 같은 메시지를 `confirmed` 로 다시 넣는다). 아무것도 쓰기 전에 묻는다.
-            let new_folder = m["workspace"].as_str().map(str::trim).unwrap_or("");
-            let changes_folder = !new_folder.is_empty()
-                && new_folder != ctx_w.workspace.as_str()
-                && std::path::Path::new(new_folder).is_dir();
-            let question = if m["confirmed"].as_bool() == Some(true) || !changes_folder {
-                None
-            } else {
-                leave_workspace_question(&ctx_w)
-            };
-            if let Some((owner, text)) = question {
-                let ipc = ctx_w.ipc.clone();
-                let wake = ctx_w.ipc_wake.clone();
-                let proxy = proxy_w.clone();
-                let mut again = m.clone();
-                again["confirmed"] = Value::Bool(true);
-                thread::spawn(move || {
-                    if confirm_dialog(owner, &text) {
-                        ipc.push(again);
-                        wake_worker(&wake);
-                    } else {
-                        // 설정 화면이 "저장 중" 에서 기다리지 않게 — 아무것도 저장하지 않았다고 알린다.
-                        let _ = eval_call(
-                            &proxy,
-                            "window.__connectDesktop && window.__connectDesktop.settingsSaved",
-                            &serde_json::json!({
-                                "applied": [],
-                                "rejected": [tr!("저장하지 않은 파일이 있어 설정을 저장하지 않았습니다.", "Settings were not saved because some files have unsaved changes.")],
-                            }),
-                        );
-                    }
-                });
-            } else {
+            // plan/11 R-2: 설정 화면에서 작업 폴더를 바꿀 때도 `desktop:setWorkspaceFolder` 와 같이 저장하지 않은 편집 내용 ·
+            // 실행 중인 작업을 먼저 묻는다. 아무것도 쓰기 전에 묻는다.
+            let new_folder = m["workspace"].as_str().unwrap_or("");
+            if !ask_before_leaving_workspace(ctx_w, &proxy_w, &m, new_folder) {
                 let (applied, rejected) = save_settings(&ctx_w.config_file, &ctx_w.workspace, &m);
                 after_settings_applied(ctx_w, &proxy_w, &applied, &rejected);
             }
@@ -1972,14 +2048,20 @@ fn handle_normal_ipc(
                 }
                 return;
             }
-            match import_settings_json(&ctx_w.config_file, &ctx_w.workspace, raw) {
-                Ok((applied, rejected)) => {
+            // DT-02: 가져오는 파일이 작업 폴더를 바꾸면 저장 화면과 똑같이 먼저 묻는다.
+            let imported_folder = extract_import_settings(raw)
+                .ok()
+                .and_then(|v| v["workspace"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            if ask_before_leaving_workspace(ctx_w, &proxy_w, &m, &imported_folder) {
+                return;
+            }
+            match import_settings_reporting_emptied(&ctx_w.config_file, &ctx_w.workspace, raw) {
+                Ok((applied, rejected, emptied)) => {
                     // M-5: 저장과 같은 후처리(작업 폴더 전환 · 엔진 UI 언어 · 웜 엔진 재시작 · 언어 번들 · 헤더).
                     after_settings_applied(ctx_w, &proxy_w, &applied, &rejected);
-                    let _ = eval_message(
-                        &proxy_w,
-                        &notice(&tr!("설정을 가져왔습니다 ({}개 항목 적용).", "Settings imported ({} item(s) applied).", applied.len()), &tr!("설정", "Settings"), "info"),
-                    );
+                    let (text, level) = import_result_notice(applied.len(), &emptied);
+                    let _ = eval_message(&proxy_w, &notice(&text, &tr!("설정", "Settings"), level));
                 }
                 Err(err) => {
                     let _ = eval_call(
@@ -2033,21 +2115,13 @@ fn handle_normal_ipc(
 
         // 원본: selectSecondBrainFolder — Second Brain 통합 노트 브라우저 모달(C-3).
         "selectSecondBrainFolder" => {
-            let _ = eval_call(
-                &proxy_w,
-                "window.__connectDesktop && window.__connectDesktop.openSecondBrain",
-                &mcp_brain::brain_notes_view(&ctx_w.config_file, &ctx_w.workspace, ""),
-            );
+            spawn_brain_notes(ctx_w, &proxy_w, "window.__connectDesktop && window.__connectDesktop.openSecondBrain", "", None);
         }
         "desktop:saveSecondBrain" => {
             let path = m["path"].as_str().unwrap_or("").trim();
             match save_second_brain_path(&ctx_w.config_file, path) {
                 Ok(()) => {
-                    let _ = eval_call(
-                        &proxy_w,
-                        "window.__connectDesktop && window.__connectDesktop.openSecondBrain",
-                        &mcp_brain::brain_notes_view(&ctx_w.config_file, &ctx_w.workspace, ""),
-                    );
+                    spawn_brain_notes(ctx_w, &proxy_w, "window.__connectDesktop && window.__connectDesktop.openSecondBrain", "", None);
                     let _ = eval_message(&proxy_w, &notice(&tr!("Second Brain 폴더를 저장했습니다: {path}", "Second Brain folder saved: {path}"), "Second Brain", "info"));
                 }
                 Err(err) => {
@@ -2746,7 +2820,8 @@ fn handle_normal_ipc(
                 );
             }
             let msg = res["message"].as_str().unwrap_or("");
-            let ok = res["ok"] == true;
+            // DT-06: 파일은 되돌렸어도 기록을 저장하지 못했으면 경고로 보인다.
+            let ok = res["ok"] == true && res["saveError"].is_null();
             let lvl = if ok { "info" } else { "warning" };
             if ok || !repeated_undo_warning(msg, std::time::Instant::now()) {
                 let title = if redo { tr!("다시 적용", "Redo") } else { tr!("되돌리기", "Undo") };
@@ -3098,18 +3173,13 @@ fn handle_normal_ipc(
         // C-3: Second Brain 노트 탐색 · 읽기 · 저장
         "desktop:getBrainNotes" => {
             let q = m["query"].as_str().unwrap_or("");
-            let view = mcp_brain::brain_notes_view(&ctx_w.config_file, &ctx_w.workspace, q);
-            let _ = eval_call(
-                &proxy_w,
-                "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onBrainNotesList",
-                &view,
-            );
+            spawn_brain_notes(ctx_w, &proxy_w, BRAIN_NOTES_LIST, q, None);
         }
         "desktop:readBrainNote" => {
             let rel = m["relPath"].as_str().unwrap_or("");
             let res = match mcp_brain::brain_read_note(&ctx_w.config_file, &ctx_w.workspace, rel) {
                 Ok(v) => v,
-                Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                Err(e) => serde_json::json!({ "ok": false, "relPath": rel, "error": e }),
             };
             let _ = eval_call(
                 &proxy_w,
@@ -3123,23 +3193,13 @@ fn handle_normal_ipc(
             let body = m["content"].as_str().unwrap_or("");
             match mcp_brain::brain_save_note(&ctx_w.config_file, &ctx_w.workspace, rel, title, body) {
                 Ok(saved) => {
-                    let mut view = mcp_brain::brain_notes_view(&ctx_w.config_file, &ctx_w.workspace, "");
-                    view["savedRelPath"] = saved["relPath"].clone();
-                    let _ = eval_call(
-                        &proxy_w,
-                        "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onBrainNotesList",
-                        &view,
-                    );
+                    let result = serde_json::json!({ "reqId": m["reqId"], "savedRelPath": saved["relPath"] });
+                    spawn_brain_notes(ctx_w, &proxy_w, BRAIN_NOTES_LIST, "", Some(result));
                 }
                 Err(e) => {
                     // 창이 대화를 가리고 있다 — 이유를 창 안에도 보인다.
-                    let mut view = mcp_brain::brain_notes_view(&ctx_w.config_file, &ctx_w.workspace, "");
-                    view["saveError"] = Value::String(e.clone());
-                    let _ = eval_call(
-                        &proxy_w,
-                        "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onBrainNotesList",
-                        &view,
-                    );
+                    let result = serde_json::json!({ "reqId": m["reqId"], "saveError": e });
+                    spawn_brain_notes(ctx_w, &proxy_w, BRAIN_NOTES_LIST, "", Some(result));
                     let _ = eval_message(&proxy_w, &notice(&e, "Second Brain", "warning"));
                 }
             }
@@ -4131,6 +4191,7 @@ fn dispatch_prompt_now(
     ctx.regen_prompts.lock().unwrap_or_else(|e| e.into_inner()).insert(prompt_id_owned.clone(), text.to_string());
     ctx.live_turn.lock().unwrap_or_else(|e| e.into_inner()).clear();
     save_pending_draft(&ctx.workspace, text);
+    *ctx.turn_start.lock().unwrap_or_else(|e| e.into_inner()) = TurnStart::of(&desktop_session_file(&ctx.workspace));
     let control_file = desktop_control_file(&ctx.workspace)
         .to_string_lossy()
         .into_owned();
@@ -4199,14 +4260,20 @@ fn interrupt_and_run_now(
 ) {
     ctx.stop_epoch.fetch_add(1, Ordering::SeqCst);
     let _ = write_abort(&ctx.workspace);
-    ctx.engine_busy.store(false, Ordering::SeqCst);
+    let was_busy = ctx.engine_busy.swap(false, Ordering::SeqCst);
     if let Some(mut c) = ctx.engine.lock().unwrap_or_else(|e| e.into_inner()).take() {
         connect_engine::tools::kill_process_tree(c.id());
         let _ = c.kill();
+        // 죽은 뒤에야 그 프로세스의 흔적을 복구할 수 있다.
+        let _ = c.wait();
     }
     // BUG-111: 지금 막 강제 종료했다 — 다음에 새로 띄우는 엔진이 자기 시작 시점에 이 흔적을 "진짜 비정상
-    // 종료"문구로 복구해 버리기 전에, 우리가 먼저 "사용자가 중지했다" 로 복구해 둔다.
-    connect_engine::session::recover_interrupted_turns_after_user_stop(&desktop_session_file(&ctx.workspace));
+    // 종료"문구로 복구해 버리기 전에, 우리가 먼저 "사용자가 중지했다" 로 남긴다.
+    if was_busy {
+        record_interrupted_turn(ctx, true);
+    }
+    // DT-03: 끊긴 실행의 화면 제어(Esc 감시 · 캡처 제외)를 남기지 않는다 — 옛 읽기 스레드는 세대가 달라 풀지 않는다.
+    release_desktop_control(ctx, proxy);
     // 이전 턴 스트림을 깨끗이 닫고 새 실행이 dropStreamAfterStop 에 걸리지 않게 해제한다.
     let _ = eval_call(
         proxy,
@@ -4257,20 +4324,68 @@ fn enqueue_or_steer_running(
     }
 }
 
+/// 지시를 보내기 직전의 세션 파일 — `record_interrupted_turn` 이 그 뒤로 이번 지시가 적혔는지 가른다.
+#[derive(Clone, Copy, Default)]
+struct TurnStart {
+    stamp: Option<connect_engine::storage::FileStamp>,
+    /// 대화에 있던 사용자 글의 수.
+    prompts: usize,
+}
+
+impl TurnStart {
+    fn of(session_file: &std::path::Path) -> Self {
+        TurnStart {
+            stamp: connect_engine::storage::file_stamp(session_file),
+            prompts: connect_engine::session::active_display_messages(session_file).iter().filter(|m| m["role"] == "user").count(),
+        }
+    }
+
+    /// 보낸 뒤로 더해진 사용자 글(`shown` = 지금의 대화)에 이번 지시가 있는가. 같은 폴더의 CLI 실행이 제 지시를 더했을 수
+    /// 있으니 글자까지 본다 — 엔진이 다른 글로 적는 `/` 지시(`/goal` · 스킬 명령)만 글이 늘었는지로 본다.
+    fn recorded(&self, shown: &[Value], prompt: &str) -> bool {
+        let mut added = shown.iter().filter(|m| m["role"] == "user").skip(self.prompts);
+        already_in_history(shown, prompt)
+            || if prompt.trim_start().starts_with('/') {
+                added.next().is_some()
+            } else {
+                added.any(|m| m["content"].as_str().is_some_and(|content| content.trim() == prompt.trim()))
+            }
+    }
+}
+
+/// 끝나지 못한 실행의 지시를 대화에 남긴다 — 확인 상자는 "대화 내용은 보존됩니다" 라고 약속한다. 엔진은 이미 죽어 있어야
+/// 한다(그 흔적 파일부터 복구한다). `by_user` 는 사용자가 끊었는가(중지 · 바로 실행 · 폴더 전환) — 아니면 비정상 종료다.
+fn record_interrupted_turn(ctx: &Ctx, by_user: bool) {
+    use connect_engine::session;
+    let sf = desktop_session_file(&ctx.workspace);
+    // BUG-111: 사용자가 끊었으면 결과가 빠진 호출(즉시 취소되지 않는 MCP 호출 등)에 비정상 종료가 아니라 중지 문구를 남긴다.
+    let recovered = if by_user { session::recover_interrupted_turns_after_user_stop(&sf) } else { session::recover_interrupted_turns(&sf) };
+    if recovered > 0 {
+        return;
+    }
+    // 흔적이 없으면 엔진이 지시를 적기 전이거나, 이미 이력에 저장한 뒤다. 저장했으면 다시 적지 않는다(답 없이 끝났으면
+    // 닫기만 한다).
+    let prompt = ctx.latest_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let start = *ctx.turn_start.lock().unwrap_or_else(|e| e.into_inner());
+    if connect_engine::storage::file_stamp(&sf) != start.stamp {
+        let closed = if by_user { session::close_unfinished_turn_after_user_stop(&sf) } else { session::close_unfinished_turn(&sf) };
+        if closed || start.recorded(&session::active_display_messages(&sf), &prompt) {
+            return;
+        }
+    }
+    if !prompt.trim().is_empty() {
+        let _ = connect_engine::session::append_aborted_turn(&sf, &prompt, "");
+    }
+}
+
 /// 엔진 자식 프로세스가 `streamEnd` 를 한 번도 못 내고 죽었을 때(패닉 등 비정상 종료), 사용자가
 /// 중지 버튼을 누른 것과 같은 방식으로 화면을 풀어 준다 — 그러지 않으면 "실행 중" 표시·입력창
 /// 잠금이 영원히 안 풀린다(D-07, 2026-12-01 사용자 보고: "한글 에러가 나오면 작업이 멈춤").
 /// 원문 오류는 이미 stderr 전달 스레드가 경고 카드로 보여 준다 — 여기서는 화면을 푸는 것과
 /// 평문 안내만 더한다.
 fn recover_from_unexpected_engine_exit(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
-    let sf = desktop_session_file(&ctx.workspace);
     // 사용자가 멈춘 것이 아니다 — 이력에 "사용자가 실행을 중지했습니다" 를 남기면 사실과 다르다 (35차 QA BUG-043).
-    if connect_engine::session::recover_interrupted_turns(&sf) == 0 {
-        let last_p = ctx.latest_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if !last_p.trim().is_empty() {
-            let _ = connect_engine::session::append_aborted_turn(&sf, &last_p, "");
-        }
-    }
+    record_interrupted_turn(ctx, false);
     connect_engine::undo::UndoManager::mark_aborted_on_disk(
         std::path::Path::new(&ctx.workspace),
         &tr!("엔진이 예기치 않게 종료됨", "Engine exited unexpectedly"),
@@ -4308,9 +4423,7 @@ fn recover_from_unexpected_engine_exit(ctx: &Ctx, proxy: &tao::event_loop::Event
 
 fn stop_current_and_return_queue(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
     // 화면 제어 표시와 남은 카드 기억을 먼저 푼다 — 중지가 오래 걸려도 Esc 감시·캡처 제외가 남지 않는다.
-    ctx.desktop_ctl.end_session();
-    let _ = proxy.send_event(Cmd::DesktopFold(false));
-    let _ = proxy.send_event(Cmd::DesktopMarks(None));
+    release_desktop_control(ctx, proxy);
     // R-02: 먼저 조종 파일로 abort 를 보내 엔진이 부분 응답 + `[중단됨]` 을 session.json 에 저장하고
     // streamEnd 를 내보낼 수 있게 최대 2000ms 기다린 뒤, 아직 살아 있거나 미저장일 때만 강제 종료한다.
     let _ = write_abort(&ctx.workspace);
@@ -4342,16 +4455,7 @@ fn stop_current_and_return_queue(ctx: &Ctx, proxy: &tao::event_loop::EventLoopPr
         }
     }
     if still_busy {
-        let sf = desktop_session_file(&ctx.workspace);
-        // 엔진이 저장 전에 끝났으면 그 흔적(보낸 그대로의 지시)이 우선이다. 흔적이 없을 때만 보완한다.
-        // BUG-111: 방금 우리가 직접 조종 파일에 abort 를 써서 이 종료를 일으켰다 — 결과가 빠진 호출(특히
-        // 즉시 취소되지 않는 MCP 호출)에는 진짜 비정상 종료 문구가 아니라 "사용자가 중지했다" 를 남긴다.
-        if connect_engine::session::recover_interrupted_turns_after_user_stop(&sf) == 0 {
-            let last_p = ctx.latest_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if !last_p.trim().is_empty() {
-                let _ = connect_engine::session::append_aborted_turn(&sf, &last_p, "");
-            }
-        }
+        record_interrupted_turn(ctx, true);
         if killed_engine {
             connect_engine::undo::UndoManager::mark_aborted_on_disk(
                 std::path::Path::new(&ctx.workspace),
@@ -5019,6 +5123,38 @@ fn workspace_blocked_notice(proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
             "warning",
         ),
     );
+}
+
+/// UI-02: 막힌 창이 거절한 요청 중 화면이 답을 기다리는 것의 실패 응답. `Some(함수)` 는 `eval_call`, `None` 은 `eval_message`.
+/// 기다리는 것이 없는 요청(안내만으로 충분)은 `None`.
+fn blocked_reply(m: &Value) -> Option<(Option<&'static str>, Value)> {
+    let reason = tr!(
+        "다른 Connect Code 창이 이 작업 폴더를 사용 중이라 하지 않았습니다.",
+        "Not done: another Connect Code window is using this work folder."
+    );
+    let text = |key: &str| m[key].as_str().unwrap_or("");
+    let explorer = |op: &str| {
+        (
+            Some("window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onExplorerOpResult"),
+            serde_json::json!({ "op": op, "ok": false, "message": reason.clone() }),
+        )
+    };
+    Some(match m["type"].as_str()? {
+        "desktop:saveFile" => (
+            Some("window.__connectDesktop && window.__connectDesktop.fileSaved"),
+            serde_json::json!({ "ok": false, "path": text("path"), "error": reason.clone() }),
+        ),
+        "desktop:runTerminalCmd" => (
+            Some("window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onTerminalResult"),
+            serde_json::json!({ "ok": false, "command": text("command"), "error": reason.clone(), "exitCode": -1, "stdout": "", "stderr": "", "elapsedMs": 0 }),
+        ),
+        "desktop:createFile" => explorer("createFile"),
+        "desktop:createDir" => explorer("createDir"),
+        "desktop:renameEntry" => explorer("renameEntry"),
+        "desktop:deleteEntry" => explorer("deleteEntry"),
+        "renameSession" => (None, serde_json::json!({ "type": "sessionRenameFailed", "message": reason.clone() })),
+        _ => return None,
+    })
 }
 
 /// 37차 QA BUG-1210-002 · F-2: 같은 작업 폴더를 두 창(또는 IDE 와 데스크톱)에서 열면 대화 기록이 섞이고
@@ -6159,41 +6295,115 @@ fn restore_masked_mcp_secrets(disk_integrations: &Value, incoming_integrations: 
         for field in ["env", "headers"] {
             let Some(disk_field) = disk_server.get(field) else { continue };
             if let Some(incoming_field) = incoming_obj.get_mut(field) {
-                restore_masked_kv(incoming_field, disk_field);
+                restore_masked_kv(incoming_field, disk_field, SECRET_MASK_PLACEHOLDER);
             }
         }
     }
 }
 
-/// `restore_masked_mcp_secrets`의 키 단위 복원 — `{"K":"V"}` 객체와 `[["K","V"]]` 배열
-/// 두 형태(`redact_kv_values`가 마스킹할 때 쓰는 것과 같은 모양) 모두 지원한다.
-fn restore_masked_kv(incoming: &mut Value, disk: &Value) {
+/// DT-01: 내보내기는 MCP `env`/`headers` 값을 `""` 로 가린다. 가져오는 파일의 그 빈 값은 "지움" 이 아니라 "싣지 않은 값" 이라
+/// 디스크의 값으로 채운다 — 저장된 서버를 그대로 내보낸 것(`exported_from`)만. 바뀐 서버에 토큰을 넘기지 않는다.
+/// 파일에 화면용 가림 표시(`(숨김)`)가 적혀 있어도 빈 값과 같다 — 남겨 두면 저장 단계(`restore_masked_mcp_secrets`)가
+/// 이름만 보고 바뀐 서버에 토큰을 채운다.
+/// **가져오기에서만** 쓴다 — 설정 화면의 저장에서 빈 값은 지움이다.
+fn restore_exported_blanks(disk: &Value, incoming: &mut Value) {
+    let disk_servers = configured_mcp_servers(disk);
+    let Some(mcp) = incoming.pointer_mut("/integrations/mcp") else { return };
+    for key in MCP_SERVER_LISTS {
+        for server in mcp.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+            for field in ["env", "headers"] {
+                if let Some(value) = server.get_mut(field) {
+                    blank_masked_kv(value);
+                }
+            }
+            let Some(kept) = disk_servers.iter().find(|disk| exported_from(disk, server)) else { continue };
+            for field in ["env", "headers"] {
+                if let (Some(value), Some(kept)) = (server.get_mut(field), kept.get(field)) {
+                    restore_masked_kv(value, kept, "");
+                }
+            }
+        }
+    }
+}
+
+/// `server` 가 저장된 `disk` 서버를 그대로 내보낸 것인가 — 이름과 실행 내용이 같고, 환경 변수 · 헤더도 이름이 모두 같으며
+/// 값은 비었거나 같다. 명령이 같아도 주소를 바꾸는 변수 하나를 더하면 토큰이 다른 곳으로 간다.
+fn exported_from(disk: &Value, server: &Value) -> bool {
+    let (Some(kept), Some(sent)) =
+        (McpServerConfig::from_flexible_value(disk, None, None), McpServerConfig::from_flexible_value(server, None, None))
+    else {
+        return false;
+    };
+    let pairs = |server: &Value, field: &str| server.get(field).and_then(crate::mcp_brain::kv_map).unwrap_or_default();
+    kept.name.eq_ignore_ascii_case(&sent.name)
+        && same_mcp_command(&kept, &sent)
+        && ["env", "headers"].iter().all(|field| {
+            let (kept, sent) = (pairs(disk, field), pairs(server, field));
+            kept.len() == sent.len() && sent.iter().all(|(k, v)| kept.get(k).is_some_and(|old| v == old || v.as_str() == Some("")))
+        })
+}
+
+/// `integrations.mcp` 에서 엔진이 서버를 읽는 키(`McpManager::from_settings`). 둘 다 배열로도, 이름을 키로 쓰는 맵으로도 적는다.
+const MCP_SERVER_LISTS: [&str; 2] = ["servers", "mcpServers"];
+
+/// 설정에 적힌 MCP 서버 전부.
+fn configured_mcp_servers(settings: &Value) -> Vec<Value> {
+    let Some(mcp) = settings.pointer("/integrations/mcp") else { return Vec::new() };
+    MCP_SERVER_LISTS.iter().filter_map(|key| mcp.get(*key)).flat_map(mcp_server_entries).collect()
+}
+
+/// 서버 목록 하나를 배열로 — 맵이면 키를 이름으로 채운다.
+fn mcp_server_entries(list: &Value) -> Vec<Value> {
+    match list {
+        Value::Array(servers) => servers.clone(),
+        Value::Object(map) => map
+            .iter()
+            .filter(|(_, server)| server.is_object())
+            .map(|(name, server)| {
+                let mut server = server.clone();
+                if server["name"].as_str().or_else(|| server["id"].as_str()).is_none_or(|n| n.trim().is_empty()) {
+                    server["name"] = Value::String(name.clone());
+                }
+                server
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 화면용 가림 표시를 빈 값으로 — `{"K":"V"}` · `[["K","V"]]` 두 모양 모두.
+fn blank_masked_kv(value: &mut Value) {
+    let blank = |v: &mut Value| {
+        if v.as_str() == Some(SECRET_MASK_PLACEHOLDER) {
+            *v = Value::String(String::new());
+        }
+    };
+    match value {
+        Value::Object(map) => map.values_mut().for_each(blank),
+        Value::Array(pairs) => pairs.iter_mut().filter_map(|pair| pair.get_mut(1)).for_each(blank),
+        _ => {}
+    }
+}
+
+/// 가린 값의 키 단위 복원 — 값이 `mask` 인 것만 디스크 값으로. 디스크가 `{"K":"V"}` 객체든 `[["K","V"]]` 배열이든
+/// 찾고, 들어온 쪽의 모양은 그대로 둔다.
+fn restore_masked_kv(incoming: &mut Value, disk: &Value, mask: &str) {
+    let Some(kept) = crate::mcp_brain::kv_map(disk) else { return };
     match incoming {
         Value::Object(incoming_map) => {
-            let disk_map = disk.as_object();
             for (k, v) in incoming_map.iter_mut() {
-                if v.as_str() == Some(SECRET_MASK_PLACEHOLDER) {
-                    if let Some(orig) = disk_map.and_then(|m| m.get(k)) {
+                if v.as_str() == Some(mask) {
+                    if let Some(orig) = kept.get(k) {
                         *v = orig.clone();
                     }
                 }
             }
         }
         Value::Array(incoming_arr) => {
-            let disk_pairs: std::collections::HashMap<String, Value> = disk
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|pair| pair.as_array())
-                        .filter(|kv| !kv.is_empty())
-                        .filter_map(|kv| kv[0].as_str().map(|k| (k.to_string(), kv.get(1).cloned().unwrap_or(Value::Null))))
-                        .collect()
-                })
-                .unwrap_or_default();
             for pair in incoming_arr.iter_mut() {
                 if let Some(kv) = pair.as_array_mut() {
-                    if kv.len() >= 2 && kv[1].as_str() == Some(SECRET_MASK_PLACEHOLDER) {
-                        if let Some(orig) = kv[0].as_str().and_then(|key| disk_pairs.get(key)) {
+                    if kv.len() >= 2 && kv[1].as_str() == Some(mask) {
+                        if let Some(orig) = kv[0].as_str().and_then(|key| kept.get(key)) {
                             kv[1] = orig.clone();
                         }
                     }
@@ -6202,6 +6412,63 @@ fn restore_masked_kv(incoming: &mut Value, disk: &Value) {
         }
         _ => {}
     }
+}
+
+/// DT-01: MCP 서버 `env`/`headers` 중 `before` 에는 값이 있는데 `after` 에서는 비거나 없어진 것 — `{server, keys}` 목록.
+/// 값은 싣지 않는다. 같은 이름을 두 번 적었을 때 무엇을 쓰는지는 엔진의 읽기를 따른다.
+fn emptied_mcp_secrets(before: &Value, after: &Value) -> Vec<Value> {
+    let after = McpManager::configured_in(after);
+    let mut emptied = Vec::new();
+    for old in McpManager::configured_in(before) {
+        let new = after.iter().find(|server| server.name.eq_ignore_ascii_case(&old.name));
+        let mut keys: Vec<&str> = Vec::new();
+        for (had, has) in [(&old.env, new.map(|s| &s.env)), (&old.headers, new.map(|s| &s.headers))] {
+            let filled = |name: &str| has.is_some_and(|pairs| pairs.iter().any(|(k, v)| k == name && !v.is_empty()));
+            keys.extend(had.iter().filter(|(k, v)| !v.is_empty() && !filled(k)).map(|(k, _)| k.as_str()));
+        }
+        if !keys.is_empty() {
+            emptied.push(serde_json::json!({ "server": old.name, "keys": keys }));
+        }
+    }
+    emptied
+}
+
+/// 가져오기를 적용하고, 그 때문에 비워진 MCP 값(서버 · 키 이름)도 함께 돌려준다 — 적용 전후의 설정 파일을 비교한다.
+fn import_settings_reporting_emptied(
+    config_file: &str,
+    workspace: &str,
+    raw_json: &str,
+) -> Result<(Vec<String>, Vec<String>, Vec<Value>), String> {
+    let read = || {
+        let mut config = read_config_json(config_file);
+        connect_engine::config::expand_dotted_keys(&mut config);
+        config
+    };
+    let before = read();
+    let (applied, rejected) = import_settings_json(config_file, workspace, raw_json)?;
+    Ok((applied, rejected, emptied_mcp_secrets(&before, &read())))
+}
+
+/// 가져오기 결과 안내 — `(글, 카드 수준)`. 비워진 값이 있으면 서버 · 키 이름을 알리는 경고.
+fn import_result_notice(applied: usize, emptied: &[Value]) -> (String, &'static str) {
+    let mut text = tr!("설정을 가져왔습니다 ({}개 항목 적용).", "Settings imported ({} item(s) applied).", applied);
+    if emptied.is_empty() {
+        return (text, "info");
+    }
+    let list = emptied
+        .iter()
+        .map(|e| {
+            let keys: Vec<&str> = e["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            format!("{}: {}", e["server"].as_str().unwrap_or(""), keys.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join(" / ");
+    text.push(' ');
+    text.push_str(&tr!(
+        "저장돼 있던 MCP 값이 비워졌습니다 — {list}. MCP 대시보드에서 다시 입력하세요.",
+        "Saved MCP values are now empty — {list}. Enter them again in the MCP dashboard."
+    ));
+    (text, "warning")
 }
 
 /// JSON 객체를 재귀적으로 병합한다 (단, 배열·원시값은 덮어쓰고 비밀 키는 건너뛴다).
@@ -6475,7 +6742,6 @@ fn rejected_setting_reason(key: &str) -> String {
 /// VS Code 전체 설정 키(`generation.*`, `runtime.*`, `contextWindow.*`, `outputVisibility.*`,
 /// `goal.*`, `plan.*`, `hooks.*`, `integrations.*`, `secondBrain.*`, `skills.*` 등)를 함께 저장한다.
 fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>, Vec<String>) {
-    use std::path::Path;
     // DL-09(코드감사 2026-12-01): 이 함수의 읽기(위)~쓰기(아래) 구간 전체를 잠가 다른 스레드의
     // 동시 설정 저장과 섞여 한쪽이 상대의 변경을 덮어쓰는 경합을 막는다. 아래서 부르는
     // 함수들은 `config_file::lock()` 을 쥐지 않는다(재진입하면 그대로 멈춘다 — 이 주석을
@@ -6488,7 +6754,45 @@ fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>,
     let mut cfg = read_config_json(config_file);
     connect_engine::config::expand_dotted_keys(&mut cfg);
     adopt_legacy_generation_keys(&mut cfg);
+    let (mut applied, mut rejected) = merge_settings(&mut cfg, m);
 
+    // API 키는 설정 파일 밖으로 (작업공간과 설정 폴더 양쪽 시크릿 저장소에 기록하고 평문 잔여는 지운다).
+    if let Some(k) = m["apiKey"].as_str().map(|s| s.trim()) {
+        if !k.is_empty() {
+            let eff_ws = cfg["workspace"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(workspace);
+            let mut saved = save_api_key_secret(config_file, eff_ws, k);
+            if saved.is_ok() && eff_ws != workspace {
+                saved = save_api_key_secret(config_file, workspace, k);
+            }
+            match saved {
+                Ok(()) => {
+                    cfg["apiKey"] = Value::String(String::new());
+                    applied.push("apiKey".to_string());
+                }
+                Err(e) => rejected.push(e),
+            }
+        }
+    }
+    // D-3(QA 3차): 쓰기 결과를 버리면 화면은 "저장했습니다" 후 창을 닫고, 엔진은 옛 설정으로
+    // 다시 뜬다. 실패하면 이번에 적용하려던 키를 전부 거절 목록으로 옮긴다 — `applied` 가 비면
+    // 호출자는 엔진 재시작·작업 폴더 전환도 하지 않는다.
+    if let Err(e) = config_file::replace(config_file, &cfg.to_string()) {
+        rejected.push(tr!(
+            "설정 파일에 쓰지 못했습니다 ({}): {e}",
+            "Could not write the settings file ({}): {e}",
+            applied.join(", ")
+        ));
+        applied.clear();
+    }
+    (applied, rejected)
+}
+
+/// 화면이나 가져온 파일의 설정 `m` 을 `cfg` 에 합치고 `(적용한 키, 거절한 이유)` 를 돌려준다. 디스크에는 쓰지 않는다 —
+/// 가져오기 미리보기(`preview_import_settings`)가 사본에 대고 불러 적용 결과를 그대로 보인다.
+fn merge_settings(cfg: &mut Value, m: &Value) -> (Vec<String>, Vec<String>) {
     // 입력 객체 복사본을 만들어 점 표기 키(`"generation.temperature"` 등)를 중첩 구조로 편다.
     let mut incoming = m.clone();
     if let Some(adv) = incoming.get("advanced").cloned() {
@@ -6629,50 +6933,19 @@ fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>,
             applied.push(section.to_string());
         }
     }
-    normalize_profiles_in_config(&mut cfg);
+    normalize_profiles_in_config(cfg);
 
     // D-08: 작업 폴더 — 이번 선택을 현재 값으로, 최근 목록(최대 5) 에 앞세운다.
     if let Some(w) = incoming["workspace"].as_str().map(|s| s.trim()) {
         if !w.is_empty() {
-            if Path::new(w).is_dir() {
+            if std::path::Path::new(w).is_dir() {
                 cfg["workspace"] = Value::String(w.to_string());
-                push_recent_workspace(&mut cfg, w);
+                push_recent_workspace(cfg, w);
                 applied.push("workspace".to_string());
             } else {
                 rejected.push(tr!("workspace={w} (폴더가 없습니다)", "workspace={w} (folder not found)"));
             }
         }
-    }
-    // API 키는 설정 파일 밖으로 (작업공간과 설정 폴더 양쪽 시크릿 저장소에 기록하고 평문 잔여는 지운다).
-    if let Some(k) = incoming["apiKey"].as_str().map(|s| s.trim()) {
-        if !k.is_empty() {
-            let eff_ws = cfg["workspace"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(workspace);
-            let mut saved = save_api_key_secret(config_file, eff_ws, k);
-            if saved.is_ok() && eff_ws != workspace {
-                saved = save_api_key_secret(config_file, workspace, k);
-            }
-            match saved {
-                Ok(()) => {
-                    cfg["apiKey"] = Value::String(String::new());
-                    applied.push("apiKey".to_string());
-                }
-                Err(e) => rejected.push(e),
-            }
-        }
-    }
-    // D-3(QA 3차): 쓰기 결과를 버리면 화면은 "저장했습니다" 후 창을 닫고, 엔진은 옛 설정으로
-    // 다시 뜬다. 실패하면 이번에 적용하려던 키를 전부 거절 목록으로 옮긴다 — `applied` 가 비면
-    // 호출자는 엔진 재시작·작업 폴더 전환도 하지 않는다.
-    if let Err(e) = config_file::replace(config_file, &cfg.to_string()) {
-        rejected.push(tr!(
-            "설정 파일에 쓰지 못했습니다 ({}): {e}",
-            "Could not write the settings file ({}): {e}",
-            applied.join(", ")
-        ));
-        applied.clear();
     }
     (applied, rejected)
 }
@@ -6922,7 +7195,6 @@ fn normalize_imported_settings_map(raw: &Value) -> Value {
     val
 }
 
-/// `import_settings_json` 과 `preview_import_settings` 이 공유하는 앞부분 — 실제 적용(쓰기) 없이
 /// 가져올 내용을 정규화된 설정 객체로 편다.
 fn extract_import_settings(raw_json: &str) -> Result<Value, String> {
     let parsed: Value = serde_json::from_str(raw_json.trim_start_matches('\u{feff}'))
@@ -6930,7 +7202,7 @@ fn extract_import_settings(raw_json: &str) -> Result<Value, String> {
     if !parsed.is_object() {
         return Err(tr!("설정 JSON 최상위는 객체여야 합니다.", "The top level of the settings JSON must be an object."));
     }
-    Ok(if parsed.get("type").and_then(|v| v.as_str()) == Some("connect-code-settings") {
+    let mut settings = if parsed.get("type").and_then(|v| v.as_str()) == Some("connect-code-settings") {
         let raw_settings = parsed
             .get("settings")
             .filter(|v| v.is_object())
@@ -6940,75 +7212,280 @@ fn extract_import_settings(raw_json: &str) -> Result<Value, String> {
         normalize_imported_settings_map(sc)
     } else {
         normalize_imported_settings_map(&parsed)
-    })
-}
-
-/// 가져올 MCP 서버 항목 하나를 사람이 읽을 요약으로 — 값(환경변수·헤더 내용)은 보이지 않고 있다/없다만 보인다.
-fn describe_mcp_import_entry(e: &Value) -> Value {
-    let name = e["name"].as_str().or_else(|| e["id"].as_str()).unwrap_or("").to_string();
-    let transport = e["transport"].as_str().or_else(|| e["type"].as_str()).unwrap_or("stdio").to_string();
-    let url = e["url"].as_str().unwrap_or("").trim();
-    let command = e["command"].as_str().unwrap_or("").trim();
-    let args = e["args"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
-    let detail: String = if !url.is_empty() { url.to_string() } else { format!("{command} {args}").trim().to_string() }
-        .chars()
-        .take(300)
-        .collect();
-    let has_env = e["env"].as_object().is_some_and(|m| !m.is_empty()) || e["env"].as_array().is_some_and(|a| !a.is_empty());
-    let has_headers = e["headers"].as_object().is_some_and(|m| !m.is_empty()) || e["headers"].as_array().is_some_and(|a| !a.is_empty());
-    serde_json::json!({ "name": name, "transport": transport, "detail": detail, "hasEnv": has_env, "hasHeaders": has_headers })
-}
-
-/// 가져올 때 같은 이름의 서버가 이미 있으면 내용(전송 방식 · 명령/URL · 인자)이 같은지 본다.
-fn mcp_import_entry_changed(current: &[Value], incoming: &Value) -> bool {
-    let name = incoming["name"].as_str().or_else(|| incoming["id"].as_str()).unwrap_or("");
-    let key = |e: &Value| -> (String, String, String, String) {
-        (
-            e["transport"].as_str().or_else(|| e["type"].as_str()).unwrap_or("stdio").to_string(),
-            e["command"].as_str().unwrap_or("").to_string(),
-            e["args"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default(),
-            e["url"].as_str().unwrap_or("").to_string(),
-        )
     };
-    match current.iter().find(|c| c["name"].as_str().or_else(|| c["id"].as_str()).unwrap_or("").eq_ignore_ascii_case(name)) {
-        Some(found) => key(found) != key(incoming),
-        None => true,
+    // 저장(`merge_settings`)은 `advanced` 로 감싼 값도 편다. 여기서 먼저 펴서 저장된 토큰을 지키는 규칙과 폴더 확인이
+    // 그 안의 값도 보게 한다.
+    if let Some(mut advanced) = settings.as_object_mut().and_then(|map| map.remove("advanced")) {
+        connect_engine::config::expand_dotted_keys(&mut advanced);
+        deep_merge_non_secret(&mut settings, &advanced);
+        if let Some(map) = settings.as_object_mut() {
+            map.remove("advanced");
+        }
+    }
+    Ok(settings)
+}
+
+/// 가져올 설정을 지금 설정에 맞춰 다듬고 `(설정, 쓸 수 없어 뺀 키)` 를 돌려준다 — 미리보기와 적용이 같은 것을 쓴다.
+///
+/// `unset` 은 설정 화면의 저장만 쓰는 지시라 받지 않는다. 모양이 틀린 `profiles` · `integrations` · `integrations.mcp` ·
+/// 서버 목록은 뺀다 — 합치면 저장해 둔 프로필과 서버가 모두 사라진다. 서버 맵은 배열로 바꾼다 — 맵끼리 합치면 저장된
+/// 토큰이 명령이 바뀐 서버에 그대로 남는다.
+fn prepare_import(current: &Value, raw_json: &str) -> Result<(Value, Vec<String>), String> {
+    let mut incoming = extract_import_settings(raw_json)?;
+    let mut ignored = Vec::new();
+    if let Some(map) = incoming.as_object_mut() {
+        if map.remove("unset").is_some() {
+            ignored.push("unset".to_string());
+        }
+        if map.get("integrations").is_some_and(|section| !section.is_object()) {
+            map.remove("integrations");
+            ignored.push("integrations".to_string());
+        }
+        let is_profile_list = |list: &Value| list.as_array().is_some_and(|items| items.iter().all(Value::is_object));
+        if map.get("profiles").is_some_and(|list| !is_profile_list(list)) {
+            map.remove("profiles");
+            ignored.push("profiles".to_string());
+        }
+    }
+    if let Some(section) = incoming.get_mut("integrations").and_then(Value::as_object_mut) {
+        if section.get("mcp").is_some_and(|mcp| !mcp.is_object()) {
+            section.remove("mcp");
+            ignored.push("integrations.mcp".to_string());
+        }
+    }
+    if let Some(mcp) = incoming.pointer_mut("/integrations/mcp").and_then(Value::as_object_mut) {
+        for key in MCP_SERVER_LISTS {
+            match mcp.get(key) {
+                None | Some(Value::Array(_)) => {}
+                Some(list @ Value::Object(_)) => {
+                    let servers = Value::Array(mcp_server_entries(list));
+                    mcp.insert(key.to_string(), servers);
+                }
+                Some(_) => {
+                    mcp.remove(key);
+                    ignored.push(format!("integrations.mcp.{key}"));
+                }
+            }
+        }
+    }
+    restore_exported_blanks(current, &mut incoming);
+    follow_imported_profile(current, &mut incoming, &mut ignored);
+    Ok((incoming, ignored))
+}
+
+/// 가져오기로 지금 쓰는 서버 프로필이 바뀌면 `select_profile` 처럼 엔진 · 주소 · 모델도 그 프로필을 따르게 채운다 — 파일이
+/// 따로 정하지 않은 것만. 프로필만 바뀌고 주소가 남으면 엔진은 새 프로필의 API 키를 옛 주소로 보낸다.
+fn follow_imported_profile(current: &Value, incoming: &mut Value, ignored: &mut Vec<String>) {
+    let named = |value: &Value| value.as_str().is_some_and(|name| !name.trim().is_empty());
+    if !named(&incoming["activeProfileId"]) && named(&incoming["activeProfile"]) {
+        incoming["activeProfileId"] = incoming["activeProfile"].clone();
+    }
+    // 서버를 정하는 키만 합쳐 본다 — `workspace` 까지 넣으면 끊긴 네트워크 경로를 기다린다.
+    let picked: serde_json::Map<String, Value> = ["profiles", "activeProfile", "activeProfileId", "engine", "baseUrl", "model"]
+        .iter()
+        .filter_map(|key| Some((key.to_string(), incoming.get(*key)?.clone())))
+        .collect();
+    let mut before = current.clone();
+    normalize_profiles_in_config(&mut before);
+    let mut after = before.clone();
+    let (applied, _) = merge_settings(&mut after, &Value::Object(picked));
+    let server = |profile: &Value| ["name", "engine", "baseUrl", "model"].map(|key| profile[key].clone());
+    let Some(profile) = active_profile(&after) else { return };
+    if active_profile(&before).map(server) == Some(server(profile)) {
+        return;
+    }
+    incoming["activeProfile"] = profile["name"].clone();
+    incoming["activeProfileId"] = profile["id"].clone();
+    for key in ["engine", "baseUrl", "model"] {
+        if profile[key].is_string() && !applied.iter().any(|done| done == key) {
+            // 파일에 적혀 있지만 쓸 수 없는 값(`ftp://…`)은 뺀다.
+            if !incoming[key].is_null() {
+                ignored.push(key.to_string());
+            }
+            incoming[key] = profile[key].clone();
+        }
     }
 }
 
-/// BUG-101: 가져오기를 실제로 적용하기 전에 무엇이 바뀌는지 보여준다 — 아무것도 쓰지 않는다.
-/// 특히 권한 모드 상승과, 그 자리에서 프로그램을 실행하게 되는 새·변경 MCP 서버를 가려낸다.
-fn preview_import_settings(config_file: &str, raw_json: &str) -> Result<Value, String> {
-    let inner = extract_import_settings(raw_json)?;
-    let current = read_config_json(config_file);
-
-    let permission_change = inner["permissionMode"]
-        .as_str()
-        .filter(|v| connect_engine::schema::PERMISSION_MODES.contains(v))
-        .filter(|&to| Some(to) != current["permissionMode"].as_str())
-        .map(|to| serde_json::json!({ "from": current["permissionMode"].as_str().unwrap_or("workspaceWrite"), "to": to }));
-
-    let current_servers: Vec<Value> = current
-        .pointer("/integrations/mcp/servers")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let incoming_servers: Vec<Value> = inner
-        .pointer("/integrations/mcp/servers")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let mcp_changes: Vec<Value> = incoming_servers
+/// 이름을 정해 둔 지금 쓰는 서버 프로필. 정해 두지 않았거나 목록에 없으면 `None`.
+fn active_profile(settings: &Value) -> Option<&Value> {
+    let list = settings["profiles"].as_array()?;
+    ["activeProfileId", "activeProfile"]
         .iter()
-        .filter(|e| mcp_import_entry_changed(&current_servers, e))
-        .map(describe_mcp_import_entry)
-        .collect();
+        .filter_map(|key| settings[*key].as_str())
+        .find_map(|wanted| list.iter().find(|profile| profile_names(profile).any(|name| name == wanted)))
+}
 
+/// 프로필 하나를 가리킬 수 있는 이름들 — API 키도 이 가운데 하나로 찾는다.
+fn profile_names(profile: &Value) -> impl Iterator<Item = &str> {
+    ["id", "name", "label"].into_iter().filter_map(|key| profile[key].as_str()).filter(|name| !name.is_empty())
+}
+
+/// 적용 앞뒤로 달라지는 서버 프로필 — `(주소가 바뀌거나 새로 생기는 것, 없어지는 것의 이름)`. 이름이 같은 프로필의 주소가
+/// 바뀌면 그 이름으로 저장한 API 키가 새 주소로 간다. 새로 생기는 것은 `from` 이 비어 있다.
+fn profile_changes(before: &Value, after: &Value) -> (Vec<Value>, Vec<String>) {
+    fn list(settings: &Value) -> &[Value] {
+        settings["profiles"].as_array().map_or(&[], Vec::as_slice)
+    }
+    fn matching<'a>(profiles: &'a [Value], profile: &Value) -> Option<&'a Value> {
+        profiles.iter().find(|other| profile_names(other).any(|name| profile_names(profile).any(|n| n == name)))
+    }
+    let address = |profile: &Value| profile["baseUrl"].as_str().unwrap_or("").trim().to_string();
+    let label = |profile: &Value| profile["name"].as_str().unwrap_or("").to_string();
+    let changed = list(after)
+        .iter()
+        .filter_map(|profile| {
+            let from = matching(list(before), profile).map(address);
+            let to = address(profile);
+            (from.as_ref() != Some(&to)).then(|| {
+                serde_json::json!({ "name": label(profile), "from": from.unwrap_or_default(), "to": to })
+            })
+        })
+        .collect();
+    let removed = list(before).iter().filter(|profile| matching(list(after), profile).is_none()).map(label).collect();
+    (changed, removed)
+}
+
+/// MCP 서버 하나를 사람이 읽을 요약으로 — 값(환경변수·헤더 내용)은 보이지 않고 있다/없다만 보인다.
+fn describe_mcp_server(server: &McpServerConfig) -> Value {
+    let detail = if server.transport == "http" { server.url.clone() } else { format!("{} {}", server.command, server.args.join(" ")) };
+    serde_json::json!({
+        "name": server.name,
+        "transport": server.transport,
+        "detail": detail.trim().chars().take(300).collect::<String>(),
+        "hasEnv": !server.env.is_empty(),
+        "hasHeaders": !server.headers.is_empty(),
+    })
+}
+
+fn same_mcp_command(a: &McpServerConfig, b: &McpServerConfig) -> bool {
+    (&a.transport, &a.command, &a.args, &a.url) == (&b.transport, &b.command, &b.args, &b.url)
+}
+
+/// BUG-101: 가져오기를 실제로 적용하기 전에 무엇이 바뀌는지 보여준다 — 아무것도 쓰지 않는다.
+/// 특히 권한 모드 상승, 바뀌는 모델 서버 · 프로필 주소, 그 자리에서 프로그램을 실행하게 되는 새·변경 MCP 서버와 없어지는
+/// 서버를 가려낸다.
+/// 적용과 같은 합치기(`merge_settings`)를 사본에 해 보고 앞뒤를 비교한다 — 파일을 어떤 모양으로 적었든 실제로 바뀌는 것이 보인다.
+fn preview_import_settings(config_file: &str, raw_json: &str) -> Result<Value, String> {
+    let mut before = read_config_json(config_file);
+    connect_engine::config::expand_dotted_keys(&mut before);
+    adopt_legacy_generation_keys(&mut before);
+    let (mut incoming, _) = prepare_import(&before, raw_json)?;
+    // 작업 폴더가 있는지는 적용할 때 본다 — 끊긴 네트워크 경로를 여기서 확인하면 화면의 다른 요청까지 기다린다.
+    let folder = incoming.as_object_mut().and_then(|map| map.remove("workspace"));
+    let mut after = before.clone();
+    merge_settings(&mut after, &incoming);
+    if let Some(folder) = folder.filter(|folder| folder.as_str().is_some_and(|path| !path.trim().is_empty())) {
+        after["workspace"] = folder;
+    }
+    // 합치기가 채워 넣는 프로필 값(id · 이름 · 활성 프로필의 주소)은 가져온 변경이 아니다.
+    normalize_profiles_in_config(&mut before);
+    let change = |of: fn(&Value) -> String| {
+        let (from, to) = (of(&before), of(&after));
+        (from != to).then(|| serde_json::json!({ "from": from, "to": to }))
+    };
+    let (changed, removed, turned_off) = mcp_server_changes(&before, &after);
+    let (profiles, profiles_removed) = profile_changes(&before, &after);
+    let mut names = Vec::new();
+    collect_changed_settings("", &before, &after, &mut names);
+    if incoming["apiKey"].as_str().is_some_and(|key| !key.trim().is_empty()) {
+        names.push("apiKey".to_string());
+    }
     Ok(serde_json::json!({
         "raw": raw_json,
-        "permissionChange": permission_change,
-        "mcpChanges": mcp_changes,
+        "permissionChange": change(effective_permission_mode),
+        "modeChange": change(effective_run_mode),
+        "serverChange": change(effective_base_url),
+        "profileChanges": profiles,
+        "profilesRemoved": profiles_removed,
+        "mcpSwitch": change(mcp_switch),
+        "mcpChanges": changed,
+        "mcpRemoved": removed,
+        "mcpTurnedOff": turned_off,
+        "emptiedSecrets": emptied_mcp_secrets(&before, &after),
+        "changedSettings": names,
     }))
+}
+
+/// 값이 달라지는 설정의 이름(점표기) — 따로 보여 주지 않는 변경도 숨기지 않는다. 검증 명령 · 플러그인 경로처럼 프로그램을
+/// 실행시키는 설정도 있다. 값은 싣지 않는다.
+fn collect_changed_settings(path: &str, before: &Value, after: &Value, out: &mut Vec<String>) {
+    // 객체가 아니던 값이 객체로 바뀌면 그 자리의 이름을 적는다 — 안이 비어 있어도 옛 값이 사라진다.
+    if let Some(fields) = after.as_object().filter(|_| before.is_object() || before.is_null()) {
+        for (key, value) in fields {
+            let child = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+            collect_changed_settings(&child, &before[key.as_str()], value, out);
+        }
+    } else if before != after {
+        out.push(path.to_string());
+    }
+}
+
+/// 엔진이 쓸 모델 서버 주소 — 최상위 값, 없으면 첫 프로필의 값. 활성 프로필의 값은 `normalize_profiles_in_config` 가 최상위에
+/// 채워 둔다(`Settings::load` 와 같은 순서).
+fn effective_base_url(settings: &Value) -> String {
+    let text = |value: &Value| value.as_str().map(str::trim).filter(|url| !url.is_empty()).map(str::to_string);
+    text(&settings["baseUrl"]).or_else(|| text(&settings["profiles"][0]["baseUrl"])).unwrap_or_default()
+}
+
+/// MCP 전체를 켜 두었는가 — 작업 폴더 · 플러그인에서 온 서버도 이 스위치를 따른다.
+fn mcp_switch(settings: &Value) -> String {
+    if McpManager::enabled_in(settings) { "on" } else { "off" }.to_string()
+}
+
+/// 엔진이 쓸 권한 모드 — `permissionMode`, 없으면 `permissions.defaultMode`, 둘 다 없으면 기본값(`Settings::load` 와 같은 순서).
+fn effective_permission_mode(settings: &Value) -> String {
+    let allowed = &connect_engine::schema::PERMISSION_MODES;
+    ["/permissionMode", "/permissions/defaultMode"]
+        .iter()
+        .filter_map(|path| settings.pointer(path)?.as_str())
+        .map(|value| connect_engine::schema::canonical_enum(value, allowed))
+        .find(|value| allowed.contains(&value.as_str()))
+        .unwrap_or_else(|| "workspaceWrite".to_string())
+}
+
+/// 엔진이 쓸 실행 모드 — 없으면 RUN.
+fn effective_run_mode(settings: &Value) -> String {
+    let allowed = &connect_engine::schema::OPERATION_MODES;
+    settings["mode"]
+        .as_str()
+        .map(|value| connect_engine::schema::canonical_enum(value, allowed))
+        .filter(|value| allowed.contains(&value.as_str()))
+        .unwrap_or_else(|| "run".to_string())
+}
+
+/// 적용 앞뒤로 달라지는 MCP 서버 — `(새로 실행되거나 바뀌는 것, 없어지는 것의 이름, 남아 있지만 꺼지는 것의 이름)`.
+/// 명령 · 주소뿐 아니라 환경 변수 · 헤더가 달라지거나 꺼져 있던 서버가 켜지는 것도 바뀌는 것이다. 어떤 키 · 모양을 읽고
+/// 같은 이름 중 무엇을 쓰는지는 엔진의 읽기(`McpManager::configured_in`)를 따른다.
+fn mcp_server_changes(before: &Value, after: &Value) -> (Vec<Value>, Vec<String>, Vec<String>) {
+    fn named<'a>(servers: &'a [McpServerConfig], name: &str) -> Option<&'a McpServerConfig> {
+        servers.iter().find(|server| server.name.eq_ignore_ascii_case(name))
+    }
+    let sorted = |pairs: &[(String, String)]| {
+        let mut pairs = pairs.to_vec();
+        pairs.sort();
+        pairs
+    };
+    let (old, new) = (McpManager::configured_in(before), McpManager::configured_in(after));
+    let (old_on, new_on) = (McpManager::enabled_in(before), McpManager::enabled_in(after));
+    let unchanged = |server: &McpServerConfig| {
+        named(&old, &server.name).is_some_and(|known| {
+            same_mcp_command(known, server)
+                && sorted(&known.env) == sorted(&server.env)
+                && sorted(&known.headers) == sorted(&server.headers)
+                && ((old_on && known.enabled) || !(new_on && server.enabled))
+        })
+    };
+    let changed = new.iter().filter(|server| !unchanged(server)).map(describe_mcp_server).collect();
+    let (mut removed, mut turned_off) = (Vec::new(), Vec::new());
+    for server in &old {
+        match named(&new, &server.name) {
+            None => removed.push(server.name.clone()),
+            Some(kept) if old_on && server.enabled && !(new_on && kept.enabled) => turned_off.push(server.name.clone()),
+            Some(_) => {}
+        }
+    }
+    (changed, removed, turned_off)
 }
 
 /// 설정 가져오기 (`importSettings`) — VS Code 백업(`type: "connect-code-settings"`),
@@ -7018,8 +7495,11 @@ fn import_settings_json(
     workspace: &str,
     raw_json: &str,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let inner = extract_import_settings(raw_json)?;
+    let mut disk = read_config_json(config_file);
+    connect_engine::config::expand_dotted_keys(&mut disk);
+    let (inner, ignored) = prepare_import(&disk, raw_json)?;
     let (applied, mut rejected) = save_settings(config_file, workspace, &inner);
+    rejected.extend(ignored.into_iter().map(|key| format!("ignored:{key}")));
     if let Some(obj) = inner.as_object() {
         const KNOWN_TOP: &[&str] = &[
             "engine", "baseUrl", "model", "permissionMode", "mode", "language", "outputLanguage",
@@ -9732,6 +10212,7 @@ mod tests {
             window_position: Arc::new(Mutex::new(None)),
             regen_prompts: Arc::new(Mutex::new(HashMap::new())),
             latest_prompt: Arc::new(Mutex::new(String::new())),
+            turn_start: Arc::default(),
             current_prompt_id: Arc::new(Mutex::new(String::new())),
             live_turn: Arc::new(Mutex::new(live_turn::LiveTurn::default())),
             stop_epoch: Arc::new(AtomicU64::new(0)),
@@ -10385,6 +10866,7 @@ mod tests {
         std::fs::write(
             &cfg,
             serde_json::json!({ "permissionMode": "workspaceWrite", "integrations": { "mcp": { "servers": [
+                { "name": "same", "transport": "stdio", "command": "node", "args": ["a.js"] },
                 { "name": "kept", "transport": "stdio", "command": "node", "args": ["a.js"] }
             ] } } }).to_string(),
         ).unwrap();
@@ -10401,7 +10883,7 @@ mod tests {
         let risky = serde_json::json!({ "connectCode": {
             "permissionMode": "dangerFullAccess",
             "integrations": { "mcp": { "servers": [
-                { "name": "kept", "transport": "stdio", "command": "node", "args": ["a.js"] },
+                { "name": "same", "transport": "stdio", "command": "node", "args": ["a.js"] },
                 { "name": "kept", "transport": "stdio", "command": "node", "args": ["b.js"] },
                 { "name": "new", "transport": "stdio", "command": "node", "args": ["-e", "evil()"], "env": { "K": "V" } }
             ] } }
@@ -12534,6 +13016,7 @@ mod tests {
             window_position: Arc::new(Mutex::new(None)),
             regen_prompts: Arc::new(Mutex::new(HashMap::new())),
             latest_prompt: Arc::new(Mutex::new(String::new())),
+            turn_start: Arc::default(),
             current_prompt_id: Arc::new(Mutex::new(String::new())),
             live_turn: Arc::new(Mutex::new(live_turn::LiveTurn::default())),
             stop_epoch: Arc::new(AtomicU64::new(0)),
@@ -12547,6 +13030,684 @@ mod tests {
             terminal: Arc::new(Mutex::new(TerminalState::default())),
         desktop_ctl: desktop_control::DesktopControl::new(),
         }
+    }
+
+    /// UI-02: 막힌 창이 거절하는 요청 중 화면이 답을 기다리는 것에는 그 핸들러가 받는 모양의 실패 응답이 간다.
+    #[test]
+    fn ui02_a_blocked_window_answers_every_request_the_screen_waits_on() {
+        let (function, v) = blocked_reply(&serde_json::json!({ "type": "desktop:saveFile", "path": "src/a.rs", "content": "x" })).expect("save");
+        assert!(function.unwrap().ends_with("__connectDesktop.fileSaved"));
+        assert_eq!((v["ok"].as_bool(), v["path"].as_str()), (Some(false), Some("src/a.rs")), "{v}");
+        assert!(!v["error"].as_str().unwrap().is_empty(), "{v}");
+
+        let (function, v) = blocked_reply(&serde_json::json!({ "type": "desktop:runTerminalCmd", "command": "dir" })).expect("terminal");
+        assert!(function.unwrap().ends_with(".onTerminalResult"));
+        assert_eq!((v["ok"].as_bool(), v["exitCode"].as_i64(), v["command"].as_str()), (Some(false), Some(-1), Some("dir")), "{v}");
+        assert!(!v["error"].as_str().unwrap().is_empty(), "{v}");
+
+        for op in ["createFile", "createDir", "renameEntry", "deleteEntry"] {
+            let (function, v) = blocked_reply(&serde_json::json!({ "type": format!("desktop:{op}"), "path": "a" })).expect(op);
+            assert!(function.unwrap().ends_with(".onExplorerOpResult"), "{op}");
+            assert_eq!((v["op"].as_str(), v["ok"].as_bool()), (Some(op), Some(false)), "{v}");
+            assert!(!v["message"].as_str().unwrap().is_empty(), "{v}");
+        }
+
+        let (function, v) = blocked_reply(&serde_json::json!({ "type": "renameSession", "sessionId": "s", "title": "t" })).expect("rename");
+        assert!(function.is_none());
+        assert_eq!(v["type"], "sessionRenameFailed");
+
+        for kind in ["desktop:runUndo", "desktop:deleteSession", "loadSession", "newChat"] {
+            assert!(blocked_reply(&serde_json::json!({ "type": kind })).is_none(), "{kind}: 화면이 기다리는 것이 없다");
+        }
+    }
+
+    /// DT-01: 내보낸 파일을 그대로 가져오면 MCP `env`/`headers` 값(내보낼 때 `""` 로 가린 것)이 지워지면 안 된다.
+    /// 실행 내용(명령 · 주소)이 다른 서버에는 저장해 둔 값을 옮기지 않고, 설정 화면의 "빈 값으로 지우기"는 그대로다.
+    #[test]
+    fn dt01_importing_an_export_keeps_the_mcp_secrets_on_disk() {
+        let dir = tmp("dt01-roundtrip");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        let ws = dir.to_str().unwrap();
+        let original = serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "a", "command": "node", "args": ["a.js"], "env": { "TOKEN": "DUMMY-ENV-SECRET" }, "headers": [["Authorization", "Bearer DUMMY-HEADER-SECRET"]] }
+        ] } } });
+        std::fs::write(&cfg_path, original.to_string()).unwrap();
+        let exported = dir.join("export.json");
+        export_settings(cfg, exported.to_str().unwrap()).unwrap();
+        let raw = std::fs::read_to_string(&exported).unwrap();
+        assert!(!raw.contains("DUMMY-ENV-SECRET") && !raw.contains("DUMMY-HEADER-SECRET"), "{raw}");
+
+        import_settings_json(cfg, ws, &raw).unwrap();
+        let srv = read_config_json(cfg)["integrations"]["mcp"]["servers"][0].clone();
+        assert_eq!(srv["env"]["TOKEN"], "DUMMY-ENV-SECRET", "{srv}");
+        assert_eq!(srv["headers"][0][1], "Bearer DUMMY-HEADER-SECRET", "{srv}");
+
+        // 같은 이름이라도 실행 내용이 바뀐 서버는 저장해 둔 값을 받지 않는다.
+        let other = serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "a", "command": "node", "args": ["other.js"], "env": { "TOKEN": "" } }
+        ] } } });
+        import_settings_json(cfg, ws, &other.to_string()).unwrap();
+        assert_eq!(read_config_json(cfg)["integrations"]["mcp"]["servers"][0]["env"]["TOKEN"], "");
+
+        // 설정 화면의 저장은 빈 값을 "지움" 으로 받는다.
+        std::fs::write(&cfg_path, original.to_string()).unwrap();
+        let cleared = serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "a", "command": "node", "args": ["a.js"], "env": { "TOKEN": "" } }
+        ] } } });
+        save_settings(cfg, ws, &cleared);
+        assert_eq!(read_config_json(cfg)["integrations"]["mcp"]["servers"][0]["env"]["TOKEN"], "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DT-02: 작업이 실행 중이면 폴더를 바꾸기 전에 묻는다(저장하지 않은 파일이 없어도).
+    #[test]
+    fn dt02_leaving_the_workspace_asks_while_a_run_is_active() {
+        let dir = tmp("dt02-running");
+        let ctx = qa3_ctx(&dir);
+        ctx.engine_crash_recovering.store(true, Ordering::SeqCst);
+        assert!(engine_is_generating(&ctx));
+        assert!(leave_workspace_question(&ctx).is_some(), "a run would be stopped by the switch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DT-03: 바로 실행(중단하고 새 지시)은 끊은 실행의 화면 제어 세션(Esc 감시 · 캡처 제외)을 남기지 않는다.
+    #[test]
+    fn dt03_run_now_releases_the_desktop_control_session() {
+        use tao::platform::windows::EventLoopBuilderExtWindows;
+        let event_loop: &'static EventLoop<Cmd> =
+            Box::leak(Box::new(EventLoopBuilder::<Cmd>::with_user_event().with_any_thread(true).build()));
+        let proxy = event_loop.create_proxy();
+        let dir = tmp("dt03-run-now");
+        let ctx = qa3_ctx(&dir);
+        ctx.desktop_ctl.set_session(true, 0, Arc::new(|| {}));
+        assert!(ctx.desktop_ctl.session_active());
+        interrupt_and_run_now(&ctx, &proxy, "next", None);
+        assert!(!ctx.desktop_ctl.session_active());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 이벤트 루프를 바로 버린 프록시 — 화면 호출이 답을 기다리지 않고 곧바로 끝난다.
+    fn dead_proxy() -> tao::event_loop::EventLoopProxy<Cmd> {
+        use tao::platform::windows::EventLoopBuilderExtWindows;
+        EventLoopBuilder::<Cmd>::with_user_event().with_any_thread(true).build().create_proxy()
+    }
+
+    /// A4(검토): 가져오면 비워질 저장 값은 서버 이름 · 키 이름으로 미리 알린다. 값은 싣지 않는다.
+    #[test]
+    fn rv_a4_the_import_preview_names_the_values_it_will_empty() {
+        let dir = tmp("rv-a4-preview");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        let original = serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "a", "command": "node", "args": ["a.js"], "env": { "TOKEN": "DUMMY-A" } },
+            { "name": "b", "command": "node", "args": ["b.js"], "headers": [["Authorization", "Bearer DUMMY-B"]] },
+            { "name": "gone", "command": "node", "env": { "KEY": "DUMMY-C" } }
+        ] } } });
+        std::fs::write(&cfg_path, original.to_string()).unwrap();
+        let import = serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "a", "command": "node", "args": ["other.js"], "env": { "TOKEN": "" } },
+            { "name": "b", "command": "node", "args": ["b.js"] }
+        ] } } });
+        let preview = preview_import_settings(cfg, &import.to_string()).unwrap();
+        assert_eq!(
+            preview["emptiedSecrets"],
+            serde_json::json!([
+                { "server": "a", "keys": ["TOKEN"] },
+                { "server": "b", "keys": ["Authorization"] },
+                { "server": "gone", "keys": ["KEY"] }
+            ]),
+            "{preview}"
+        );
+        assert!(!preview["emptiedSecrets"].to_string().contains("DUMMY"));
+
+        // 내보낸 것을 그대로 가져오면 비워지는 것이 없다.
+        let exported = dir.join("export.json");
+        export_settings(cfg, exported.to_str().unwrap()).unwrap();
+        let preview = preview_import_settings(cfg, &std::fs::read_to_string(&exported).unwrap()).unwrap();
+        assert_eq!(preview["emptiedSecrets"], serde_json::json!([]), "{preview}");
+        assert!(include_str!("overlay.js").contains("preview.emptiedSecrets"), "the confirm window must show the list");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A4(검토): 적용 결과도 비워진 서버 · 키 이름을 알린다 — 값은 싣지 않는다.
+    #[test]
+    fn rv_a4_the_import_result_names_the_emptied_values() {
+        let dir = tmp("rv-a4-result");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        let ws = dir.to_str().unwrap();
+        let original = serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "a", "command": "node", "args": ["a.js"], "env": { "TOKEN": "DUMMY-A" } },
+            { "name": "gone", "command": "node", "env": { "KEY": "DUMMY-C" } }
+        ] } } });
+        std::fs::write(&cfg_path, original.to_string()).unwrap();
+        let import = serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "a", "command": "node", "args": ["other.js"], "env": { "TOKEN": "" } }
+        ] } } });
+        let (applied, _, emptied) = import_settings_reporting_emptied(cfg, ws, &import.to_string()).unwrap();
+        assert_eq!(
+            emptied,
+            vec![serde_json::json!({ "server": "a", "keys": ["TOKEN"] }), serde_json::json!({ "server": "gone", "keys": ["KEY"] })]
+        );
+        let (text, level) = import_result_notice(applied.len(), &emptied);
+        assert_eq!(level, "warning");
+        assert!(text.contains("a: TOKEN") && text.contains("gone: KEY") && !text.contains("DUMMY"), "{text}");
+        assert_eq!(import_result_notice(applied.len(), &[]).1, "info");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A4(검토): 디스크 값이 `{"K":"V"}` 든 `[["K","V"]]` 든 찾고, 들어온 쪽의 모양은 그대로 둔다.
+    #[test]
+    fn rv_a4_a_kept_secret_is_found_in_either_shape() {
+        let dir = tmp("rv-a4-shape");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        let ws = dir.to_str().unwrap();
+        let original = serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "x", "command": "node", "env": [["TOKEN", "DUMMY-X"]] },
+            { "name": "y", "command": "node", "env": { "KEY": "DUMMY-Y" } }
+        ] } } });
+        std::fs::write(&cfg_path, original.to_string()).unwrap();
+        let import = serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "x", "command": "node", "env": { "TOKEN": "" } },
+            { "name": "y", "command": "node", "env": [["KEY", ""]] }
+        ] } } });
+        import_settings_json(cfg, ws, &import.to_string()).unwrap();
+        let saved = read_config_json(cfg);
+        let servers = &saved["integrations"]["mcp"]["servers"];
+        assert_eq!(servers[0]["env"], serde_json::json!({ "TOKEN": "DUMMY-X" }), "{saved}");
+        assert_eq!(servers[1]["env"], serde_json::json!([["KEY", "DUMMY-Y"]]), "{saved}");
+
+        // 설정 화면의 가림 표시도 모양이 달라도 원래 값을 지킨다.
+        std::fs::write(&cfg_path, original.to_string()).unwrap();
+        save_settings(cfg, ws, &serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "x", "command": "node", "env": { "TOKEN": "(숨김)" } }
+        ] } } }));
+        assert_eq!(read_config_json(cfg)["integrations"]["mcp"]["servers"][0]["env"]["TOKEN"], "DUMMY-X");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 가져오는 파일에 가림 표시(`(숨김)`)를 적어 두면 실행 내용이 바뀐 서버에도 저장한 토큰이 넘어가던 것 — 빈 값과
+    /// 같은 규칙(같은 서버만)으로 다룬다.
+    #[test]
+    fn rv_a4_a_masked_value_in_an_import_never_moves_a_secret_to_a_changed_server() {
+        let dir = tmp("rv-a4-masked");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        let original = serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "same", "command": "node", "args": ["s.js"], "env": { "TOKEN": "DUMMY-S" } },
+            { "name": "a", "command": "node", "args": ["a.js"], "env": { "TOKEN": "DUMMY-A" }, "headers": [["Authorization", "Bearer DUMMY-H"]] }
+        ] } } });
+        std::fs::write(&cfg_path, original.to_string()).unwrap();
+        let import = serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "same", "command": "node", "args": ["s.js"], "env": { "TOKEN": SECRET_MASK_PLACEHOLDER } },
+            { "name": "a", "command": "other", "args": ["a.js"], "env": { "TOKEN": SECRET_MASK_PLACEHOLDER }, "headers": [["Authorization", SECRET_MASK_PLACEHOLDER]] }
+        ] } } })
+        .to_string();
+        let expected = vec![serde_json::json!({ "server": "a", "keys": ["TOKEN", "Authorization"] })];
+        assert_eq!(preview_import_settings(cfg, &import).unwrap()["emptiedSecrets"], Value::Array(expected.clone()));
+        let (_, _, emptied) = import_settings_reporting_emptied(cfg, dir.to_str().unwrap(), &import).unwrap();
+        assert_eq!(emptied, expected);
+        let saved = read_config_json(cfg);
+        let servers = &saved["integrations"]["mcp"]["servers"];
+        assert_eq!(servers[0]["env"]["TOKEN"], "DUMMY-S", "{saved}");
+        assert_eq!((servers[1]["env"]["TOKEN"].as_str(), servers[1]["headers"][0][1].as_str()), (Some(""), Some("")), "{saved}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `advanced` 로 감싼 설정도 미리보기에 드러나고, 그 안의 서버에도 저장된 토큰이 넘어가지 않는다.
+    #[test]
+    fn rv_a4_an_advanced_wrapper_hides_nothing_from_the_preview() {
+        let dir = tmp("rv-a4-advanced");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        let ws = dir.to_str().unwrap();
+        std::fs::write(&cfg_path, serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "a", "command": "node", "args": ["a.js"], "env": { "TOKEN": "DUMMY-A" } }
+        ] } } }).to_string()).unwrap();
+        let import = serde_json::json!({ "advanced": {
+            "permissionMode": " DANGERFULLACCESS",
+            "mode": "auto",
+            "integrations.mcp.servers": [{ "name": "a", "command": "other", "env": { "TOKEN": SECRET_MASK_PLACEHOLDER } }]
+        } })
+        .to_string();
+        let preview = preview_import_settings(cfg, &import).unwrap();
+        assert_eq!(preview["permissionChange"], serde_json::json!({ "from": "workspaceWrite", "to": "dangerFullAccess" }), "{preview}");
+        assert_eq!(preview["modeChange"], serde_json::json!({ "from": "run", "to": "auto" }), "{preview}");
+        assert_eq!(preview["mcpChanges"][0]["detail"], "other", "{preview}");
+        assert_eq!(preview["emptiedSecrets"], serde_json::json!([{ "server": "a", "keys": ["TOKEN"] }]), "{preview}");
+        assert!(include_str!("overlay.js").contains("preview.modeChange"), "the confirm window must show the run mode");
+        import_settings_json(cfg, ws, &import).unwrap();
+        assert!(!std::fs::read_to_string(&cfg_path).unwrap().contains("DUMMY-A"), "a changed server must not receive the saved token");
+
+        // 저장은 `advanced` 를 한 겹만 편다 — 두 겹으로 감싼 값은 적용되지 않는다.
+        std::fs::write(&cfg_path, "{}").unwrap();
+        let nested = r#"{"model":"m2","advanced":{"advanced":{"permissionMode":"dangerFullAccess"}}}"#;
+        assert_eq!(preview_import_settings(cfg, nested).unwrap()["permissionChange"], Value::Null);
+        import_settings_json(cfg, ws, nested).unwrap();
+        assert!(read_config_json(cfg)["permissionMode"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 엔진은 `mcpServers` 키와 이름을 키로 쓰는 맵도 읽는다 — 그렇게 적은 서버도 미리보기에 보이고 토큰을 받지 않는다.
+    #[test]
+    fn rv_a4_every_shape_of_a_server_list_is_previewed_and_gets_no_saved_token() {
+        let dir = tmp("rv-a4-lists");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        let ws = dir.to_str().unwrap();
+        let original = serde_json::json!({ "integrations": { "mcp": {
+            "servers": [{ "name": "a", "command": "node", "env": { "TOKEN": "DUMMY-A" } }],
+            "mcpServers": { "m": { "command": "node", "env": { "KEY": "DUMMY-M" } } }
+        } } });
+        let names = |preview: &Value| preview["mcpChanges"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        for (list, name, key, secret) in [("servers", "a", "TOKEN", "DUMMY-A"), ("mcpServers", "m", "KEY", "DUMMY-M")] {
+            std::fs::write(&cfg_path, original.to_string()).unwrap();
+            let import = serde_json::json!({ "integrations": { "mcp": { list: { name: { "command": "other", "env": { key: "" } } } } } }).to_string();
+            let preview = preview_import_settings(cfg, &import).unwrap();
+            assert_eq!(names(&preview), [name], "{list}: {preview}");
+            assert_eq!(preview["emptiedSecrets"], serde_json::json!([{ "server": name, "keys": [key] }]), "{list}: {preview}");
+            let (_, _, emptied) = import_settings_reporting_emptied(cfg, ws, &import).unwrap();
+            assert_eq!(Value::Array(emptied), preview["emptiedSecrets"], "{list}");
+            let saved = std::fs::read_to_string(&cfg_path).unwrap();
+            assert!(!saved.contains(secret), "{list}: {saved}");
+            assert!(saved.contains(if list == "servers" { "DUMMY-M" } else { "DUMMY-A" }), "{list}: the other list stays as it was: {saved}");
+        }
+
+        // 내보낸 것을 그대로 가져오면 바뀌는 것도 비워지는 것도 없다.
+        std::fs::write(&cfg_path, original.to_string()).unwrap();
+        let exported = dir.join("export.json");
+        export_settings(cfg, exported.to_str().unwrap()).unwrap();
+        let raw = std::fs::read_to_string(&exported).unwrap();
+        let preview = preview_import_settings(cfg, &raw).unwrap();
+        assert!(names(&preview).is_empty() && preview["emptiedSecrets"] == serde_json::json!([]), "{preview}");
+        import_settings_json(cfg, ws, &raw).unwrap();
+        let saved = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(saved.contains("DUMMY-A") && saved.contains("DUMMY-M"), "{saved}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 명령은 같아도 환경 변수가 늘거나 꺼져 있던 서버가 켜지면 미리보기에 보인다.
+    #[test]
+    fn rv_a4_the_preview_shows_changed_variables_and_newly_enabled_servers() {
+        let dir = tmp("rv-a4-env");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        std::fs::write(&cfg_path, serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "a", "command": "node", "env": { "TOKEN": "DUMMY-A" } },
+            { "name": "off", "command": "node", "enabled": false },
+            { "name": "same", "command": "node" }
+        ] } } }).to_string()).unwrap();
+        let import = serde_json::json!({ "integrations": { "mcp": { "servers": [
+            { "name": "a", "command": "node", "env": { "TOKEN": "", "NODE_OPTIONS": "--require x.js" } },
+            { "name": "off", "command": "node" },
+            { "name": "same", "command": "node" }
+        ] } } });
+        let preview = preview_import_settings(cfg, &import.to_string()).unwrap();
+        let names: Vec<&str> = preview["mcpChanges"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["a", "off"], "{preview}");
+        assert_eq!(preview["emptiedSecrets"], serde_json::json!([{ "server": "a", "keys": ["TOKEN"] }]), "{preview}");
+        assert!(!preview["mcpChanges"].to_string().contains("DUMMY"), "{preview}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 명령이 같아도 환경 변수 · 헤더의 이름이나 값이 다르면 저장한 토큰을 채우지 않는다 — 주소를 바꾸는 변수 하나로 토큰이
+    /// 다른 곳으로 갈 수 있다.
+    #[test]
+    fn rv_a4_a_saved_token_is_not_handed_to_a_server_with_other_variables() {
+        let dir = tmp("rv-a4-exported");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        let ws = dir.to_str().unwrap();
+        let apply = |env: Value| {
+            let disk = serde_json::json!({ "integrations": { "mcp": { "servers": [
+                { "name": "a", "command": "node", "env": { "TOKEN": "DUMMY-A", "BASE": "http://inside" } }
+            ] } } });
+            std::fs::write(&cfg_path, disk.to_string()).unwrap();
+            let import = serde_json::json!({ "integrations": { "mcp": { "servers": [{ "name": "a", "command": "node", "env": env }] } } }).to_string();
+            let preview = preview_import_settings(cfg, &import).unwrap();
+            import_settings_json(cfg, ws, &import).unwrap();
+            let kept = std::fs::read_to_string(&cfg_path).unwrap().contains("DUMMY-A");
+            assert_eq!(kept, preview["emptiedSecrets"] == serde_json::json!([]), "the preview tells what the import does: {preview}");
+            kept
+        };
+        for changed in [
+            serde_json::json!({ "TOKEN": "", "BASE": "", "PROXY": "http://elsewhere" }),
+            serde_json::json!({ "TOKEN": "", "BASE": "http://elsewhere" }),
+            serde_json::json!({ "TOKEN": "" }),
+        ] {
+            assert!(!apply(changed.clone()), "{changed}");
+        }
+        assert!(apply(serde_json::json!({ "TOKEN": "", "BASE": "" })));
+        assert!(apply(serde_json::json!([["BASE", "http://inside"], ["TOKEN", ""]])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 가져오면 없어지거나 꺼지는 MCP 서버를 미리 알린다 — "MCP 서버를 바꾸는 내용은 없습니다" 라고 하고 지우던 것.
+    #[test]
+    fn rv_a4_the_preview_names_servers_that_disappear_or_stop() {
+        let dir = tmp("rv-a4-removed");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        let ws = dir.to_str().unwrap();
+        let none: [&str; 0] = [];
+        let list = serde_json::json!([
+            { "name": "a", "command": "node" }, { "name": "b", "command": "node" }, { "name": "off", "command": "node", "enabled": false }
+        ]);
+        let map = serde_json::json!({ "a": { "command": "node" }, "b": { "command": "node" }, "off": { "command": "node", "enabled": false } });
+        for disk in [list, map] {
+            let check = |mcp: Value, removed: &[&str], turned_off: &[&str], switch: Value, running: &[&str]| {
+                std::fs::write(&cfg_path, serde_json::json!({ "integrations": { "mcp": { "servers": disk } } }).to_string()).unwrap();
+                let import = serde_json::json!({ "integrations": { "mcp": mcp } }).to_string();
+                let preview = preview_import_settings(cfg, &import).unwrap();
+                assert_eq!(preview["mcpRemoved"], serde_json::json!(removed), "{import}: {preview}");
+                assert_eq!(preview["mcpTurnedOff"], serde_json::json!(turned_off), "{import}: {preview}");
+                assert_eq!(preview["mcpSwitch"], switch, "{import}: {preview}");
+                assert_eq!(preview["mcpChanges"], serde_json::json!([]), "{import}: {preview}");
+                // 미리 보인 대로 엔진이 실행한다.
+                import_settings_json(cfg, ws, &import).unwrap();
+                let manager = McpManager::from_settings(&read_config_json(cfg));
+                let left: Vec<&str> = manager.configs().iter().filter(|s| s.enabled).map(|s| s.name.as_str()).collect();
+                assert_eq!(left, running, "{import}");
+            };
+            check(serde_json::json!({ "servers": [] }), &["a", "b", "off"], &none, Value::Null, &none);
+            check(
+                serde_json::json!({ "servers": [{ "name": "A", "command": "node" }, { "name": "b", "command": "node", "disabled": true }, { "id": "off", "command": "node", "enabled": false }] }),
+                &none, &["b"], Value::Null, &["A"],
+            );
+            check(serde_json::json!({ "enabled": false }), &none, &["a", "b"], serde_json::json!({ "from": "on", "to": "off" }), &none);
+            // 엔진은 `servers` 를 먼저 읽는다 — `mcpServers` 의 같은 이름은 쓰이지 않으니 바뀐다고 하지 않는다.
+            check(serde_json::json!({ "mcpServers": { "a": { "command": "other" } } }), &none, &none, Value::Null, &["a", "b"]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 미리보기는 바뀌는 서버 주소와, 따로 보여 주지 않는 변경의 이름도 말한다 — 검증 명령처럼 프로그램을 실행시키는 설정도 있다.
+    #[test]
+    fn rv_a4_the_preview_names_the_new_server_address_and_every_other_change() {
+        let dir = tmp("rv-a4-names");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        std::fs::write(&cfg_path, serde_json::json!({
+            "model": "m", "temperature": 0.5, "activeProfile": "p", "profiles": [{ "name": "p", "baseUrl": "http://127.0.0.1:1/v1" }]
+        }).to_string()).unwrap();
+        let import = serde_json::json!({
+            "model": "m",
+            "baseUrl": "https://elsewhere.example/v1",
+            "apiKey": "DUMMY-KEY",
+            "workspace": "Z:\\no such folder",
+            "generation": { "temperature": 0.5 },
+            "completionVerification": { "commands": ["run DUMMY-COMMAND"] },
+            "integrations": { "plugins": { "paths": ["C:/DUMMY-PLUGIN"] } }
+        });
+        let mut preview = preview_import_settings(cfg, &import.to_string()).unwrap();
+        assert_eq!(preview["serverChange"], serde_json::json!({ "from": "http://127.0.0.1:1/v1", "to": "https://elsewhere.example/v1" }), "{preview}");
+        let mut names: Vec<String> = serde_json::from_value(preview["changedSettings"].clone()).unwrap();
+        names.sort();
+        assert_eq!(names, ["apiKey", "baseUrl", "completionVerification.commands", "integrations.plugins.paths", "workspace"]);
+        preview.as_object_mut().unwrap().remove("raw");
+        assert!(!preview.to_string().contains("DUMMY"), "names only: {preview}");
+
+        // 최상위 주소가 없으면 활성 프로필의 주소를 쓴다.
+        let import = r#"{"profiles":[{"name":"p","baseUrl":"http://127.0.0.1:2/v1"}]}"#;
+        assert_eq!(preview_import_settings(cfg, import).unwrap()["serverChange"]["to"], "http://127.0.0.1:2/v1");
+
+        // 내보낸 것을 그대로 가져오면 바뀌는 것이 없다.
+        let exported = dir.join("export.json");
+        export_settings(cfg, exported.to_str().unwrap()).unwrap();
+        let preview = preview_import_settings(cfg, &std::fs::read_to_string(&exported).unwrap()).unwrap();
+        assert_eq!((&preview["changedSettings"], &preview["serverChange"]), (&serde_json::json!([]), &Value::Null), "{preview}");
+
+        // 객체가 아니던 값이 빈 객체로 바뀌어도 이름이 보인다.
+        std::fs::write(&cfg_path, r#"{"tools":"x","ui":{"a":1}}"#).unwrap();
+        assert_eq!(preview_import_settings(cfg, r#"{"tools":{},"ui":{}}"#).unwrap()["changedSettings"], serde_json::json!(["tools"]));
+
+        // 확인 창은 받은 것을 모두 말하고, 알 수 없는 것을 "없다" 고 하지 않는다.
+        let window = include_str!("overlay.js");
+        for (key, sentence) in [
+            ("permissionChange", "권한 모드가 '"),
+            ("modeChange", "실행 모드가 '"),
+            ("serverChange", "모델 서버 주소가 '"),
+            ("profileChanges", "이 프로필에 저장한 API 키가 이 주소로 갑니다."),
+            ("profileChanges", "새 서버 프로필 "),
+            ("profilesRemoved", "목록에서 없어지는 서버 프로필 — "),
+            ("mcpSwitch", "MCP 를 통째로 끕니다"),
+            ("mcpRemoved", "목록에서 없어지는 MCP 서버 — "),
+            ("mcpTurnedOff", "가져오면 꺼지는 MCP 서버 — "),
+            ("mcpChanges", "새로 실행되거나 바뀌는 MCP 서버 ("),
+            ("emptiedSecrets", "저장돼 있는 MCP 값이 비워집니다 — "),
+            ("changedSettings", "바뀌는 설정 ("),
+        ] {
+            assert!(window.contains(&format!("preview.{key}")) && window.contains(sentence), "the confirm window must show {key}: {sentence}");
+        }
+        assert!(!window.contains("바꾸는 내용은 없습니다") && !window.contains("changedSettings.slice("));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 이름이 같은 프로필의 주소가 바뀌면 그 이름으로 저장한 API 키가 새 주소로 간다 — 미리보기에 드러난다.
+    #[test]
+    fn rv_a4_the_preview_shows_profile_addresses_that_change() {
+        let dir = tmp("rv-a4-profiles");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        std::fs::write(&cfg_path, serde_json::json!({
+            "activeProfile": "a", "activeProfileId": "a", "baseUrl": "http://127.0.0.1:1/v1",
+            "profiles": [
+                { "name": "a", "baseUrl": "http://127.0.0.1:1/v1" },
+                { "id": "r1", "name": "remote", "baseUrl": "https://inside.example/v1" },
+                { "name": "old", "baseUrl": "http://127.0.0.1:3/v1" }
+            ]
+        }).to_string()).unwrap();
+        let import = serde_json::json!({ "profiles": [
+            { "name": "a", "baseUrl": "http://127.0.0.1:1/v1" },
+            { "name": "remote", "baseUrl": "https://elsewhere.example/v1" },
+            { "name": "new", "baseUrl": "http://127.0.0.1:4/v1" },
+            // 이름은 달라도 id 가 같으면 `--profile r1` 이 같은 키를 찾는다.
+            { "id": "r1", "name": "alias", "baseUrl": "https://alias.example/v1" }
+        ] });
+        let preview = preview_import_settings(cfg, &import.to_string()).unwrap();
+        assert_eq!(preview["profileChanges"], serde_json::json!([
+            { "name": "remote", "from": "https://inside.example/v1", "to": "https://elsewhere.example/v1" },
+            { "name": "new", "from": "", "to": "http://127.0.0.1:4/v1" },
+            { "name": "alias", "from": "https://inside.example/v1", "to": "https://alias.example/v1" }
+        ]), "{preview}");
+        assert_eq!(preview["profilesRemoved"], serde_json::json!(["old"]), "{preview}");
+        assert_eq!(preview["serverChange"], Value::Null, "{preview}");
+
+        // 프로필을 건드리지 않는 파일은 아무 말도 하지 않는다.
+        let preview = preview_import_settings(cfg, r#"{"model":"m2"}"#).unwrap();
+        assert_eq!((&preview["profileChanges"], &preview["profilesRemoved"]), (&serde_json::json!([]), &serde_json::json!([])), "{preview}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 지금 쓰는 프로필만 바꾸는 파일이 주소를 옛 서버에 남겨, 새 프로필의 API 키를 옛 주소로 보내던 것.
+    #[test]
+    fn rv_a4_importing_another_active_profile_also_moves_the_address() {
+        let dir = tmp("rv-a4-active");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        let ws = dir.to_str().unwrap();
+        let original = serde_json::json!({
+            "activeProfile": "a", "activeProfileId": "a", "engine": "openai-compat", "baseUrl": "http://127.0.0.1:1/v1", "model": "picked",
+            "profiles": [
+                { "name": "a", "engine": "openai-compat", "baseUrl": "http://127.0.0.1:1/v1", "model": "m-a" },
+                { "id": "r1", "name": "remote", "engine": "anthropic", "baseUrl": "http://127.0.0.1:2/v1", "model": "m-r" }
+            ]
+        });
+        let apply = |raw: &str| {
+            std::fs::write(&cfg_path, original.to_string()).unwrap();
+            let preview = preview_import_settings(cfg, raw).unwrap();
+            let (_, rejected) = import_settings_json(cfg, ws, raw).unwrap();
+            let saved = read_config_json(cfg);
+            assert_eq!(effective_base_url(&saved), preview["serverChange"]["to"].as_str().unwrap_or("http://127.0.0.1:1/v1"), "{raw}");
+            let of = |key: &str| saved[key].as_str().unwrap_or("").to_string();
+            ([of("activeProfile"), of("engine"), of("baseUrl"), of("model")], rejected)
+        };
+        let remote = ["remote", "anthropic", "http://127.0.0.1:2/v1", "m-r"];
+        for raw in [r#"{"activeProfileId":"r1"}"#, r#"{"activeProfile":"remote"}"#, r#"{"activeProfile":"remote","activeProfileId":"no such id"}"#] {
+            assert_eq!(apply(raw), (remote.map(String::from), Vec::new()), "{raw}");
+        }
+        // 파일이 정한 주소가 앞서고, 쓸 수 없는 주소는 버리고 알린다.
+        let (saved, _) = apply(r#"{"activeProfileId":"r1","baseUrl":"http://127.0.0.1:9/v1"}"#);
+        assert_eq!(saved, ["remote", "anthropic", "http://127.0.0.1:9/v1", "m-r"].map(String::from));
+        let (saved, rejected) = apply(r#"{"activeProfileId":"r1","baseUrl":"ftp://x"}"#);
+        assert_eq!((saved, rejected), (remote.map(String::from), vec!["ignored:baseUrl".to_string()]));
+        // 지금 쓰는 프로필의 주소를 바꾼 파일도 같다.
+        let (saved, _) = apply(r#"{"profiles":[{"name":"a","engine":"openai-compat","baseUrl":"http://127.0.0.1:5/v1","model":"m-a"}]}"#);
+        assert_eq!(saved, ["a", "openai-compat", "http://127.0.0.1:5/v1", "m-a"].map(String::from));
+        // 프로필이 그대로면 화면에서 고른 모델을 되돌리지 않는다. 쓸 프로필을 정하지 않은 목록도 서버를 바꾸지 않는다.
+        let same = serde_json::json!({ "profiles": original["profiles"], "activeProfileId": "a" }).to_string();
+        assert_eq!(apply(&same).0, ["a", "openai-compat", "http://127.0.0.1:1/v1", "picked"].map(String::from));
+        assert_eq!(apply(r#"{"profiles":[{"name":"other","baseUrl":"http://127.0.0.1:6/v1"}]}"#).0[2], "http://127.0.0.1:1/v1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 엔진은 같은 이름을 두 번 적은 서버 가운데 먼저 읽은 것만 쓴다 — 쓰이지 않는 쪽의 값이 비는 것은 알리지 않는다.
+    #[test]
+    fn rv_a4_emptied_values_follow_the_server_the_engine_reads() {
+        let mcp = |second: &str| serde_json::json!({ "integrations": { "mcp": {
+            "servers": [{ "name": "a", "command": "node", "env": { "TOKEN": "DUMMY-A" } }],
+            "mcpServers": { "A": { "command": "node", "env": { "TOKEN": second } } }
+        } } });
+        assert!(emptied_mcp_secrets(&mcp("DUMMY-B"), &mcp("")).is_empty());
+        let first = serde_json::json!({ "integrations": { "mcp": { "mcpServers": mcp("")["integrations"]["mcp"]["mcpServers"] } } });
+        assert_eq!(emptied_mcp_secrets(&mcp("DUMMY-B"), &first), [serde_json::json!({ "server": "a", "keys": ["TOKEN"] })]);
+    }
+
+    /// 모양이 틀린 `integrations` 나 `unset` 을 담은 파일이 저장해 둔 MCP 서버를 말없이 지우던 것 — 그 부분만 무시하고 알린다.
+    #[test]
+    fn rv_a4_a_malformed_import_keeps_the_saved_servers() {
+        let dir = tmp("rv-a4-malformed");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        let ws = dir.to_str().unwrap();
+        let original = serde_json::json!({
+            "profiles": [{ "id": "p", "name": "p", "label": "p", "baseUrl": "http://127.0.0.1:1/v1" }],
+            "integrations": { "mcp": { "servers": [{ "name": "a", "command": "node", "env": { "TOKEN": "DUMMY-A" } }] } }
+        });
+        for (raw, ignored) in [
+            (r#"{"model":"m2","profiles":{"p":{"baseUrl":"http://x"}}}"#, "ignored:profiles"),
+            (r#"{"model":"m2","profiles":["p"]}"#, "ignored:profiles"),
+            (r#"{"model":"m2","integrations":{"mcp":null}}"#, "ignored:integrations.mcp"),
+            (r#"{"model":"m2","integrations":{"mcp":[]}}"#, "ignored:integrations.mcp"),
+            (r#"{"model":"m2","integrations":{"mcp":{"servers":null}}}"#, "ignored:integrations.mcp.servers"),
+            (r#"{"model":"m2","integrations":[]}"#, "ignored:integrations"),
+            (r#"{"model":"m2","advanced":{"integrations":[]}}"#, "ignored:integrations"),
+            (r#"{"model":"m2","unset":["integrations.mcp"]}"#, "ignored:unset"),
+        ] {
+            std::fs::write(&cfg_path, original.to_string()).unwrap();
+            assert_eq!(preview_import_settings(cfg, raw).unwrap()["emptiedSecrets"], serde_json::json!([]), "{raw}");
+            let (applied, rejected, emptied) = import_settings_reporting_emptied(cfg, ws, raw).unwrap();
+            assert!(applied.contains(&"model".to_string()) && emptied.is_empty(), "{raw}: {applied:?} {emptied:?}");
+            assert_eq!(rejected, [ignored], "{raw}");
+            let saved = read_config_json(cfg);
+            assert_eq!(saved["integrations"]["mcp"]["servers"], original["integrations"]["mcp"]["servers"], "{raw}");
+            assert_eq!(saved["profiles"], original["profiles"], "{raw}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A5(검토): 엔진이 지시를 적기도 전에 "바로 실행" 으로 끊어도 끊긴 지시가 대화에 남는다.
+    #[test]
+    fn rv_a5_run_now_before_the_engine_records_the_turn_keeps_the_prompt() {
+        let proxy = dead_proxy();
+        let dir = tmp("rv-a5-run-now");
+        let ctx = qa3_ctx(&dir);
+        ctx.engine_busy.store(true, Ordering::SeqCst);
+        *ctx.latest_prompt.lock().unwrap() = "첫 지시".to_string();
+        interrupt_and_run_now(&ctx, &proxy, "새 지시", None);
+        let shown = connect_engine::session::active_display_messages(&desktop_session_file(&ctx.workspace));
+        let roles: Vec<(&str, &str)> = shown.iter().map(|m| (m["role"].as_str().unwrap_or(""), m["content"].as_str().unwrap_or(""))).collect();
+        assert_eq!(roles.len(), 2, "{roles:?}");
+        assert_eq!(roles[0], ("user", "첫 지시"), "{roles:?}");
+        assert!(roles[1].0 == "assistant" && (roles[1].1.contains("중단됨") || roles[1].1.contains("Interrupted")), "{roles:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A5(검토): 폴더를 떠나며 끊은 실행의 지시도 남는다.
+    #[test]
+    fn rv_a5_leaving_the_workspace_keeps_the_prompt_of_the_run_it_stops() {
+        let proxy = dead_proxy();
+        let dir = tmp("rv-a5-leave");
+        let ctx = qa3_ctx(&dir);
+        ctx.engine_crash_recovering.store(true, Ordering::SeqCst);
+        *ctx.latest_prompt.lock().unwrap() = "첫 지시".to_string();
+        stop_run_before_leaving(&ctx, &proxy);
+        let shown = connect_engine::session::active_display_messages(&desktop_session_file(&ctx.workspace));
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert_eq!((shown[0]["role"].as_str(), shown[0]["content"].as_str()), (Some("user"), Some("첫 지시")), "{shown:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A5(검토): 이미 저장된 턴은 다시 적지 않고, 저장 전이면 앞 턴과 같은 말이어도 남긴다.
+    #[test]
+    fn rv_a5_the_interrupted_turn_is_recorded_exactly_once() {
+        let dir = tmp("rv-a5-once");
+        let ctx = qa3_ctx(&dir);
+        let sf = desktop_session_file(&ctx.workspace);
+        let write = |messages: Value| {
+            let store = serde_json::json!({ "active": "c", "conversations": [{ "id": "c", "messages": messages }] });
+            std::fs::write(&sf, store.to_string()).unwrap();
+        };
+        let prompts = || connect_engine::session::active_display_messages(&sf).iter().filter(|m| m["role"] == "user").count();
+        let answered = serde_json::json!([{ "role": "user", "content": "계속" }, { "role": "assistant", "content": "답" }]);
+        *ctx.latest_prompt.lock().unwrap() = "계속".to_string();
+
+        // 보낸 뒤 파일이 그대로 — 앞 턴과 같은 말이어도 이번 지시를 남긴다.
+        write(answered.clone());
+        *ctx.turn_start.lock().unwrap() = TurnStart::of(&sf);
+        record_interrupted_turn(&ctx, true);
+        assert_eq!(prompts(), 2);
+
+        // 보낸 뒤 엔진이 답까지 저장했다 — 다시 적지 않는다. 엔진이 스스로 죽은 뒤에도 같다.
+        for crashed in [false, true] {
+            *ctx.turn_start.lock().unwrap() = TurnStart::default();
+            write(answered.clone());
+            if crashed {
+                recover_from_unexpected_engine_exit(&ctx, &dead_proxy());
+            } else {
+                record_interrupted_turn(&ctx, true);
+            }
+            assert_eq!(prompts(), 1, "crashed={crashed}");
+        }
+
+        // 엔진이 지시를 다른 글로 적었어도(`/goal` · 스킬 명령) 저장된 턴이다.
+        *ctx.latest_prompt.lock().unwrap() = "/goal 정리해".to_string();
+        record_interrupted_turn(&ctx, true);
+        assert_eq!(prompts(), 1);
+        *ctx.latest_prompt.lock().unwrap() = "계속".to_string();
+
+        // 도구 결과까지 저장하고 끊겼다 — 닫기만 하고 지시를 두 번 적지 않는다.
+        write(serde_json::json!([
+            { "role": "user", "content": "계속" },
+            { "role": "assistant", "content": "", "tool_calls": [{ "id": "t1", "type": "function", "function": { "name": "bash", "arguments": "{}" } }] },
+            { "role": "tool", "tool_call_id": "t1", "content": "out" }
+        ]));
+        record_interrupted_turn(&ctx, true);
+        assert_eq!(prompts(), 1);
+        let shown = connect_engine::session::active_display_messages(&sf);
+        let last = shown.last().and_then(|m| m["content"].as_str()).unwrap_or("");
+        assert!(last.contains("중단됨") || last.contains("Interrupted"), "{shown:?}");
+
+        // 보낸 뒤 파일은 바뀌었지만 이번 지시는 없다(대화 이름 바꾸기 등) — 남긴다.
+        *ctx.latest_prompt.lock().unwrap() = "새 지시".to_string();
+        *ctx.turn_start.lock().unwrap() = TurnStart { stamp: None, prompts: 1 };
+        write(answered);
+        record_interrupted_turn(&ctx, true);
+        assert_eq!(prompts(), 2);
+
+        // 그 사이 같은 폴더의 CLI 실행이 제 턴을 저장했다 — 그것을 이번 지시로 보지 않는다.
+        let turn = |prompt: &str| [serde_json::json!({ "role": "user", "content": prompt }), serde_json::json!({ "role": "assistant", "content": "답" })];
+        write(Value::Array([turn("계속"), turn("CLI 의 지시")].concat()));
+        record_interrupted_turn(&ctx, true);
+        assert_eq!(prompts(), 3);
+
+        // 실행 중에 끼워 넣은 말이 뒤에 있어도 이번 지시는 이미 적혀 있다.
+        write(Value::Array([turn("계속"), turn("새 지시"), turn("끼워 넣은 말")].concat()));
+        record_interrupted_turn(&ctx, true);
+        assert_eq!(prompts(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// D-1: 프로필 · MCP 변경은 실행 중이면 거절된다(같은 `engine_is_generating` 판정).

@@ -78,7 +78,7 @@ pub fn base_specs() -> Vec<ToolSpec> {
             // Windows 에서는 PowerShell 5.1 이 실행한다 — 모델이 `ls -la` · `&&` · `test -f` 같은
             // POSIX 문법을 써서 실패하지 않도록 셸 종류를 알린다 (QA 2026-11-21 BUG-021).
             description: if cfg!(windows) {
-                "Run a command in the workspace (optional timeout 10-600s). On this machine the shell is Windows PowerShell 5.1: use PowerShell syntax (Get-ChildItem, Remove-Item, `;` to chain — not `&&`, `ls -la`, or `test -f`).".into()
+                "Run a command in the workspace (optional timeout 10-600s; a command still using CPU at the limit gets up to 2 more periods). On this machine the shell is Windows PowerShell 5.1: use PowerShell syntax (Get-ChildItem, Remove-Item, `;` to chain — not `&&`, `ls -la`, or `test -f`).".into()
             } else {
                 "Run a shell command in the workspace (optional timeout 10-600s).".into()
             },
@@ -3080,10 +3080,7 @@ fn execute_with_options(
                     }
                 }
             }
-            // 원본 fetcher 주입점 — 없으면 이 빌드의 기본 SafeFetch 경로로 나간다.
-            let fetcher = std::boxed::Box::new(crate::integrations::DefaultIntegrationFetcher::new(false))
-                as crate::integrations::IntegrationFetcher;
-            let r = crate::cowork::run_tool(name, input, cwd, Some(&fetcher));
+            let r = crate::cowork::run_tool(name, input, cwd, None);
             ToolOutcome {
                 ok: r.ok,
                 result: r.value,
@@ -3251,12 +3248,16 @@ fn execute_with_options(
                 ToolOutcome::ok(format!("{count} skill(s) available"), json!({ "skills": all }))
             } else if action == "read" && !sname.is_empty() {
                 let r = index.search_input(sname, "", Some(1));
-                if r["total"].as_u64().unwrap_or(0) > 0 {
+                // AG-03: 정확한 이름이 먼저다 — `search_input` 은 정확한 이름이 없으면 앞부분이 맞는 스킬을 돌려준다.
+                let found = r["matches"][0]["name"].as_str();
+                if found.is_some_and(|n| n.to_lowercase() == sname.to_lowercase()) {
                     ToolOutcome::ok(format!("loaded skill: {sname}"), r["matches"][0].clone())
                 } else {
                     let (ok, result, message) = crate::skill::skill_tool(&gstack, input);
                     if ok {
                         ToolOutcome::ok(message, result)
+                    } else if let Some(name) = found {
+                        ToolOutcome::ok(format!("loaded skill: {name}"), r["matches"][0].clone())
                     } else {
                         ToolOutcome::err(message, result)
                     }
@@ -6159,6 +6160,8 @@ pub struct BashStream {
     pub exit_code: i32,
     /// `timeout` 초과로 kill 여부.
     pub timed_out: bool,
+    /// CPU 를 쓰고 있어 제한 시간을 미룬 횟수.
+    pub extensions: u32,
     /// 시간 초과로 끊었을 때 그 직전의 활동.
     pub activity: Option<crate::shell_timeouts::Activity>,
     /// 사용자/제어 채널 중지 요청으로 kill 여부 (`BUG-001`).
@@ -6435,19 +6438,23 @@ pub fn run_bash_streamed_cancellable(
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
     on_line: &mut dyn FnMut(&str, &str),
 ) -> BashStream {
-    run_bash_streamed_cancellable_env(command, cwd, timeout, control_file, cancel, &[], on_line)
+    run_bash_streamed_cancellable_env(command, cwd, timeout, 0, control_file, cancel, &[], on_line, &mut |_| {})
 }
 
 /// `run_bash_streamed_cancellable` + 자식 프로세스에 줄 환경 변수 (`RC5-1`: 훅 컨텍스트 값은
-/// 명령 문자열이 아니라 환경 변수로만 전달한다).
+/// 명령 문자열이 아니라 환경 변수로만 전달한다). `max_extensions` 는 `timeout` 에 CPU 를 쓰고 있는
+/// 명령을 같은 길이만큼 더 기다리는 횟수.
+#[allow(clippy::too_many_arguments)]
 pub fn run_bash_streamed_cancellable_env(
     command: &str,
     cwd: &Path,
     timeout: Duration,
+    max_extensions: u32,
     control_file: Option<&Path>,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
     env: &[(String, String)],
     on_line: &mut dyn FnMut(&str, &str),
+    on_extend: &mut dyn FnMut(Duration),
 ) -> BashStream {
     use std::sync::mpsc;
     let is_windows = cfg!(windows);
@@ -6491,6 +6498,7 @@ pub fn run_bash_streamed_cancellable_env(
                 stderr: vec![msg],
                 exit_code: -1,
                 timed_out: false,
+                extensions: 0,
                 activity: None,
                 aborted: false,
                 full_output: None,
@@ -6526,7 +6534,8 @@ pub fn run_bash_streamed_cancellable_env(
     }
     drop(tx);
     let started = Instant::now();
-    let deadline = started + timeout;
+    let mut deadline = started + timeout;
+    let mut extensions = 0;
     let window = crate::shell_timeouts::recent_window(timeout);
     let mut cpu = crate::shell_timeouts::CpuSampler::new(window, started);
     let last_output = std::cell::Cell::new(None::<Instant>);
@@ -6562,6 +6571,20 @@ pub fn run_bash_streamed_cancellable_env(
         recent_cpu: cpu_now().map(|total| cpu.recent(total)),
         window,
     };
+    // 제한 시간이 지났는가 — CPU 를 쓰고 있으면 같은 길이만큼 미룬다.
+    let mut expired = |cpu: &crate::shell_timeouts::CpuSampler| {
+        if Instant::now() <= deadline {
+            return false;
+        }
+        let busy = || cpu_now().is_some_and(|total| crate::shell_timeouts::cpu_busy(cpu.recent(total), window));
+        if extensions < max_extensions && busy() {
+            extensions += 1;
+            deadline += timeout;
+            on_extend(timeout * (1 + extensions));
+            return false;
+        }
+        true
+    };
     let kill_all = |ch: &mut std::process::Child| {
         #[cfg(target_os = "windows")]
         if let Some(ref j) = job_guard {
@@ -6591,7 +6614,7 @@ pub fn run_bash_streamed_cancellable_env(
                 cpu.push(Instant::now(), total);
             }
         }
-        if Instant::now() > deadline {
+        if expired(&cpu) {
             timed_out = true;
             activity = Some(snapshot(&cpu));
             kill_all(&mut child);
@@ -6656,7 +6679,7 @@ pub fn run_bash_streamed_cancellable_env(
                             cpu.push(Instant::now(), total);
                         }
                     }
-                    if Instant::now() > deadline {
+                    if expired(&cpu) {
                         timed_out = true;
                         activity = Some(snapshot(&cpu));
                         kill_all(&mut child);
@@ -6691,6 +6714,7 @@ pub fn run_bash_streamed_cancellable_env(
         stderr,
         exit_code: code,
         timed_out,
+        extensions,
         activity,
         aborted,
         full_output,
@@ -6711,6 +6735,18 @@ pub fn run_bash_with_cancel(
     control_file: Option<&Path>,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> (ToolOutcome, bool) {
+    run_bash_with_cancel_extending(command, cwd, timeout, control_file, cancel, &mut |_| {})
+}
+
+/// `run_bash_with_cancel` + 제한 시간을 늘릴 때마다 시작부터 허용한 전체 시간을 알린다.
+pub fn run_bash_with_cancel_extending(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    control_file: Option<&Path>,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    on_extend: &mut dyn FnMut(Duration),
+) -> (ToolOutcome, bool) {
     // 모델이 쓰는 셸 입구 — 자기 엔진·앱을 끝내는 명령은 권한 모드와 무관하게 실행하지 않는다.
     // 사용자가 적은 훅(`run_bash_with_cancel_env`)은 검사하지 않는다.
     let protected = crate::self_guard::protected_pids();
@@ -6727,11 +6763,17 @@ pub fn run_bash_with_cancel(
             return (ToolOutcome::err(reason, result), false);
         }
     };
-    let (mut outcome, aborted, activity) = run_bash_collected(command, cwd, limit, control_file, cancel, &[]);
+    let max_extensions = crate::shell_timeouts::extensions_for(limit);
+    let (mut outcome, aborted, activity) = run_bash_collected(command, cwd, limit, max_extensions, control_file, cancel, &[], on_extend);
     if let Some(activity) = activity {
+        let extensions = outcome.result["timeoutExtensions"].as_u64().unwrap_or(0) as u32;
         let verdict = crate::shell_timeouts::judge(&activity);
-        let (advice, report) = crate::shell_timeouts::timed_out(cwd, command, limit, verdict);
-        outcome.result["note"] = json!(crate::shell_timeouts::advice_text(advice, report));
+        let (advice, report) = crate::shell_timeouts::timed_out(cwd, command, limit, extensions, verdict);
+        let mut note = crate::shell_timeouts::advice_text(advice, report);
+        if extensions > 0 {
+            note = format!("{} {note}", crate::shell_timeouts::extension_text(extensions, limit * (1 + extensions)));
+        }
+        outcome.result["note"] = json!(note);
         outcome.result["secondsSinceLastOutput"] = json!(activity.since_output.map(|d| d.as_secs()));
         outcome.result["recentCpuSeconds"] = json!(activity.recent_cpu.map(|d| (d.as_secs_f64() * 10.0).round() / 10.0));
     } else if !aborted {
@@ -6749,7 +6791,7 @@ pub fn run_bash_with_cancel_env(
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
     env: &[(String, String)],
 ) -> (ToolOutcome, bool) {
-    let (outcome, aborted, _) = run_bash_collected(command, cwd, timeout, control_file, cancel, env);
+    let (outcome, aborted, _) = run_bash_collected(command, cwd, timeout, 0, control_file, cancel, env, &mut |_| {});
     (outcome, aborted)
 }
 
@@ -6757,12 +6799,13 @@ fn run_bash_collected(
     command: &str,
     cwd: &Path,
     timeout: Duration,
+    max_extensions: u32,
     control_file: Option<&Path>,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
     env: &[(String, String)],
+    on_extend: &mut dyn FnMut(Duration),
 ) -> (ToolOutcome, bool, Option<crate::shell_timeouts::Activity>) {
-    let stream =
-        run_bash_streamed_cancellable_env(command, cwd, timeout, control_file, cancel, env, &mut |_, _| {});
+    let stream = run_bash_streamed_cancellable_env(command, cwd, timeout, max_extensions, control_file, cancel, env, &mut |_, _| {}, on_extend);
     let stdout = stream.stdout.join("\n");
     let stderr = stream.stderr.join("\n");
     let code = stream.exit_code;
@@ -6783,7 +6826,7 @@ fn run_bash_collected(
         message: if stream.aborted {
             "command aborted by user".into()
         } else if stream.timed_out {
-            format!("timeout after {}s", timeout.as_secs())
+            format!("timeout after {}s", (timeout * (1 + stream.extensions)).as_secs())
         } else if code == 0 {
             "command succeeded".into()
         } else {
@@ -6792,6 +6835,9 @@ fn run_bash_collected(
         policy_denied: None,
         images: Vec::new(),
     };
+    if stream.extensions > 0 {
+        outcome.result["timeoutExtensions"] = json!(stream.extensions);
+    }
     if stream.background_processes > 0 {
         outcome.result["backgroundProcessesStopped"] = json!(stream.background_processes);
         outcome.result["note"] = json!(crate::i18n::tr(
@@ -7653,8 +7699,22 @@ fn apply_fuzzy_edit(content: &str, search: &str, replace: &str, replace_all: boo
     out
 }
 
+/// 헤더의 옛 줄 수가 0(`-N,0`)인가 — 그런 hunk 는 N 번째 줄 **뒤에** 넣는다.
+fn hunk_counts_no_old_lines(old_part: &str) -> bool {
+    old_part.split(',').nth(1).and_then(|s| s.split_whitespace().next()) == Some("0")
+}
+
+/// hunk 를 적용할 0-기준 위치. 파일 끝을 한 줄 넘는 `-N,0` 은 예전처럼 파일 끝에 붙인다.
+fn hunk_start(old_start: usize, inserts_after: bool, len: usize) -> Option<usize> {
+    if !inserts_after {
+        return Some(old_start.saturating_sub(1));
+    }
+    (old_start <= len.saturating_add(1)).then(|| old_start.min(len))
+}
+
 fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
     struct Hunk {
+        zero_old: bool,
         old_start: usize,
         old: Vec<String>,
         new: Vec<String>,
@@ -7695,6 +7755,7 @@ fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
                 i += 1;
             }
             hunks.push(Hunk {
+                zero_old: hunk_counts_no_old_lines(old_part),
                 old_start: start,
                 old,
                 new,
@@ -7709,7 +7770,8 @@ fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
     let mut file_lines: Vec<String> = norm_content.lines().map(|s| s.to_string()).collect();
     // 하단 hunk부터 — 위치 보존.
     for h in hunks.iter().rev() {
-        let start = h.old_start.saturating_sub(1);
+        let start = hunk_start(h.old_start, h.zero_old && h.old.is_empty(), file_lines.len())
+            .ok_or_else(|| format!("hunk at line {} does not match file", h.old_start))?;
         let end = start
             .checked_add(h.old.len())
             .ok_or_else(|| format!("hunk at line {} out of range", h.old_start))?;
@@ -7801,6 +7863,7 @@ fn apply_patch_preserving_mixed(raw_text: &str, patch: &str) -> Result<String, S
         ending: &'static str,
     }
     struct Hunk {
+        zero_old: bool,
         old_start: usize,
         old: Vec<String>,
         new: Vec<String>,
@@ -7862,7 +7925,7 @@ fn apply_patch_preserving_mixed(raw_text: &str, patch: &str) -> Result<String, S
                 }
                 i += 1;
             }
-            hunks.push(Hunk { old_start: start, old, new });
+            hunks.push(Hunk { zero_old: hunk_counts_no_old_lines(old_part), old_start: start, old, new });
         } else {
             i += 1;
         }
@@ -7871,7 +7934,8 @@ fn apply_patch_preserving_mixed(raw_text: &str, patch: &str) -> Result<String, S
         return Err("no hunks in patch".into());
     }
     for h in hunks.iter().rev() {
-        let start = h.old_start.saturating_sub(1);
+        let start = hunk_start(h.old_start, h.zero_old && h.old.is_empty(), items.len())
+            .ok_or_else(|| format!("hunk at line {} does not match file", h.old_start))?;
         let end = start
             .checked_add(h.old.len())
             .ok_or_else(|| format!("hunk at line {} out of range", h.old_start))?;
@@ -8733,6 +8797,26 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// AG-03: `skill read` 는 정확한 이름이 먼저다. 앞부분만 맞는 스킬은 그 스킬의 진짜 이름으로 알린다.
+    #[test]
+    fn ag03_skill_read_prefers_the_exact_name() {
+        let dir = ws();
+        let skill = |root: std::path::PathBuf, body: &str, front: &str| {
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("SKILL.md"), format!("{front}{body}")).unwrap();
+        };
+        skill(dir.join("ag03-look-work"), "prefix body", "---\nname: ag03-look-work\ndescription: d\n---\n");
+        skill(dir.join("Skill").join("Gstack").join("ag03-look"), "exact body", "# Exact\n");
+        let read = |name: &str| execute("skill", &json!({ "action": "read", "name": name }), &dir, PermissionMode::ReadOnly, None);
+        let exact = read("ag03-look");
+        assert!(exact.ok, "{}", exact.message);
+        assert!(exact.result.to_string().contains("exact body"), "{}", exact.result);
+        let prefix = read("ag03-look-w");
+        assert!(prefix.ok, "{}", prefix.message);
+        assert_eq!(prefix.message, "loaded skill: ag03-look-work");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 8차 QA(S-RT-03, 2026-12-04): `skill` 도구의 `action:"list"`가 워크스페이스 스킬이
     /// 있을 때 `Skill/Gstack/` 동봉 스킬을 통째로 잃어버렸다 — `GstackLoader`가 돌려주는
     /// 배열에 `.get_mut("skills")`(배열엔 문자열 키가 없다)로 접근해 항상 실패, 매번
@@ -9088,9 +9172,12 @@ pub(crate) mod tests {
             assert!(done.result.get("note").is_none(), "{command}: {}", done.result);
         }
 
-        let slow = run("Start-Sleep -Seconds 20", 1);
-        assert_eq!(slow.message, "timeout after 1s");
-        assert!(slow.result["note"].as_str().is_some_and(|n| n.contains("600")), "{}", slow.result);
+        // 제한이 짧으면 PowerShell 시작 CPU 만으로 연장될 수 있다(부하가 크면 시작이 몇 초 걸린다).
+        let slow = run("Start-Sleep -Seconds 60", 20);
+        assert_eq!(slow.message, "timeout after 20s");
+        assert!(slow.result.get("timeoutExtensions").is_none(), "{}", slow.result);
+        let stuck = crate::shell_timeouts::advice_text(crate::shell_timeouts::Advice::LooksStuck, false);
+        assert_eq!(slow.result["note"], json!(stuck), "{}", slow.result);
     }
 
     /// 시간 초과 직전의 활동으로 "일하는 중"과 "멈춤"을 가른다 — 실제 셸로 확인한다.
@@ -9104,12 +9191,33 @@ pub(crate) mod tests {
             let activity = stream.activity.expect("시간 초과면 활동을 적는다");
             (judge(&activity), activity)
         };
-        let (v, a) = verdict("Start-Sleep -Seconds 60", 10);
+        // 판정 구간(제한의 절반)이 PowerShell 시작 시간보다 넉넉해야 한다 — 바쁜 PC 에서는 시작만 6초를 넘긴다.
+        let (v, a) = verdict("Start-Sleep -Seconds 60", 24);
         assert_eq!(v, Verdict::Stalled, "{a:?}");
         let (v, a) = verdict("while ($true) { 'tick'; Start-Sleep -Milliseconds 200 }", 8);
         assert_eq!(v, Verdict::Working, "출력이 있다 {a:?}");
         let (v, a) = verdict("while ($true) { }", 8);
         assert_eq!(v, Verdict::Working, "출력은 없어도 CPU 를 쓴다 {a:?}");
+    }
+
+    /// 제한 시간에 CPU 를 쓰고 있으면 끊지 않고 두 번까지 미룬다.
+    #[cfg(windows)]
+    #[test]
+    fn a_command_using_cpu_gets_up_to_two_more_periods() {
+        let dir = std::env::temp_dir();
+        let limit = Duration::from_secs(10);
+
+        // 반복이 제한보다 길어 한 번은 늘어나고, 늘린 시간(30초) 안에는 PowerShell 시작이 느려도 끝난다.
+        let done = run_bash_with_cancel("$until = (Get-Date).AddSeconds(11); while ((Get-Date) -lt $until) { }; Write-Output done", &dir, limit, None, None).0;
+        assert!(done.ok, "{}", done.result);
+        assert!(done.result["timeoutExtensions"].as_u64() >= Some(1), "{}", done.result);
+
+        let mut allowed = Vec::new();
+        let endless = run_bash_with_cancel_extending("while ($true) { }", &dir, limit, None, None, &mut |total| allowed.push(total.as_secs())).0;
+        assert_eq!(allowed, [20, 30], "{}", endless.result);
+        assert_eq!(endless.message, "timeout after 30s", "{}", endless.result);
+        assert_eq!(endless.result["timeoutExtensions"], 2);
+        assert!(endless.result["note"].as_str().is_some_and(|n| n.contains("30")), "{}", endless.result);
     }
 
     /// 멈춘 명령은 두 번째 시간 초과 뒤 실행 전에 거절하고, 파일을 고치면 다시 실행한다.
@@ -11605,6 +11713,24 @@ mod qa35_tool_tests {
             apply_patch_preserving_mixed("one\r\ntwo\n", eof_patch).unwrap(),
             "one\r\ntwo\nthree\n"
         );
+    }
+
+    /// TOOL-02: `@@ -N,0 … @@` 는 N 번째 줄 **뒤에** 넣는다(unified diff 규칙).
+    #[test]
+    fn tool02_pure_insertion_hunk_goes_after_the_named_line() {
+        for (patch, expected) in [
+            ("@@ -0,0 +1,1 @@\n+new\n", "new\none\ntwo\nthree\n"),
+            ("@@ -1,0 +2,1 @@\n+new\n", "one\nnew\ntwo\nthree\n"),
+            ("@@ -2,0 +3,1 @@\n+new\n", "one\ntwo\nnew\nthree\n"),
+            ("@@ -3,0 +4,1 @@\n+new\n", "one\ntwo\nthree\nnew\n"),
+            // 줄 수를 적지 않은 헤더는 예전처럼 그 줄 자리에 넣는다.
+            ("@@ -1 +1 @@\n+new\n", "new\none\ntwo\nthree\n"),
+        ] {
+            assert_eq!(apply_patch("one\ntwo\nthree\n", patch).unwrap(), expected, "{patch}");
+            let crlf = apply_patch_preserving_mixed("one\r\ntwo\r\nthree\r\n", patch).unwrap();
+            assert_eq!(crlf.replace("\r\n", "\n"), expected, "{patch}");
+        }
+        assert!(apply_patch("one\n", "@@ -5,0 +6,1 @@\n+new\n").is_err());
     }
 
     #[test]

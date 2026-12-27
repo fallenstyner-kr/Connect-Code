@@ -300,6 +300,9 @@ pub struct Provider {
     external_deadline: std::cell::Cell<Option<tokio::time::Instant>>,
     /// 서버가 거부한 (모델, `reasoning_effort` 값) — 같은 값은 다시 보내지 않고 대신할 값을 쓴다 (44차 QA).
     effort_rejected: std::cell::RefCell<Vec<(String, String)>>,
+    /// CTX-01: Anthropic 이 도구 호출 턴에 낸 내용 블록(첫 도구 호출 id → 블록 순서 그대로). 사고 블록을 signature 째
+    /// 돌려보내기 위한 이 run 의 메모리다 — 이력·세션 파일·화면에는 싣지 않는다.
+    thinking_blocks: std::cell::RefCell<Vec<(String, Vec<Value>)>>,
 }
 
 impl Provider {
@@ -380,6 +383,7 @@ impl Provider {
             plain_response: std::cell::Cell::new(false),
             external_deadline: std::cell::Cell::new(None),
             effort_rejected: std::cell::RefCell::new(Vec::new()),
+            thinking_blocks: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -650,28 +654,17 @@ impl Provider {
     /// Anthropic 은 thinking budget 을 max_tokens 에서 빼고 만들고(원본
     /// `ANTHROPIC_MIN_THINKING_BUDGET` · 답 예비용), 그 자리가 없으면 꺼진다.
     fn apply_generation_params(&self, body: &mut Value, anthropic: bool) {
-        if let Some(v) = self.settings.top_p {
-            body["top_p"] = json!(v);
-        }
-        if let Some(v) = self.settings.top_k {
-            body["top_k"] = json!(v);
+        if !anthropic {
+            if let Some(v) = self.settings.top_p {
+                body["top_p"] = json!(v);
+            }
+            if let Some(v) = self.settings.top_k {
+                body["top_k"] = json!(v);
+            }
         }
         let think_enabled = self.settings.raw_bool("hooks.thinkMode.enabled", true);
         if anthropic {
-            let max_room = self.settings.max_tokens.saturating_sub(4096);
-            if think_enabled && max_room >= 1024 {
-                if let Some(level) = self.think_level() {
-                    let configured_budget = match level {
-                        "high" => self.settings.raw_u64("hooks.thinkMode.highBudget", max_room as u64),
-                        "low" => self.settings.raw_u64("hooks.thinkMode.minimalBudget", max_room as u64),
-                        _ => self.settings.raw_u64("hooks.thinkMode.mediumBudget", max_room as u64),
-                    } as u32;
-                    let budget = configured_budget.min(max_room).max(1024);
-                    body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
-                    // 원본: extended thinking 은 temperature 1 고정.
-                    body["temperature"] = json!(1);
-                }
-            }
+            self.apply_anthropic_params(body, think_enabled);
         } else if think_enabled {
             // 사용자 지정(44차): 자동 → high, 최고 → xhigh, 미설정 → 끔. 템플릿이 `xhigh|high|low|off`
             // 만 받는 모델이 있다.
@@ -720,6 +713,75 @@ impl Provider {
             }
             if self.settings.raw_bool("runtime.promptCache", true) {
                 body["cache_prompt"] = json!(true);
+            }
+        }
+    }
+
+    /// CTX-01 · CTX-10: `/v1/messages` 의 사고·샘플링 인자는 모델 세대마다 받는 모양이 다르다.
+    fn apply_anthropic_params(&self, body: &mut Value, think_enabled: bool) {
+        let generation = anthropic_generation(&self.settings.model);
+        // T8: "off" 를 고른 때만 끈다(빈 값 · thinkMode 꺼짐은 지금 요청 그대로). 끄는 방법은 모델마다 다르다.
+        if think_enabled && self.settings.think == "off" {
+            match thinking_off(&self.settings.model) {
+                ThinkingOff::Disabled => body["thinking"] = json!({ "type": "disabled" }),
+                ThinkingOff::LowEffort => body["output_config"] = json!({ "effort": "low" }),
+                ThinkingOff::Omit => {}
+            }
+        }
+        let level = if think_enabled { self.think_level() } else { None };
+        let max_room = self.settings.max_tokens.saturating_sub(4096);
+        match level {
+            Some(level) if generation != AnthropicGeneration::Budget => {
+                body["thinking"] = json!({ "type": "adaptive" });
+                // 4.7 부터는 기본이 사고 생략이라, 화면에 사고를 보이려면 요약을 청해야 한다.
+                if generation == AnthropicGeneration::Adaptive {
+                    body["thinking"]["display"] = json!("summarized");
+                }
+                // T7: 사용자 규칙 — 자동 → high, 최고 → xhigh. 4.6 은 xhigh 를 받지 않아 high.
+                let effort = match self.settings.think.as_str() {
+                    "auto" => "high",
+                    "max" | "xhigh" if generation == AnthropicGeneration::Adaptive => "xhigh",
+                    _ => level,
+                };
+                body["output_config"] = json!({ "effort": effort });
+                return;
+            }
+            Some(level) if max_room >= 1024 => {
+                let configured_budget = match level {
+                    "high" => self.settings.raw_u64("hooks.thinkMode.highBudget", max_room as u64),
+                    "low" => self.settings.raw_u64("hooks.thinkMode.minimalBudget", max_room as u64),
+                    _ => self.settings.raw_u64("hooks.thinkMode.mediumBudget", max_room as u64),
+                } as u32;
+                let budget = configured_budget.min(max_room).max(1024);
+                body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+                // 원본: extended thinking 은 temperature 1 고정.
+                body["temperature"] = json!(1);
+                return;
+            }
+            _ => {}
+        }
+        let s = &self.settings;
+        apply_anthropic_sampling(body, &s.model, s.temperature, s.top_p, s.top_k);
+    }
+
+    /// CTX-01: 지금 도구 왕복(마지막 실제 사용자 메시지 뒤)의 assistant 메시지에 받은 사고 블록을 원래 자리로 돌려놓는다.
+    /// 앞선 왕복의 사고는 보내지 않는다 — 그 사이에 이력이 줄어도 거절되지 않게.
+    fn replay_thinking(&self, messages: &mut [Value]) {
+        let memory = self.thinking_blocks.borrow();
+        if memory.is_empty() {
+            return;
+        }
+        let start = messages
+            .iter()
+            .rposition(|m| m["role"] == "user" && !has_tool_result(m))
+            .map_or(0, |i| i + 1);
+        for message in messages[start..].iter_mut().filter(|m| m["role"] == "assistant") {
+            let Some(blocks) = message["content"].as_array() else { continue };
+            let merged = memory.iter().find_map(|(id, raw)| {
+                blocks.iter().any(|b| b["type"] == "tool_use" && b["id"] == id.as_str()).then(|| merge_thinking(blocks, raw)).flatten()
+            });
+            if let Some(merged) = merged {
+                message["content"] = Value::Array(merged);
             }
         }
     }
@@ -1125,6 +1187,8 @@ impl Provider {
                 }
             }
         }
+        // CTX-06: 사고를 id 로 묶기 전에 빈 id 를 채운다.
+        fill_missing_call_ids(&mut tool_calls);
         // 원본 `rememberToolTurnReasoning` — 한 시도의 병렬 도구 호출은 **모두** 같은 사고에
         // 매핑된다 (리뷰 L-1): 첫 호출에만 붙이고 비우면 둘째부터 사고 없이 나가
         // 그것을 요구하는 서버가 400 을 낸다. 상한 64 (원본 `MAX_ECHO_REASONING_TURNS`).
@@ -1161,6 +1225,25 @@ impl Provider {
         cancel: &tokio::sync::watch::Receiver<bool>,
         tx: Option<&tokio::sync::mpsc::UnboundedSender<StreamEvent>>,
     ) -> anyhow::Result<Turn> {
+        match self.anthropic_request(messages, tools, cancel, tx, true).await {
+            // CTX-01: 이력이 고쳐졌거나(압축·그림 정리) 사고 블록 없이 이어받은 왕복은 거절된다 — 블록 없이 한 번 더 보낸다.
+            // 거절은 본문을 받기 전이라 화면에 중복이 없다.
+            Err(e) if e.downcast_ref::<ThinkingRejected>().is_some() => {
+                self.thinking_blocks.borrow_mut().clear();
+                self.anthropic_request(messages, tools, cancel, tx, false).await
+            }
+            other => other,
+        }
+    }
+
+    async fn anthropic_request(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &tokio::sync::watch::Receiver<bool>,
+        tx: Option<&tokio::sync::mpsc::UnboundedSender<StreamEvent>>,
+        replay: bool,
+    ) -> anyhow::Result<Turn> {
         let url = format!(
             "{}/messages",
             self.settings.base_url.trim_end_matches('/')
@@ -1170,6 +1253,10 @@ impl Provider {
         let vision_messages = maybe_expand_desktop_images(vision_messages, &self.settings.base_url, &self.settings.raw["visionInput"], true);
         let (system_text, mut anthropic_messages, mut anthropic_tools) =
             build_anthropic_payload(&vision_messages, tools);
+        if replay {
+            self.replay_thinking(&mut anthropic_messages);
+        }
+        let in_tool_loop = anthropic_messages.last().is_some_and(has_tool_result);
         let prompt_cache_on = self.settings.raw_bool("anthropic.promptCache.enabled", false);
         let cc = if prompt_cache_on {
             let ttl = self.settings.raw_str("anthropic.promptCache.ttl").unwrap_or("5m");
@@ -1189,6 +1276,13 @@ impl Provider {
             "stream": true,
         });
         self.apply_generation_params(&mut body, true);
+        // 구형 모델은 사고를 켠 채로는 사고 블록 없는 도구 왕복을 받지 않는다.
+        if !replay && in_tool_loop && body["thinking"]["type"] == "enabled" {
+            if let Some(fields) = body.as_object_mut() {
+                fields.remove("thinking");
+                fields.remove("temperature");
+            }
+        }
         if !anthropic_tools.is_empty() {
             body["tools"] = json!(anthropic_tools);
         }
@@ -1261,7 +1355,12 @@ impl Provider {
             let status = resp.status();
             let retry_after = retry_after_secs(&resp); let hints = retry_hint_tags(status.as_u16(), resp.headers());
             let text = read_error_body(resp, cancel, self.settings.request_timeout_ms).await;
-            anyhow::bail!("{}{hints}", format_provider_http_error(status, &text, retry_after));
+            let message = format!("{}{hints}", format_provider_http_error(status, &text, retry_after));
+            let lower = text.to_ascii_lowercase();
+            if replay && status.as_u16() == 400 && (lower.contains("thinking") || lower.contains("signature")) {
+                return Err(anyhow::Error::new(ThinkingRejected(message)));
+            }
+            anyhow::bail!("{message}");
         }
         let mut reader = SseLineReader::new(
             resp.bytes_stream()
@@ -1270,6 +1369,8 @@ impl Provider {
         let mut text = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut raw_tool_args: Vec<String> = Vec::new();
+        // CTX-01: 받은 내용 블록을 순서대로 모은다.
+        let mut blocks: Vec<Value> = Vec::new();
         // M-6: 지금 열려 있는 `tool_use` 블록의 tool_calls 위치 — `content_block_stop` 에서 확정.
         let mut open_tool_block: Option<usize> = None;
         let mut ready_sent: Vec<bool> = Vec::new();
@@ -1317,6 +1418,17 @@ impl Provider {
             };
             match v["type"].as_str() {
                 Some("content_block_delta") => {
+                    if let Some(block) = blocks.last_mut() {
+                        for (from, to) in [("text", "text"), ("thinking", "thinking"), ("signature", "signature")] {
+                            if let Some(piece) = v["delta"][from].as_str() {
+                                let joined = format!("{}{piece}", block[to].as_str().unwrap_or(""));
+                                block[to] = json!(joined);
+                            }
+                        }
+                    }
+                    if v["delta"]["signature"].is_string() {
+                        wait.got_token();
+                    }
                     if let Some(t) = v["delta"]["text"].as_str() {
                         if !t.is_empty() {
                             wait.got_token();
@@ -1344,6 +1456,7 @@ impl Provider {
                     }
                 }
                 Some("content_block_start") => {
+                    blocks.push(v["content_block"].clone());
                     if v["content_block"]["type"] == "tool_use" {
                         tool_calls.push(ToolCall {
                             id: v["content_block"]["id"]
@@ -1456,6 +1569,10 @@ impl Provider {
                     })?;
                 }
             }
+        }
+        let thought = blocks.iter().any(|b| b["type"] == "thinking" || b["type"] == "redacted_thinking");
+        if let Some(first) = tool_calls.first().filter(|_| thought) {
+            self.thinking_blocks.borrow_mut().push((first.id.clone(), blocks));
         }
         Ok(self.normalize_turn(
             Turn {
@@ -1641,6 +1758,7 @@ impl Provider {
         let schemas = tool_schemas(tools);
         let fix = |name: &str, input: Value| normalize_call_with(&schemas, name, input);
 
+        fill_missing_call_ids(&mut turn.tool_calls);
         for tc in turn.tool_calls.iter_mut() {
             let (name, input) = fix(&tc.name, tc.input.clone());
             tc.name = name;
@@ -1662,6 +1780,130 @@ impl Provider {
             }
         }
         turn
+    }
+}
+
+/// `/v1/messages` 요청 모양이 갈리는 모델 세대.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnthropicGeneration {
+    /// 4.5 까지(와 Claude 가 아닌 호환 서버 모델): `budget_tokens`, 샘플링 인자 허용.
+    Budget,
+    /// 4.6: `adaptive` + `effort`, 샘플링 인자 허용.
+    Adaptive46,
+    /// 4.7 이후: `adaptive` + `effort`, 샘플링 인자 거절.
+    Adaptive,
+}
+
+/// 모델 이름에서 `claude-` 뒤 부분 (Bedrock · Vertex 의 접두사는 건너뛴다).
+fn claude_name(lower: &str) -> Option<&str> {
+    lower.find("claude-").map(|at| &lower[at + "claude-".len()..])
+}
+
+/// `claude-` 뒤의 버전 번호 (주, 부). 날짜 꼬리(8자리)는 부 번호가 아니다.
+fn claude_version(rest: &str) -> Option<(u32, u32)> {
+    let mut parts = rest.split(['-', '.', '@', ':', '_']).skip_while(|p| p.parse::<u32>().is_err());
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().filter(|p| p.len() <= 2).and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    Some((major, minor))
+}
+
+fn anthropic_generation(model: &str) -> AnthropicGeneration {
+    let lower = model.to_ascii_lowercase();
+    let Some(rest) = claude_name(&lower) else { return AnthropicGeneration::Budget };
+    match claude_version(rest) {
+        // 번호 없는 이름: 옛 `claude-instant` 말고는 새 모델로 본다.
+        None if rest.starts_with("instant") => AnthropicGeneration::Budget,
+        Some(v) if v < (4, 6) => AnthropicGeneration::Budget,
+        Some((4, 6)) => AnthropicGeneration::Adaptive46,
+        _ => AnthropicGeneration::Adaptive,
+    }
+}
+
+/// T8: 생각 "끔" 을 이 모델에 표현하는 방법.
+enum ThinkingOff {
+    /// 생략하면 이미 꺼져 있다 (4.8 이하 · Claude 가 아닌 호환 서버).
+    Omit,
+    /// `thinking: {type: "disabled"}` (Opus 5 · Sonnet 5 · Haiku 5.x).
+    Disabled,
+    /// disabled 를 거절한다 — 가장 낮은 `effort` 만 (Fable · Mythos · Opus/Sonnet 5.5 이상 · 모르는 새 이름).
+    LowEffort,
+}
+
+fn thinking_off(model: &str) -> ThinkingOff {
+    let lower = model.to_ascii_lowercase();
+    let Some(rest) = claude_name(&lower) else { return ThinkingOff::Omit };
+    if rest.contains("fable") || rest.contains("mythos") {
+        return ThinkingOff::LowEffort;
+    }
+    match claude_version(rest) {
+        Some(v) if v <= (4, 8) => ThinkingOff::Omit,
+        Some((5, 0)) if rest.starts_with("opus") || rest.starts_with("sonnet") => ThinkingOff::Disabled,
+        Some((5, _)) if rest.starts_with("haiku") => ThinkingOff::Disabled,
+        None if rest.starts_with("instant") => ThinkingOff::Omit,
+        _ => ThinkingOff::LowEffort,
+    }
+}
+
+/// T4 · CTX-10: `/v1/messages` 의 샘플링 인자 — 메인 · 하위 에이전트가 같이 쓴다.
+pub(crate) fn apply_anthropic_sampling(body: &mut Value, model: &str, temperature: f64, top_p: Option<f64>, top_k: Option<u64>) {
+    // 4.7 이후 모델은 샘플링 인자를 400 으로 거절한다.
+    if anthropic_generation(model) == AnthropicGeneration::Adaptive {
+        return;
+    }
+    // 4.x 는 temperature 와 top_p 를 함께 받지 않는다 — top_p 를 좁힌 경우에만 그쪽을 보낸다.
+    match top_p.filter(|v| *v < 1.0) {
+        Some(v) => body["top_p"] = json!(v),
+        None => body["temperature"] = json!(temperature.clamp(0.0, 1.0)),
+    }
+    if let Some(v) = top_k {
+        body["top_k"] = json!(v);
+    }
+}
+
+/// CTX-01: 서버가 사고 블록 때문에 거절한 400 — 블록 없이 다시 보낼 수 있다.
+#[derive(Debug)]
+struct ThinkingRejected(String);
+
+impl std::fmt::Display for ThinkingRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ThinkingRejected {}
+
+fn has_tool_result(message: &Value) -> bool {
+    message["content"].as_array().is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"))
+}
+
+/// 받은 블록 순서(`raw`)대로 다시 짠다 — 사고·글은 받은 그대로, 도구 호출은 이력의 것.
+/// 이력이 받은 것과 맞지 않으면 `None` (손대지 않는다).
+fn merge_thinking(history: &[Value], raw: &[Value]) -> Option<Vec<Value>> {
+    let ids = |blocks: &[Value]| blocks.iter().filter(|b| b["type"] == "tool_use").map(|b| b["id"].clone()).collect::<Vec<_>>();
+    if ids(history) != ids(raw) {
+        return None;
+    }
+    let own: String = raw.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+    // 앞 assistant 메시지가 합쳐진 글은 그대로 앞에 남긴다.
+    let mut out: Vec<Value> = history.iter().filter(|b| b["type"] == "text").cloned().collect();
+    if !own.trim().is_empty() {
+        let at = out.iter().rposition(|b| b["text"].as_str().is_some_and(|t| t.trim() == own.trim()))?;
+        out.remove(at);
+    }
+    for block in raw {
+        match block["type"].as_str() {
+            Some("tool_use") => out.push(history.iter().find(|h| h["type"] == "tool_use" && h["id"] == block["id"])?.clone()),
+            Some("text") if block["text"].as_str().is_none_or(|t| t.trim().is_empty()) => {}
+            _ => out.push(block.clone()),
+        }
+    }
+    Some(out)
+}
+
+/// CTX-06: id 를 비워 보내는 서버의 호출에 고유 id 를 준다.
+fn fill_missing_call_ids(calls: &mut [ToolCall]) {
+    for call in calls.iter_mut().filter(|c| c.id.is_empty()) {
+        call.id = crate::text_tool_call::new_call_id();
     }
 }
 
@@ -2892,6 +3134,36 @@ mod tests {
         p.apply_generation_params(&mut body, true);
         assert!(body.get("prompt_cache_key").is_none());
         assert!(body.get("cache_prompt").is_none());
+    }
+
+    /// CTX-06: 빈 id 와 턴마다 반복되던 텍스트 호출 id 는 수신 때 고유값을 받는다 — 결과 짝이 어긋나지 않게.
+    #[test]
+    fn ctx06_tool_call_ids_are_unique_across_turns() {
+        let p = Provider::connect(&stub_settings());
+        let tools = vec![json!({ "type": "function", "function": { "name": "read_file", "parameters": {} } })];
+        let turn = |text: &str, ids: &[&str]| Turn {
+            text: text.to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            tool_calls: ids
+                .iter()
+                .map(|id| ToolCall { id: id.to_string(), name: "read_file".into(), input: json!({}) })
+                .collect(),
+            served_model: None,
+            finish_reason: None,
+        };
+        let text = "read_file({\"path\": \"a\"}) read_file({\"path\": \"b\"})";
+        let mut seen = std::collections::HashSet::new();
+        for t in [turn(text, &[]), turn(text, &[]), turn("", &["", ""]), turn("", &["call_keep"])] {
+            for tc in p.normalize_turn(t, &tools).tool_calls {
+                assert!(!tc.id.is_empty());
+                assert!(seen.insert(tc.id.clone()), "duplicate id {}", tc.id);
+            }
+        }
+        assert_eq!(seen.len(), 7);
+        assert!(seen.contains("call_keep"), "a server id is kept as is");
     }
 
     /// 8차 QA(M-RT-02, 2026-12-04): `normalize_turn`은 내장 도구 14종 별칭/snake_case 정규화를
@@ -4186,6 +4458,216 @@ mod tests {
         assert!(done_at.duration_since(ready[0].0) >= std::time::Duration::from_millis(400));
         assert_eq!(ready[0].2.input, turn.tool_calls[0].input);
         assert_eq!(ready[0].2.id, "t1");
+    }
+
+    /// CTX-10: temperature 는 받는 모델에만 싣는다.
+    #[test]
+    fn ctx10_temperature_is_sent_only_to_models_that_accept_it() {
+        let body = |model: &str, top_p: Option<f64>| {
+            let mut s = stub_settings();
+            s.engine = EngineId::Anthropic;
+            s.model = model.into();
+            s.temperature = 0.2;
+            s.top_p = top_p;
+            s.top_k = Some(40);
+            let mut body = json!({});
+            Provider::connect(&s).apply_generation_params(&mut body, true);
+            body
+        };
+        for model in ["claude-3-5-sonnet-20241022", "claude-sonnet-4-5-20250929", "claude-haiku-4-5", "claude-sonnet-4-20250514", "claude-opus-4-6", "my-local-model"] {
+            assert_eq!(body(model, None)["temperature"], json!(0.2), "{model}");
+        }
+        // 4.x 는 둘을 함께 받지 않는다 — 사용자가 top_p 를 좁혔으면 그쪽을 보낸다.
+        assert_eq!(body("claude-sonnet-4-5", Some(0.9))["top_p"], json!(0.9));
+        assert!(body("claude-sonnet-4-5", Some(0.9)).get("temperature").is_none());
+        assert!(body("claude-sonnet-4-5", Some(1.0)).get("top_p").is_none());
+        for model in ["claude-opus-4-7", "claude-opus-4-8", "claude-sonnet-5", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2", "us.anthropic.claude-opus-5-5"] {
+            let b = body(model, Some(0.9));
+            assert!(b.get("temperature").is_none() && b.get("top_p").is_none() && b.get("top_k").is_none(), "{model}: {b}");
+        }
+    }
+
+    /// CTX-01: 새 모델에는 `adaptive` + `output_config.effort`, 구형에만 `budget_tokens`.
+    #[test]
+    fn ctx01_thinking_shape_follows_the_model() {
+        let body = |model: &str, think: &str| {
+            let mut s = stub_settings();
+            s.engine = EngineId::Anthropic;
+            s.model = model.into();
+            s.think = think.into();
+            let mut body = json!({});
+            Provider::connect(&s).apply_generation_params(&mut body, true);
+            body
+        };
+        for model in ["claude-opus-4-8", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5"] {
+            let b = body(model, "high");
+            assert_eq!(b["thinking"], json!({ "type": "adaptive", "display": "summarized" }), "{model}");
+            assert_eq!(b["output_config"], json!({ "effort": "high" }), "{model}");
+            assert!(b.get("temperature").is_none(), "{model}");
+        }
+        let b = body("claude-sonnet-4-6", "low");
+        assert_eq!(b["thinking"], json!({ "type": "adaptive" }));
+        assert_eq!(b["output_config"], json!({ "effort": "low" }));
+        let b = body("claude-haiku-4-5", "high");
+        assert_eq!(b["thinking"]["type"], json!("enabled"));
+        assert!(b["thinking"]["budget_tokens"].as_u64().unwrap() >= 1024);
+        assert_eq!(b["temperature"], json!(1));
+        assert!(b.get("output_config").is_none());
+        let b = body("claude-opus-5-6", "");
+        assert!(b.get("thinking").is_none() && b.get("output_config").is_none(), "{b}");
+    }
+
+    /// `think` 와 `hooks.thinkMode.enabled` 를 준 Anthropic 요청의 생성 인자.
+    fn anthropic_params(model: &str, think: &str, think_mode: bool) -> Value {
+        let mut s = stub_settings();
+        s.engine = EngineId::Anthropic;
+        s.model = model.into();
+        s.think = think.into();
+        s.raw["hooks"] = json!({ "thinkMode": { "enabled": think_mode } });
+        let mut body = json!({});
+        Provider::connect(&s).apply_generation_params(&mut body, true);
+        body
+    }
+
+    /// T7: adaptive 세대의 생각 강도는 사용자 규칙(자동 = high, 최고 = xhigh)을 따른다. 4.6 은 xhigh 를 받지 않는다.
+    #[test]
+    fn t7_adaptive_effort_follows_the_user_rule() {
+        for (model, think, effort) in [
+            ("claude-opus-4-8", "auto", "high"),
+            ("claude-opus-4-8", "max", "xhigh"),
+            ("claude-sonnet-5-6", "xhigh", "xhigh"),
+            ("claude-fable-5-2", "max", "xhigh"),
+            ("claude-sonnet-4-6", "auto", "high"),
+            ("claude-sonnet-4-6", "xhigh", "high"),
+            ("claude-opus-4-6", "max", "high"),
+            ("claude-opus-4-8", "on", "medium"),
+            ("claude-opus-4-8", "think", "medium"),
+            ("claude-opus-4-8", "low", "low"),
+            ("claude-opus-4-8", "medium", "medium"),
+            ("claude-opus-4-8", "high", "high"),
+        ] {
+            assert_eq!(anthropic_params(model, think, true)["output_config"]["effort"], json!(effort), "{model} {think}");
+        }
+    }
+
+    /// T8: 생각 "끔" — 4.8 까지는 생략이 곧 끔이고, 그 뒤는 `disabled` 를 받는 모델에만 보낸다. 나머지는 `effort: low`.
+    #[test]
+    fn t8_explicit_off_per_model() {
+        let disabled = json!({ "type": "disabled" });
+        let low = json!({ "effort": "low" });
+        for (model, thinking, output_config) in [
+            ("claude-opus-5", Some(&disabled), None),
+            ("claude-opus-5-20261001", Some(&disabled), None),
+            ("us.anthropic.claude-sonnet-5", Some(&disabled), None),
+            ("claude-haiku-5-5", Some(&disabled), None),
+            ("claude-opus-5-5", None, Some(&low)),
+            ("claude-opus-5-6", None, Some(&low)),
+            ("claude-sonnet-5-5", None, Some(&low)),
+            ("claude-sonnet-5-6", None, Some(&low)),
+            ("claude-fable-5", None, Some(&low)),
+            ("claude-fable-5-2", None, Some(&low)),
+            ("claude-mythos-preview", None, Some(&low)),
+            ("claude-opus-6", None, Some(&low)),
+            ("claude-opus-4-8", None, None),
+            ("claude-sonnet-4-6", None, None),
+            ("claude-haiku-4-5", None, None),
+            ("claude-3-5-sonnet-20241022", None, None),
+            ("my-local-model", None, None),
+        ] {
+            let b = anthropic_params(model, "off", true);
+            assert_eq!(b.get("thinking"), thinking, "{model}: {b}");
+            assert_eq!(b.get("output_config"), output_config, "{model}: {b}");
+        }
+        // 미설정과 thinkMode 꺼짐은 요청을 바꾸지 않는다.
+        for model in ["claude-opus-5", "claude-opus-5-6"] {
+            for (think, think_mode) in [("", true), ("off", false)] {
+                let b = anthropic_params(model, think, think_mode);
+                assert!(b.get("thinking").is_none() && b.get("output_config").is_none(), "{model} {think:?} {think_mode}: {b}");
+            }
+        }
+    }
+
+    /// 요청 본문을 모으며 정해 둔 (상태, 본문)을 차례로 돌려주는 서버.
+    async fn spawn_scripted_messages(replies: Vec<(u16, String)>) -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        tokio::spawn(async move {
+            for (status, body) in replies {
+                let Ok((mut s, _)) = listener.accept().await else { return };
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&data[at + 4..]) {
+                            sink.lock().unwrap().push(v);
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        return;
+                    }
+                }
+                let head = format!("HTTP/1.1 {status} X\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(body.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        (addr, seen)
+    }
+
+    /// CTX-01: 받은 사고 블록(signature 포함)은 도구 왕복에서 그대로 돌려보내고, 서버가 거절하면 빼고 한 번 더 보낸다.
+    #[tokio::test]
+    async fn ctx01_thinking_blocks_are_sent_back_in_the_tool_loop() {
+        let sse = |events: &[Value]| events.iter().map(|v| format!("data: {v}\n\n")).collect::<String>();
+        let tool_turn = sse(&[
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "", "signature": "" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "plan" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": "SIG" } }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "text", "text": "" } }),
+            json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": "reading" } }),
+            json!({ "type": "content_block_stop", "index": 1 }),
+            json!({ "type": "content_block_start", "index": 2, "content_block": { "type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {} } }),
+            json!({ "type": "content_block_delta", "index": 2, "delta": { "type": "input_json_delta", "partial_json": "{\"path\":\"a.txt\"}" } }),
+            json!({ "type": "content_block_stop", "index": 2 }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" } }),
+            json!({ "type": "message_stop" }),
+        ]);
+        let done = sse(&[
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "done" } }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" } }),
+            json!({ "type": "message_stop" }),
+        ]);
+        let rejected = json!({ "error": { "type": "invalid_request_error", "message": "Invalid `signature` in `thinking` block" } }).to_string();
+        let (addr, seen) = spawn_scripted_messages(vec![(200, tool_turn), (200, done.clone()), (400, rejected), (200, done)]).await;
+        let mut settings = crate::config::Settings::default();
+        settings.engine = EngineId::Anthropic;
+        settings.base_url = format!("http://{addr}/v1");
+        settings.model = "claude-opus-5-6".into();
+        let provider = Provider::connect(&settings);
+        let (_tx, cancel) = tokio::sync::watch::channel(false);
+        let mut history = vec![json!({ "role": "user", "content": "read a.txt" })];
+        let turn = provider.chat(&history, &[], &cancel).await.unwrap();
+        history.push(json!({ "role": "assistant", "content": turn.text, "tool_calls": [
+            { "id": turn.tool_calls[0].id, "type": "function", "function": { "name": "read_file", "arguments": turn.tool_calls[0].input.to_string() } }
+        ] }));
+        history.push(json!({ "role": "tool", "tool_call_id": turn.tool_calls[0].id, "content": "hello" }));
+        assert_eq!(provider.chat(&history, &[], &cancel).await.unwrap().text, "done");
+        assert_eq!(provider.chat(&history, &[], &cancel).await.unwrap().text, "done", "a rejected block is dropped and the request retried");
+        let seen = seen.lock().unwrap();
+        let sent = &seen[1]["messages"][1]["content"];
+        assert_eq!(sent[0], json!({ "type": "thinking", "thinking": "plan", "signature": "SIG" }), "{sent}");
+        assert_eq!(sent[1], json!({ "type": "text", "text": "reading" }));
+        assert_eq!(sent[2]["type"], "tool_use");
+        assert_eq!(sent.as_array().unwrap().len(), 3);
+        assert_eq!(seen[3]["messages"][1]["content"][0]["type"], "text", "{}", seen[3]);
     }
 
     #[test]

@@ -12,10 +12,20 @@ const STORE_FILE: &str = "exec-trust.json";
 
 /// 설정 `tools.requireExecApproval=true`(N-05)면 훅 · MCP · 스킬 MCP 도 다시 승인을 받는다. 기본은 꺼짐 —
 /// 사용자 결정(2026-12-16)대로 설치할 때 승인한 것으로 보고 묻지 않는다. 설정을 읽을 때(`Settings::load`) 갱신된다.
+#[cfg(not(test))]
 static REQUIRE_EXEC_APPROVAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// 시험은 한 프로세스에서 함께 돈다 — 켜는 시험이 다른 시험의 판정을 바꾸지 않게 스레드마다 따로 둔다.
+#[cfg(test)]
+std::thread_local! {
+    static REQUIRE_EXEC_APPROVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn set_require_exec_approval(on: bool) {
+    #[cfg(not(test))]
     REQUIRE_EXEC_APPROVAL.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    REQUIRE_EXEC_APPROVAL.set(on);
 }
 
 /// 설정 JSON 의 `tools.requireExecApproval` 로 전역 값을 맞춘다 — 설정을 `Settings::load` 없이 직접 읽는 곳(MCP 호스트 ·
@@ -29,7 +39,10 @@ fn requires_exec_approval(raw: &serde_json::Value) -> bool {
 }
 
 pub fn require_exec_approval() -> bool {
-    REQUIRE_EXEC_APPROVAL.load(std::sync::atomic::Ordering::Relaxed)
+    #[cfg(not(test))]
+    return REQUIRE_EXEC_APPROVAL.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    REQUIRE_EXEC_APPROVAL.get()
 }
 
 /// 실행 항목 종류.

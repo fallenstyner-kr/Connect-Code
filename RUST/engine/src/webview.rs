@@ -355,9 +355,13 @@ impl WebviewRenderer {
                     .map(|a| a.iter().filter_map(|o| o.as_str()).collect())
                     .unwrap_or_default();
                 let default_answer = event["defaultAnswer"].as_str();
-                let msg = crate::webview_protocol::make_user_question(
+                let mut msg = crate::webview_protocol::make_user_question(
                     &request_id, &question, &options, default_answer,
                 );
+                // 카드의 남은 시간은 엔진이 실제로 기다리는 시간이다(LOOP-7) — 없으면 기본 300초.
+                if let Some(ms) = event["timeoutMs"].as_u64().filter(|ms| *ms > 0) {
+                    msg["event"]["timeoutMs"] = json!(ms);
+                }
                 self.write(msg);
             }
             "user-answer" => {
@@ -1287,6 +1291,18 @@ mod tests {
         assert_eq!(usage.len(), 2);
         assert_eq!(usage[0]["maxTokens"], 128000, "{:?}", usage[0]);
         assert_eq!(usage[1]["maxTokens"], 128000, "{:?}", usage[1]);
+    }
+
+    /// 질문 카드의 남은 시간은 엔진이 실제로 기다리는 한도다 — 이벤트에 없으면 기본값.
+    #[test]
+    fn a_question_card_shows_the_wait_the_engine_uses() {
+        let settings = Settings::default();
+        let mut renderer = WebviewRenderer::new_capturing(&settings);
+        renderer.event(&json!({ "type": "user-question", "questionId": "q1", "question": "?", "timeoutMs": 45_000 }));
+        renderer.event(&json!({ "type": "user-question", "questionId": "q2", "question": "?" }));
+        let out = renderer.captured.expect("capture enabled");
+        let waits: Vec<u64> = out.iter().filter(|m| m["type"] == "userQuestion").filter_map(|m| m["event"]["timeoutMs"].as_u64()).collect();
+        assert_eq!(waits, [45_000, 300_000]);
     }
 
     /// Q-33: `taskState` 의 다섯 칸이 빈 문자열로 버려지지 않는다.

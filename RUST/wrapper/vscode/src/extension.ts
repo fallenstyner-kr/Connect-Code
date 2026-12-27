@@ -13,12 +13,13 @@ import { focusChat } from "./ui/commands/focusChat.js";
 import { newChat } from "./ui/commands/newChat.js";
 
 let provider: SidebarChatProvider | undefined;
+let closeBridge: (() => Promise<void>) | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
   // Windows: 데스크톱 앱과 같은 호스트·화면을 쓴다. 아래 TypeScript 구현은 실행 파일이 없는 플랫폼용이다.
   const bridge = bridgeExecutable(context.extensionUri.fsPath);
   if (bridge) {
-    activateDesktopBridge(context, bridge);
+    closeBridge = activateDesktopBridge(context, bridge);
     return;
   }
   // 업그레이드 키 폴백은 지금 프로필의 수신자를 본다(갭 보고서 #13 · 리뷰 L1). 사이드바와 같은 가드를 지난 값으로 읽는다.
@@ -55,6 +56,9 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export async function deactivate(): Promise<void> {
+  // 브리지 호스트가 초안 · 세션을 남기고 끝날 때까지 기다린다(최대 4초).
+  await closeBridge?.();
+  closeBridge = undefined;
   // 2026-11-09 QA R3-006: 도는 턴이 있으면 멈추고 그 사용자 글을 세션에 남긴다 — 다른 정리보다 먼저(제한 시간 있음). 없으면 즉시 돌아온다.
   await provider?.preserveInFlightTurnOnShutdown().catch(() => undefined);
   // Plan 108 (P2-3): let in-flight best-effort background work (Second Brain raw capture) finish

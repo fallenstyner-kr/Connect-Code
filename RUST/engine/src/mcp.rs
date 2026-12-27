@@ -2035,18 +2035,26 @@ impl McpManager {
     /// 설정 JSON(`integrations.mcp.*` · `mcp.*` · `mcpServers`)에서 만든다.
     /// 배열 형식과 Claude Code 객체 맵 형식을 모두 동일하게 수용한다.
     pub fn from_settings(settings: &Value) -> Self {
-        let mcp_enabled = settings["integrations"]["mcp"]["enabled"]
+        let mut mgr = McpManager {
+            configs: if Self::enabled_in(settings) { Self::configured_in(settings) } else { Vec::new() },
+            lifecycles: HashMap::new(),
+            preflight: HashMap::new(),
+            workspace_items: HashMap::new(),
+        };
+        mgr.refresh_states();
+        mgr
+    }
+
+    /// 설정이 MCP 를 켜 두었는가 — 레거시 키 `mcp.enabled` 도 본다(plan/16 SM-10).
+    pub fn enabled_in(settings: &Value) -> bool {
+        settings["integrations"]["mcp"]["enabled"]
             .as_bool()
             .or_else(|| settings["mcp"]["enabled"].as_bool())
-            .unwrap_or(true);
-        if !mcp_enabled {
-            return McpManager {
-                configs: Vec::new(),
-                lifecycles: HashMap::new(),
-                preflight: HashMap::new(),
-                workspace_items: HashMap::new(),
-            };
-        }
+            .unwrap_or(true)
+    }
+
+    /// 설정에 적힌 서버 — 꺼 둔 것도 담는다. 이름이 같으면 먼저 읽는 키의 것만 남긴다.
+    pub fn configured_in(settings: &Value) -> Vec<McpServerConfig> {
         let default_timeout = settings["integrations"]["mcp"]["defaultRequestTimeoutMs"]
             .as_u64()
             .or_else(|| settings["mcp"]["defaultRequestTimeoutMs"].as_u64());
@@ -2066,27 +2074,15 @@ impl McpManager {
                 }
             }
         }
-        let mut mgr = McpManager {
-            configs,
-            lifecycles: HashMap::new(),
-            preflight: HashMap::new(),
-            workspace_items: HashMap::new(),
-        };
-        mgr.refresh_states();
-        mgr
+        configs
     }
 
     /// 설정 JSON + Claude Code 호환 계층(`.mcp.json`, `.claude/settings*.json`,
     /// `~/.claude.json`, 플러그인/등록 애드온)을 합쳐 `McpManager` 를 생성한다.
     /// 동일 이름 서버는 Connect Code 설정이 우선한다.
     pub fn from_settings_and_workspace(settings: &Value, cwd: &Path) -> Self {
-        // `from_settings` 와 같은 규칙 — 레거시 키 `mcp.enabled` 도 본다(plan/16 SM-10).
-        let mcp_enabled = settings["integrations"]["mcp"]["enabled"]
-            .as_bool()
-            .or_else(|| settings["mcp"]["enabled"].as_bool())
-            .unwrap_or(true);
         let mut mgr = Self::from_settings(settings);
-        if !mcp_enabled {
+        if !Self::enabled_in(settings) {
             return mgr;
         }
         let default_timeout = settings["integrations"]["mcp"]["defaultRequestTimeoutMs"].as_u64();

@@ -28,6 +28,9 @@ const OPEN_OTHER_MS: u64 = 400;
 /// 클릭 직전 패치 비교를 다시 시도하는 상한과 간격 — 캐럿 깜박임 한 주기보다 길게.
 const PATCH_RETRY_MS: u64 = 1_200;
 const PATCH_RETRY_STEP_MS: u64 = 60;
+/// 휠 뒤 칸이 다 밀리길 기다리는 상한과 간격 — 부드러운 스크롤은 곧바로 끝나지 않는다.
+const SCROLL_WAIT_MS: u64 = 1_000;
+const SCROLL_POLL_MS: u64 = 100;
 /// 토글 컨트롤 클릭 뒤 상태가 바뀌길 기다리는 상한과 간격 (ACT-11).
 const STATE_WAIT_MS: u64 = 1_000;
 const STATE_POLL_MS: u64 = 100;
@@ -82,6 +85,12 @@ fn same_field(seen: &FieldRef, now: &FieldRef) -> bool {
             && b.x < a.x + a.width
             && a.y < b.y + b.height
             && b.y < a.y + a.height)
+}
+
+/// 휠에 밀린 같은 칸인가 — 자리는 보지 않는다. 앱이 식별자를 주지 않으면 크기는 같아야 한다.
+fn same_field_moved(seen: &FieldRef, now: &FieldRef) -> bool {
+    let size = |f: &FieldRef| (f.rect.width, f.rect.height);
+    seen.id == now.id && (!seen.id.ends_with(':') || size(seen) == size(now))
 }
 
 /// 클릭하면 이 상태가 되어야 한다 — 상태를 모르면 `None`(확인하지 않는다).
@@ -463,6 +472,10 @@ impl Runtime<'_> {
             let p = self.pointer_of(step);
             if self.is_pinned(index) {
                 self.patch_unchanged(index)?;
+            } else if self.binding.first_change.is_some_and(|first| index > first) {
+                // 앞 단계가 화면을 바꿨다 — 자리를 정한 휠은 클릭처럼 새 승인을 받는다(SCR-05).
+                self.check_point(p)?;
+                return Err(Stop::NeedsApproval { from: index });
             }
             self.approach(p)?;
         } else {
@@ -476,7 +489,35 @@ impl Runtime<'_> {
         }
         self.preflight()?;
         self.driver.wheel(wheel_delta(dy))?;
+        if self.batch.steps[index + 1..].iter().any(|s| matches!(s.action, Action::Press | Action::Type)) {
+            self.await_scroll_end();
+        }
         Ok(())
+    }
+
+    /// 뒤에 키 입력이 남은 휠 — 칸이 다 밀릴 때까지 기다리고, 같은 칸이면 옮겨 간 자리를 새 기준으로 삼는다(휠은 포커스를
+    /// 옮기지 않는다). 자리를 보지 않는 비교는 여기서만 한다 — 그 뒤 포커스가 옮겨 간 다른 칸을 같은 칸으로 보지 않게.
+    /// 다른 칸이거나 읽지 못했으면 기준을 그대로 두어 다음 키 확인이 멈춘다.
+    fn await_scroll_end(&mut self) {
+        let window = self.key_target.as_ref().map(|t| t.window.clone()).or_else(|| self.driver.foreground());
+        let Some(window) = window else { return };
+        self.driver.pause(SETTLE_MS);
+        let start = self.driver.now_ms();
+        // 읽히던 칸을 잠깐 못 읽은 것은 멈춘 것이 아니다 — 다시 읽힐 때까지 기다린다.
+        let readable = self.key_target.as_ref().is_some_and(|t| t.field.is_some());
+        let mut read = self.driver.field_read(&window);
+        while !(self.cancel)() && self.driver.now_ms().saturating_sub(start) < SCROLL_WAIT_MS {
+            self.driver.pause(SCROLL_POLL_MS);
+            let before = std::mem::replace(&mut read, self.driver.field_read(&window));
+            if read == before && !(readable && read == FieldRead::Unavailable) {
+                break;
+            }
+        }
+        if let (Some(target), FieldRead::Field(now)) = (self.key_target.as_mut(), read) {
+            if target.field.as_ref().is_some_and(|seen| same_field_moved(seen, &now)) {
+                target.field = Some(now);
+            }
+        }
     }
 
     /// 키는 고정된 창·칸에만 간다 (ACT-3). 대상은 묶음 시작 때, 또는 화면을 바꾸는 단계 직후에 한 번 정한다.
@@ -1271,6 +1312,152 @@ mod tests {
         let r = go(&d, &b);
         assert_eq!(r.stopped, None, "{r:?}");
         assert_eq!(d.count(|c| matches!(c, FakeCall::Wheel { delta: -144 })), 1);
+    }
+
+    /// SCR-05: 화면을 바꾼 뒤의 위치 있는 scroll 은 새 화면을 승인받는다(dry-run 의 `reapproval` 과 같다).
+    #[test]
+    fn a_positioned_scroll_after_the_screen_changed_needs_approval_again() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([
+            { "action": "click", "x": 700, "y": 200, "effect": "none" },
+            { "action": "scroll", "x": 700, "y": 300, "dy": 120, "effect": "none" }
+        ]));
+        let r = go(&d, &b);
+        assert_eq!((r.stopped, r.ran), (Some(Stop::NeedsApproval { from: 1 }), 1));
+        assert_eq!(d.count(|c| matches!(c, FakeCall::Wheel { .. })), 0);
+        // 앞에 화면을 바꾸는 단계가 없으면 그대로 돌린다.
+        let d = FakeDriver::new(script(""));
+        let alone = batch(json!([{ "action": "scroll", "x": 700, "y": 300, "dy": 120, "effect": "none" }]));
+        assert_eq!(go(&d, &alone).stopped, None);
+        assert_eq!(d.count(|c| matches!(c, FakeCall::Wheel { .. })), 1);
+    }
+
+    /// L5: 다시 승인받은 scroll 뒤의 클릭은 새 화면을 또 승인받는다 — 휠 전의 화면에 고정해 `target-changed` 로 멈추지 않는다.
+    #[test]
+    fn a_click_after_a_reapproved_scroll_asks_again_instead_of_failing() {
+        use crate::desktop::guard::bind_from;
+        let b = batch(json!([
+            { "action": "click", "x": 700, "y": 200, "effect": "none" },
+            { "action": "scroll", "x": 700, "y": 300, "dy": 120, "effect": "none" },
+            { "action": "click", "x": 700, "y": 300, "effect": "none" }
+        ]));
+        // 휠을 돌리면 화면이 바뀐다.
+        let d = FakeDriver::new(script(r#""frames_after_input":[{"color":[9,9,9]}]"#));
+        let fresh = bind_from(&b, &d, 1).unwrap();
+        let r = run(&b, &fresh, 1, &d, &|| false);
+        assert_eq!((r.stopped.clone(), r.ran), (Some(Stop::NeedsApproval { from: 2 }), 2), "{r:?}");
+        assert_eq!((d.count(|c| matches!(c, FakeCall::Wheel { .. })), clicks(&d)), (1, 0));
+        // 승인 뒤 실행 전에 화면이 정말 바뀌었으면 휠도 보내지 않는다.
+        let d = FakeDriver::new(script(r#""frames":[{"color":[1,1,1]},{"color":[1,1,1]},{"color":[9,9,9]}]"#));
+        let fresh = bind_from(&b, &d, 1).unwrap();
+        let r = run(&b, &fresh, 1, &d, &|| false);
+        assert_eq!((r.stopped.clone(), r.ran), (Some(Stop::TargetChanged), 1), "{r:?}");
+        assert_eq!(d.count(|c| matches!(c, FakeCall::Wheel { .. })), 0);
+        // 뒤에 클릭이 없으면 이어지는 scroll 을 다시 묻지 않는다.
+        let b = batch(json!([
+            { "action": "click", "x": 700, "y": 200, "effect": "none" },
+            { "action": "scroll", "x": 700, "y": 300, "dy": 120, "effect": "none" },
+            { "action": "scroll", "x": 700, "y": 300, "dy": 120, "effect": "none" }
+        ]));
+        let d = FakeDriver::new(script(r#""frames_after_input":[{"color":[9,9,9]}]"#));
+        let fresh = bind_from(&b, &d, 1).unwrap();
+        let r = run(&b, &fresh, 1, &d, &|| false);
+        assert_eq!((r.stopped.clone(), r.ran), (None, 3), "{r:?}");
+        assert_eq!(d.count(|c| matches!(c, FakeCall::Wheel { .. })), 2);
+    }
+
+    /// L5: 휠은 포커스를 옮기지 않고 칸의 자리만 옮긴다 — 같은 칸이면 이어서 입력하고, 다른 칸이면 멈춘다.
+    #[test]
+    fn typing_after_a_wheel_follows_the_same_field_to_its_new_place() {
+        use crate::desktop::guard::bind_from;
+        let typed = |steps: serde_json::Value, from: usize, before: &str, after: &str, rect: &str| {
+            let b = batch(steps);
+            let fields = format!(
+                r#""fields":[{{"at":0,"id":"{before}","rect":[600,300,200,30]}},{{"at":5,"id":"{after}","rect":{rect}}}]"#
+            );
+            let d = FakeDriver::new(script(&fields));
+            let fresh = bind_from(&b, &d, from).unwrap();
+            let r = run(&b, &fresh, from, &d, &|| false);
+            (r.stopped, types(&d).len())
+        };
+        let click = json!({ "action": "click", "x": 700, "y": 200, "effect": "none" });
+        let scroll = json!({ "action": "scroll", "x": 700, "y": 300, "dy": 120, "effect": "none" });
+        let text = json!({ "action": "type", "text": "hi", "effect": "none" });
+        let (moved, wider) = ("[600,120,200,30]", "[600,120,300,30]");
+        // 클릭 뒤의 scroll 에서 다시 승인받은 경우와, 처음부터 scroll 로 시작하는 묶음.
+        for (steps, from) in [(json!([click, scroll, text]), 1), (json!([scroll, text]), 0)] {
+            let go = |before: &str, after: &str, rect: &str| typed(steps.clone(), from, before, after, rect);
+            assert_eq!(go("1:50004:memo", "1:50004:memo", moved), (None, 2));
+            assert_eq!(go("1:50004:memo", "1:50004:other", moved), (Some(Stop::TargetChanged), 0));
+            // 식별자를 주지 않는 앱은 크기까지 같아야 한다.
+            assert_eq!(go("1:50004:", "1:50004:", moved), (None, 2));
+            assert_eq!(go("1:50004:", "1:50004:", wider), (Some(Stop::TargetChanged), 0));
+        }
+        // 휠이 없으면 자리가 바뀐 칸에 입력하지 않는다.
+        let wait = json!({ "action": "wait", "seconds": 0.1, "effect": "none" });
+        assert_eq!(typed(json!([wait, text]), 0, "1:50004:memo", "1:50004:memo", moved), (Some(Stop::TargetChanged), 0));
+    }
+
+    /// L2: 밀림이 끝난 뒤에는 칸의 자리까지 본다 — 휠 뒤에 포커스가 다른 칸으로 옮겨 가면 멈춘다. 이 앱은 식별자를 주지 않는다.
+    #[test]
+    fn a_wheel_does_not_loosen_the_field_check_of_later_steps() {
+        let step = |action: &str, text: &str| json!({ "action": action, "text": text, "effect": "none" });
+        let scroll = json!({ "action": "scroll", "x": 700, "y": 300, "dy": 120, "effect": "none" });
+        let wait = |seconds: f64| json!({ "action": "wait", "seconds": seconds, "effect": "none" });
+        let long = "x".repeat(200);
+        // (휠 뒤의 단계, 같은 크기의 다른 칸으로 옮겨 간 시각, 그때까지 보낸 글자 수의 범위)
+        for (after, moved_at, sent) in [
+            (vec![step("type", "a"), wait(2.0), step("type", "b")], 1_000, 1..2),
+            (vec![step("press", "tab"), wait(0.5), step("type", "b")], 500, 0..1),
+            (vec![step("open", "notepad"), step("type", &long)], 800, 1..200),
+        ] {
+            let mut s = script(&format!(
+                r#""open_brings":{{"exe":"notepad.exe","after_ms":100}},"open_expect":["notepad.exe"],
+                   "fields":[{{"at":0,"id":"1:50004:","rect":[600,300,200,30]}},{{"at":{moved_at},"id":"1:50004:","rect":[600,120,200,30]}}]"#
+            ));
+            if after[0]["action"] == "open" {
+                s.foreground = serde_json::from_str(r#"[{"at":0,"value":4}]"#).unwrap();
+            }
+            let d = FakeDriver::new(s);
+            let r = go(&d, &batch(json!([vec![scroll.clone()], after.clone()].concat())));
+            assert_eq!(r.stopped, Some(Stop::TargetChanged), "{after:?} {r:?}");
+            assert!(sent.contains(&types(&d).len()), "{after:?}: {}", types(&d).len());
+        }
+    }
+
+    /// 부드러운 스크롤은 곧바로 끝나지 않는다 — 다 밀린 자리를 기준으로 삼아 긴 글을 끝까지 넣는다.
+    #[test]
+    fn typing_waits_until_the_scroll_animation_is_over() {
+        let fields: Vec<String> = [(0, 300), (150, 260), (250, 200), (350, 130), (450, 120)]
+            .iter()
+            .map(|(at, y)| format!(r#"{{"at":{at},"id":"1:50004:","rect":[600,{y},200,30]}}"#))
+            .collect();
+        let d = FakeDriver::new(script(&format!(r#""fields":[{}]"#, fields.join(","))));
+        let r = go(&d, &batch(json!([
+            { "action": "scroll", "x": 700, "y": 300, "dy": 120, "effect": "none" },
+            { "action": "type", "text": "x".repeat(100), "effect": "none" }
+        ])));
+        assert_eq!((r.stopped, types(&d).len()), (None, 100));
+    }
+
+    /// 밀리는 동안 잠깐 못 읽은 것을 다 밀린 것으로 보지 않는다. 처음부터 읽을 수 없는 칸이면 더 기다리지 않는다.
+    #[test]
+    fn a_field_unreadable_while_scrolling_is_waited_for() {
+        let typed = |fields: &str| {
+            let d = FakeDriver::new(script(&format!(r#""fields":[{fields}]"#)));
+            let r = go(&d, &batch(json!([
+                { "action": "scroll", "x": 700, "y": 300, "dy": 120, "effect": "none" },
+                { "action": "type", "text": "hi", "effect": "none" }
+            ])));
+            (r.stopped, types(&d).len(), d.now_ms())
+        };
+        let (stopped, sent, _) = typed(
+            r#"{"at":0,"id":"1:50004:memo","rect":[600,300,200,30]},{"at":100,"id":"?"},{"at":700,"id":"1:50004:memo","rect":[600,120,200,30]}"#,
+        );
+        assert_eq!((stopped, sent), (None, 2));
+        let (stopped, sent, took) = typed(r#"{"at":0,"id":"?"}"#);
+        assert_eq!((stopped, sent), (None, 2));
+        assert!(took < 1_500, "{took}ms");
     }
 
     #[test]

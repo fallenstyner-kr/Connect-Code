@@ -306,9 +306,9 @@ pub struct ResolvedWindow {
     pub source: &'static str,
 }
 
-/// 창 해석 — 원본 `resolveWindow`. learned > server > 기본.
+/// 창 해석 — 원본 `resolveWindow`. learned > server > 기본. 서버 창보다 큰 학습값은 쓰지 않는다.
 pub fn resolve_window(default: u32, learned: Option<u32>, server: Option<u32>) -> ResolvedWindow {
-    if let Some(l) = learned {
+    if let Some(l) = learned.filter(|&l| server.map_or(true, |s| l <= s)) {
         ResolvedWindow { tokens: l, source: "learned" }
     } else if let Some(s) = server {
         ResolvedWindow { tokens: s, source: "server" }
@@ -648,6 +648,7 @@ mod tests {
     #[test]
     fn resolve_window_priority() {
         assert_eq!(resolve_window(200_000, Some(32_000), Some(64_000)).source, "learned");
+        assert_eq!(resolve_window(200_000, Some(128_000), Some(64_000)).tokens, 64_000);
         assert_eq!(resolve_window(200_000, None, Some(64_000)).source, "server");
         assert_eq!(resolve_window(200_000, None, None).source, "default");
     }

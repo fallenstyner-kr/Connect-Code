@@ -2,7 +2,8 @@
 //! 실행 이력 분석(C-5) · 작업표시줄 OS 알림(D-3).
 
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// `CONNECT_CODE_DATA_DIR`/`CONNECT_CODE_LOG_DIR`(둘 다 프로세스 전역 상태)를 건드리는 테스트가
 /// `cargo test`의 병렬 스레드끼리 서로 덮어쓰지 않게 공유하는 락 — `main.rs`의 테스트도 같은 락을
@@ -196,7 +197,7 @@ pub fn parse_args_text(raw: &str) -> Vec<String> {
 const MASKED: &str = "********";
 
 /// `env` · `headers` 를 객체 하나로 — 설정 파일에는 `{"K":"V"}` 와 `[["K","V"]]` 두 모양이 있다.
-fn kv_map(value: &Value) -> Option<serde_json::Map<String, Value>> {
+pub(crate) fn kv_map(value: &Value) -> Option<serde_json::Map<String, Value>> {
     match value {
         Value::Object(map) => Some(map.clone()),
         Value::Array(pairs) => Some(
@@ -500,6 +501,13 @@ fn resolve_vault_root(config_file: &str, workspace: &str) -> PathBuf {
 }
 
 pub fn brain_notes_view(config_file: &str, workspace: &str, query: &str) -> Value {
+    brain_notes_view_within(config_file, workspace, query, BRAIN_SCAN_BUDGET)
+}
+
+/// DT-04: 볼트를 훑는 시간 한도 — 큰 볼트 · 느린 드라이브에서 화면이 한없이 기다리지 않게. 넘으면 그때까지 찾은 것만 보인다.
+const BRAIN_SCAN_BUDGET: Duration = Duration::from_secs(5);
+
+fn brain_notes_view_within(config_file: &str, workspace: &str, query: &str, budget: Duration) -> Value {
     let cfg = read_cfg(config_file);
     let configured_path = cfg
         .get("secondBrain")
@@ -521,7 +529,7 @@ pub fn brain_notes_view(config_file: &str, workspace: &str, query: &str) -> Valu
     // RD5-5(실행 QA 5차 2026-12-03): 예전에는 깊이 4 · 200개에서 말없이 잘라 5단계 이상
     // 폴더의 노트가 목록에도 검색에도 나오지 않았다(Obsidian 볼트는 흔히 더 깊다). 상한을
     // 넉넉히 올리고, 그래도 상한에 걸리면 `truncated` 로 화면에 알린다.
-    let mut scan = MdScan::default();
+    let mut scan = MdScan { deadline: Instant::now().checked_add(budget), ..MdScan::default() };
     if root.is_dir() {
         scan_md(&root, &root, 0, &q, &mut scan);
     }
@@ -562,9 +570,10 @@ pub fn brain_notes_view(config_file: &str, workspace: &str, query: &str) -> Valu
         "retrievalMode": retrieval_mode,
         "notes": notes,
         // RD5-5: 상한에 걸려 빠진 노트가 있으면 화면이 "더 있다"고 알린다.
-        "truncated": scan.depth_limited || scan.count_limited,
+        "truncated": scan.depth_limited || scan.count_limited || scan.time_limited,
         "depthLimited": scan.depth_limited,
         "countLimited": scan.count_limited,
+        "timeLimited": scan.time_limited,
         "maxDepth": BRAIN_SCAN_MAX_DEPTH,
         "maxNotes": BRAIN_SCAN_MAX_NOTES,
     })
@@ -581,6 +590,17 @@ struct MdScan {
     depth_limited: bool,
     /// 노트 수 상한 때문에 더 담지 못한 일치 노트가 있다.
     count_limited: bool,
+    /// 이 시각을 넘기면 훑기를 그만둔다.
+    deadline: Option<Instant>,
+    /// 시간 한도 때문에 다 훑지 못했다.
+    time_limited: bool,
+}
+
+impl MdScan {
+    fn out_of_time(&mut self) -> bool {
+        self.time_limited |= self.deadline.is_some_and(|d| Instant::now() >= d);
+        self.time_limited
+    }
 }
 
 fn scan_md(root: &Path, dir: &Path, depth: usize, q: &str, scan: &mut MdScan) {
@@ -595,7 +615,7 @@ fn scan_md(root: &Path, dir: &Path, depth: usize, q: &str, scan: &mut MdScan) {
     let mut entries: Vec<_> = rd.flatten().collect();
     entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
     for entry in entries {
-        if scan.count_limited {
+        if scan.count_limited || scan.out_of_time() {
             return;
         }
         let p = entry.path();
@@ -768,7 +788,9 @@ pub fn brain_save_note(
                 }
             })
             .collect::<String>()
-            .trim_matches(['-', ' ', '.'])
+            // A3: 앞 구분자를 남기면 겹침 확인(`root.join`)은 드라이브 뿌리를 보고 저장은 볼트 안에 해, 기존 노트를 덮어썼다.
+            .trim_start_matches(['/', '\\', '-', ' ', '.'])
+            .trim_end_matches(['-', ' ', '.'])
             .to_string()
     };
     let filename = if rel_clean.is_empty() {
@@ -788,31 +810,32 @@ pub fn brain_save_note(
         // 경고 없이 첫 번째 파일을 덮어썼다. 이미 있으면 번호를 붙여 새 파일로 만든다
         // (명시적 경로로 "이 파일을 고친다"고 말한 아래 분기는 그대로 덮어쓴다 — 거기선
         // 덮어쓰기가 사용자의 의도다).
-        if root.join(&candidate).exists() {
-            let dot = candidate.rfind('.').unwrap_or(candidate.len());
-            let (base_name, ext) = (&candidate[..dot], &candidate[dot..]);
-            let mut n = 2;
-            loop {
-                let next = format!("{base_name}-{n}{ext}");
-                if !root.join(&next).exists() {
-                    break next;
-                }
-                n += 1;
-            }
-        } else {
-            candidate
-        }
+        unused_note_name(&root, candidate)
     } else {
-        let safe_rel = sanitize_name(rel_clean).replace('\\', "/");
-        let stem = if safe_rel.is_empty() {
-            format!("note-{}", connect_engine::session::epoch_secs())
+        // DT-05: 있는 노트를 고칠 때는 받은 경로 그대로 쓴다 — 공백을 떼거나(` draft.md`) 이름을 다듬으면(`-draft.md`)
+        // 다른 노트(`draft.md`)를 덮어썼다. 앞 구분자는 읽기(`brain_read_note`)처럼 볼트 뿌리로 본다(A3).
+        let as_given = rel_path.replace('\\', "/");
+        let given = Path::new(as_given.trim_start_matches('/'));
+        let is_existing_note = given.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+            && given.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"))
+            && root.join(given).is_file();
+        if is_existing_note {
+            as_given.trim_start_matches('/').to_string()
         } else {
-            safe_rel
-        };
-        if stem.to_lowercase().ends_with(".md") {
-            stem
-        } else {
-            format!("{stem}.md")
+            let safe_rel = sanitize_name(&as_given);
+            // 다듬어서 이름이 바뀌었는데 그 이름의 노트가 이미 있으면 덮어쓰지 않는다.
+            let renamed = safe_rel != as_given;
+            let stem = if safe_rel.is_empty() {
+                format!("note-{}", connect_engine::session::epoch_secs())
+            } else {
+                safe_rel
+            };
+            let candidate = if stem.to_lowercase().ends_with(".md") {
+                stem
+            } else {
+                format!("{stem}.md")
+            };
+            if renamed { unused_note_name(&root, candidate) } else { candidate }
         }
     };
     // R-06: Windows 장치 이름(`CON.md` …)과 끝 점·공백·금지 문자는 일반 도구로 지울 수 없는 파일이 된다.
@@ -849,6 +872,23 @@ pub fn brain_save_note(
         "relPath": filename.replace('\\', "/"),
         "path": clean_target.to_string_lossy(),
     }))
+}
+
+/// 볼트에 아직 없는 이름 — 있으면 확장자 앞에 `-2`, `-3` … 을 붙인다.
+fn unused_note_name(root: &Path, candidate: String) -> String {
+    if !root.join(&candidate).exists() {
+        return candidate;
+    }
+    let dot = candidate.rfind('.').unwrap_or(candidate.len());
+    let (base_name, ext) = (&candidate[..dot], &candidate[dot..]);
+    let mut n = 2;
+    loop {
+        let next = format!("{base_name}-{n}{ext}");
+        if !root.join(&next).exists() {
+            return next;
+        }
+        n += 1;
+    }
 }
 
 /// 저장할 노트 본문 — 머리말이 있으면 그대로, 없으면 제목을 `# 제목` 으로 앞에 붙인다.
@@ -1209,6 +1249,128 @@ mod tests {
         assert_eq!(read_text_capped(&vault.join("kr.md"), 4).unwrap(), "가", "a cut inside a character is dropped");
         // 정상 저장은 그대로 된다.
         assert!(brain_save_note(cfg_s, ws_s, "ok-note.md", "제목", "본문").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DT-05: 있는 노트는 그 경로 그대로 저장한다 — 이름 앞의 `-` 를 다듬어 다른 노트를 덮어쓰지 않는다.
+    #[test]
+    fn dt05_saving_a_note_never_overwrites_a_differently_named_one() {
+        let dir = std::env::temp_dir().join(format!("connect-brain-trim-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        let (cfg, ws_s) = (cfg_path.to_str().unwrap(), ws.to_str().unwrap());
+        let vault = connect_engine::storage::root(&ws).join("brain");
+        std::fs::create_dir_all(&vault).unwrap();
+        let read = |name: &str| std::fs::read_to_string(vault.join(name)).unwrap();
+        std::fs::write(vault.join("draft.md"), "# keep\n").unwrap();
+        std::fs::write(vault.join("-draft.md"), "# old\n").unwrap();
+
+        let saved = brain_save_note(cfg, ws_s, "-draft.md", "t", "# edited").unwrap();
+        assert_eq!(saved["relPath"], "-draft.md");
+        assert_eq!(read("-draft.md"), "# edited");
+        assert_eq!(read("draft.md"), "# keep\n");
+
+        // 없는 경로를 다듬어 만든 이름이 이미 있으면 덮어쓰지 않고 번호를 붙인다.
+        std::fs::write(vault.join("note.md"), "# keep\n").unwrap();
+        let other = brain_save_note(cfg, ws_s, "-note.md", "t", "# new").unwrap();
+        assert_eq!(other["relPath"], "note-2.md");
+        assert_eq!(read("note.md"), "# keep\n");
+
+        // 정확한 경로로 "이 파일을 고친다" 는 그대로 덮어쓴다.
+        assert_eq!(brain_save_note(cfg, ws_s, "note.md", "t", "# changed").unwrap()["relPath"], "note.md");
+        assert_eq!(read("note.md"), "# changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A1·A3(검토): 저장이 **다른** 노트를 덮어쓰지 않는다 — 앞 공백이 있는 파일, 앞 구분자가 붙은 제목 · 경로.
+    #[test]
+    fn rv_a3_a_leading_space_or_separator_never_overwrites_another_note() {
+        let dir = std::env::temp_dir().join(format!("connect-brain-lead-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        let (cfg, ws_s) = (cfg_path.to_str().unwrap(), ws.to_str().unwrap());
+        let vault = connect_engine::storage::root(&ws).join("brain");
+        std::fs::create_dir_all(&vault).unwrap();
+        let read = |name: &str| std::fs::read_to_string(vault.join(name)).unwrap();
+        for (name, body) in [(" draft.md", "# spaced\n"), ("draft.md", "# keep\n"), ("goal.md", "# goal\n")] {
+            std::fs::write(vault.join(name), body).unwrap();
+        }
+
+        // 화면은 연 파일의 경로를 그대로 보낸다 — 그 파일을 고친다.
+        let saved = brain_save_note(cfg, ws_s, " draft.md", "draft", "# edited").unwrap();
+        assert_eq!(saved["relPath"], " draft.md", "{saved}");
+        assert_eq!(read(" draft.md"), "# edited");
+        assert_eq!(read("draft.md"), "# keep\n");
+
+        for (rel, title) in [("", "/goal"), ("", "\\goal"), ("/goal", "goal")] {
+            let saved = brain_save_note(cfg, ws_s, rel, title, "# new").unwrap();
+            assert_ne!(saved["relPath"], "goal.md", "{rel:?} {title:?}: {saved}");
+            assert_eq!(read("goal.md"), "# goal\n", "{rel:?} {title:?} overwrote the existing note: {saved}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A1·A2(검토): 화면은 제목이 그대로면 저장 때 받은 경로를, 바꿨으면 경로 없이 제목만 보낸다 — 그렇게 보내면
+    /// 다른 노트를 덮어쓰지도, 저장할 때마다 사본을 만들지도 않는다.
+    #[test]
+    fn rv_a1_a2_saving_again_keeps_to_the_same_note() {
+        let page = include_str!("overlay_enhancements.js");
+        assert!(page.contains("relPath: editingVault || !renamed ? target.relPath : \"\","), "the page keeps the path of the note it edits");
+        assert!(page.contains("target.savedTitle = sentTitle;") && page.contains("openedNote(n.relPath || \"\", noteTitleIn.value,"));
+        // 늦게 온 저장의 답은 저장한 그 노트에만 적용되고, 읽지 못한 노트는 저장하지 않는다.
+        assert!(page.contains("target.relPath = r.savedRelPath || target.relPath;") && page.contains("if (!target.loaded) {"));
+        let dir = std::env::temp_dir().join(format!("connect-brain-again-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        let (cfg, ws_s) = (cfg_path.to_str().unwrap(), ws.to_str().unwrap());
+        let vault = connect_engine::storage::root(&ws).join("brain");
+        std::fs::create_dir_all(&vault).unwrap();
+        for name in ["goal.md", "a.md", "b.md"] {
+            std::fs::write(vault.join(name), format!("# {name}\n")).unwrap();
+        }
+        let save = |rel: &str, title: &str| brain_save_note(cfg, ws_s, rel, title, "# more").unwrap()["relPath"].as_str().unwrap().to_string();
+
+        for title in ["goal", "왜?"] {
+            let first = save("", title);
+            assert_eq!(save(&first, title), first, "{title}");
+        }
+        // 연 `a.md` 의 제목을 `b` 로 바꿔 저장 — 새 이름으로 저장하고 두 노트는 남긴다.
+        assert_eq!(save("", "b"), "b-2.md");
+        for name in ["goal.md", "a.md", "b.md"] {
+            assert_eq!(std::fs::read_to_string(vault.join(name)).unwrap(), format!("# {name}\n"));
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&vault).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["a.md", "b-2.md", "b.md", "goal-2.md", "goal.md", "왜.md"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DT-04: 시간 한도를 넘기면 훑기를 멈추고 "다 보이지 않았다" 고 알린다. 한도 안이면 그대로 다 보인다.
+    #[test]
+    fn dt04_the_vault_scan_stops_at_its_time_budget() {
+        let dir = std::env::temp_dir().join(format!("connect-brain-budget-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        let (cfg, ws_s) = (cfg_path.to_str().unwrap(), ws.to_str().unwrap());
+        let vault = connect_engine::storage::root(&ws).join("brain");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("a.md"), "# zebramarker\n").unwrap();
+
+        let none = brain_notes_view_within(cfg, ws_s, "zebramarker", Duration::ZERO);
+        assert_eq!(none["notes"].as_array().unwrap().len(), 0, "{none}");
+        assert_eq!((none["truncated"].as_bool(), none["timeLimited"].as_bool()), (Some(true), Some(true)), "{none}");
+
+        let all = brain_notes_view(cfg, ws_s, "zebramarker");
+        assert_eq!(all["notes"].as_array().unwrap().len(), 1, "{all}");
+        assert_eq!((all["truncated"].as_bool(), all["timeLimited"].as_bool()), (Some(false), Some(false)), "{all}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

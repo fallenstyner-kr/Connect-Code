@@ -429,10 +429,97 @@ pub fn init_shared_user_folder(data_dir: &Path, migrate_legacy_appdata: bool) ->
     Ok(())
 }
 
+/// 설치 폴더의 매니페스트 본문. 없거나 읽을 수 없으면 `None`.
+fn read_manifest(install_dir: &Path) -> Option<serde_json::Value> {
+    let raw = fs::read_to_string(install_dir.join(MANIFEST_NAME)).ok()?;
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+/// `--data-dir` 을 주지 않았으면 앱이 실행 때 열 데이터 폴더를 따른다(PKG-01). 순서는 엔진과 같다:
+/// `CONNECT_CODE_DATA_DIR`(절대 경로) → 그 폴더의 옛 설치 정보.
+/// 기본값으로 덮으면 설정 · 키 · 대화가 사라진 것처럼 보인다.
+fn inherit_data_dir(opts: &mut InstallOptions, env_data_dir: Option<&str>) {
+    if opts.custom_data_dir {
+        return;
+    }
+    if let Some(dir) = env_data_dir.map(|value| PathBuf::from(value.trim())).filter(|d| d.is_absolute()) {
+        opts.data_dir = dir;
+        return;
+    }
+    let Some(dir) = read_manifest(&opts.install_dir)
+        .and_then(|m| m["dataDir"].as_str().map(|s| PathBuf::from(s.trim())))
+        .filter(|d| d.is_absolute())
+    else {
+        return;
+    };
+    opts.custom_data_dir = dir != default_shared_data_dir();
+    opts.data_dir = dir;
+}
+
+/// 업그레이드: 명령줄로 정하지 않은 설치 위치 · 데이터 폴더 · 바로 가기 여부를 옛 설치에서 이어받는다(PKG-01).
+/// `registered` 는 "앱 제거" 항목에 적힌 설치 위치다.
+fn inherit_previous_install(opts: &mut InstallOptions, registered: Option<&Path>, env_data_dir: Option<&str>) {
+    if !opts.explicit_dir {
+        if let Some(dir) = registered.filter(|d| d.is_absolute() && d.join(MANIFEST_NAME).is_file()) {
+            opts.install_dir = dir.to_path_buf();
+        }
+    }
+    inherit_data_dir(opts, env_data_dir);
+    if let Some(old) = read_manifest(&opts.install_dir) {
+        let had = |key: &str| old[key].as_bool().unwrap_or(true);
+        opts.create_desktop_shortcut &= had("desktopShortcut");
+        opts.create_start_menu_shortcut &= had("startMenuShortcut");
+        opts.register_uninstall &= had("registered");
+    }
+}
+
+/// GUI 입력 칸의 폴더 값 — 비었으면 `None`(지금 값 유지), 상대 경로는 거절한다(PKG-08).
+/// 상대 경로가 바로 가기 · 레지스트리에 적히면 깨지고, 상대 데이터 폴더는 엔진이 버린다.
+fn gui_dir(label: &str, text: &str) -> Result<Option<PathBuf>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(text);
+    if !path.is_absolute() {
+        return Err(format!("{label}는 전체 경로로 입력하세요. (Enter an absolute path.)\n{text}"));
+    }
+    Ok(Some(path))
+}
+
+const BACKUP_PREFIX: &str = ".connect-upgrade-backup-";
+
+/// 이 설치기가 만드는 백업 폴더 이름인가 — `.connect-upgrade-backup-<프로세스 번호>-<순번>`.
+fn is_backup_name(name: &str) -> bool {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(BACKUP_PREFIX)
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, n)| number(pid) && number(n))
+}
+
+/// 설치 폴더 바로 아래에 남은 백업 폴더를 지운다(PKG-12) — 설치를 마치기 직전에 꺼졌거나 백신이 파일을 잡고 있었던
+/// 흔적이다. 끊긴 설치의 옛 파일이 들어 있을 수 있으므로 설치가 성공한 뒤와 제거할 때만 부른다.
+fn remove_leftover_backups(install_dir: &Path) {
+    let Ok(entries) = fs::read_dir(install_dir) else { return };
+    for entry in entries.flatten() {
+        // `file_type` 은 링크를 따라가지 않는다 — 정션 · 심볼릭 링크는 `is_dir()` 가 거짓이라 건드리지 않는다.
+        let ours = entry.file_name().to_str().is_some_and(is_backup_name)
+            && entry.file_type().is_ok_and(|t| t.is_dir());
+        if !ours {
+            continue;
+        }
+        for _ in 0..4 {
+            if fs::remove_dir_all(entry.path()).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+}
+
 /// 매니페스트가 적어 둔 설치 파일 목록. 매니페스트가 없거나 읽을 수 없으면 `None`.
 fn manifest_files(install_dir: &Path) -> Option<Vec<String>> {
-    let raw = fs::read_to_string(install_dir.join(MANIFEST_NAME)).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let value = read_manifest(install_dir)?;
     let mut files: Vec<String> = value["files"].as_array()?.iter().filter_map(|f| f.as_str().map(String::from)).collect();
     files.push(MANIFEST_NAME.to_string());
     Some(files)
@@ -468,7 +555,7 @@ impl FileSwap {
     fn new(root: &Path) -> Self {
         let mut n = 0;
         let backup = loop {
-            let candidate = root.join(format!(".connect-upgrade-backup-{}-{n}", std::process::id()));
+            let candidate = root.join(format!("{BACKUP_PREFIX}{}-{n}", std::process::id()));
             if !candidate.exists() {
                 break candidate;
             }
@@ -565,6 +652,36 @@ where
 
     // 바꾸는 파일은 백업 폴더로 옮겨 두고 쓴다 — 중간에 실패하면 옛 설치 그대로 되돌린다.
     let mut swap = FileSwap::new(&opts.install_dir);
+    let manifest_path = opts.install_dir.join(MANIFEST_NAME);
+    let previous_raw = fs::read(&manifest_path).ok();
+    let previous = read_manifest(&opts.install_dir);
+    // PKG-06: 옛 설치가 만든 바로 가기 · 제거 항목은 이번에 만들지 않아도 남아 있다 — 제거가 지우게 기록을 유지한다.
+    let made = |key: &str, now: bool| now || previous.as_ref().is_some_and(|m| m[key].as_bool().unwrap_or(true));
+    let manifest_body = |files: &[String]| {
+        serde_json::json!({
+            "version": APP_VERSION,
+            "installDir": opts.install_dir.to_string_lossy(),
+            "dataDir": opts.data_dir.to_string_lossy(),
+            "files": files,
+            "desktopShortcut": made("desktopShortcut", opts.create_desktop_shortcut),
+            "startMenuShortcut": made("startMenuShortcut", opts.create_start_menu_shortcut),
+            "registered": made("registered", opts.register_uninstall),
+        })
+    };
+    let write_manifest = |manifest: &serde_json::Value| {
+        let body = serde_json::to_string_pretty(manifest).unwrap_or_else(|_| "{}".into());
+        connect_engine::storage::atomic_write(&manifest_path, body.as_bytes())
+            .map_err(|e| format!("failed to write install manifest: {e}"))
+    };
+    // PKG-12: 파일을 쓰기 전에 "설치 중" 표지(옛 파일 + 새 파일 목록)를 남긴다 — 도중에 끊겨도 다시 설치하거나
+    // 제거할 수 있다. 위의 검사를 지난 뒤라 여기 적는 경로는 이 설치기의 것이다.
+    let mut listed: Vec<String> = manifest_files(&opts.install_dir).unwrap_or_default();
+    listed.extend(targets.iter().map(|rel| rel.to_string_lossy().replace('\\', "/")));
+    let mut seen = std::collections::HashSet::new();
+    listed.retain(|rel| rel != MANIFEST_NAME && seen.insert(rel_key(Path::new(rel))));
+    let mut marker = manifest_body(&listed);
+    marker["installing"] = serde_json::Value::Bool(true);
+    write_manifest(&marker)?;
     let written = (|| -> Result<(), String> {
         // SEC-L03: 설치 ZIP 압축 해제 시 단일 파일/전체 압축 해제 크기 상한 적용(Zip-Bomb 방어).
         const MAX_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -608,24 +725,18 @@ where
             copy_stub_only_as_uninstaller(self_exe, &uninstall_exe)?;
             installed_files.push("Uninstall.exe".into());
         }
-        let manifest = serde_json::json!({
-            "version": APP_VERSION,
-            "installDir": opts.install_dir.to_string_lossy(),
-            "dataDir": opts.data_dir.to_string_lossy(),
-            "files": installed_files,
-            "desktopShortcut": opts.create_desktop_shortcut,
-            "startMenuShortcut": opts.create_start_menu_shortcut,
-            "registered": opts.register_uninstall,
-        });
-        let manifest_path = swap.prepare(Path::new(MANIFEST_NAME))?;
-        fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".into()))
-            .map_err(|e| format!("failed to write install manifest: {e}"))
+        write_manifest(&manifest_body(&installed_files))
     })();
     if let Err(error) = written {
         swap.rollback();
+        match &previous_raw {
+            Some(raw) => drop(connect_engine::storage::atomic_write(&manifest_path, raw)),
+            None => drop(fs::remove_file(&manifest_path)),
+        }
         return Err(error);
     }
     swap.commit();
+    remove_leftover_backups(&opts.install_dir);
 
     // F-15: 업그레이드 시 이전 매니페스트에만 있던 구버전 파일을 정리해 고아 파일·언인스톨 누락을 막는다.
     let new_keys: std::collections::HashSet<String> = targets
@@ -718,6 +829,20 @@ fn install_done_message(last_progress: &str) -> String {
     }
 }
 
+/// 조용한 설치 — 만들지 못한 것(바로 가기 · 데이터 폴더 등)은 `report` 에 알린다. 종료 코드는 0 그대로다(PKG-07).
+fn run_silent_install(
+    zip_bytes: &[u8],
+    self_exe: Option<&Path>,
+    opts: &InstallOptions,
+    report: &mut dyn Write,
+) -> Result<(), String> {
+    install_from_zip_bytes(zip_bytes, self_exe, opts, |_, message| {
+        if message.starts_with(INSTALL_PARTIAL_PREFIX) {
+            let _ = writeln!(report, "connect-installer warning: {message}");
+        }
+    })
+}
+
 pub fn uninstall_dir<F>(opts: &InstallOptions, mut progress: F) -> Result<(), String>
 where
     F: FnMut(u32, &str),
@@ -729,6 +854,10 @@ where
         std::env::current_exe().ok().as_deref(),
     );
     if !dir.exists() {
+        // PKG-03: 지정한 폴더가 없으면 잘못 적은 것이다 — 성공으로 끝내지 않는다.
+        if opts.explicit_dir {
+            return Err(format!("지정한 설치 폴더가 없습니다: {}", dir.display()));
+        }
         progress(100, "제거할 설치 폴더가 없습니다.");
         return Ok(());
     }
@@ -802,6 +931,7 @@ where
     }
     remove_file_with_retry(&manifest_path, 8, 150)?;
     let _ = fs::remove_dir_all(dir.join("connect-desktop.exe.WebView2"));
+    remove_leftover_backups(&dir);
 
     // 파일을 모두 지운 뒤에 바로 가기 · 제거 정보를 정리한다. 이 폴더를 가리키는 것만 지운다 — 다른 설치본의 것은 남긴다.
     progress(80, "바로 가기 및 레지스트리를 정리하는 중...");
@@ -858,26 +988,8 @@ fn resolve_uninstall_target_with_exe(
     explicit_dir: bool,
     cur_exe: Option<&Path>,
 ) -> PathBuf {
-    if !explicit_dir {
-        if let Some(cur) = cur_exe {
-            let is_uninstaller_bin = cur
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.to_ascii_lowercase().contains("uninstall"))
-                .unwrap_or(false);
-            if is_uninstaller_bin {
-                if let Some(parent) = cur.parent() {
-                    if parent.join(MANIFEST_NAME).exists() || parent.join("connect-desktop.exe").exists() {
-                        return parent.to_path_buf();
-                    }
-                }
-            }
-        }
-    }
-    if requested.join("connect-desktop.exe").exists()
-        || requested.join(MANIFEST_NAME).exists()
-        || requested.join("Uninstall.exe").exists()
-    {
+    // PKG-03: `--dir` 로 지정했으면 그 폴더뿐이다 — 잘못 적었을 때 Uninstall.exe 가 있는 설치본을 지우지 않는다.
+    if explicit_dir {
         return requested.to_path_buf();
     }
     if let Some(cur) = cur_exe {
@@ -900,6 +1012,27 @@ fn resolve_uninstall_target_with_exe(
 #[allow(dead_code)]
 fn resolve_uninstall_target(requested: &Path) -> PathBuf {
     resolve_uninstall_target_with_exe(requested, false, std::env::current_exe().ok().as_deref())
+}
+
+/// "앱 제거" 항목에 적힌 설치 위치. 읽기만 한다 — 한글 경로가 깨지지 않게 `reg.exe` 대신 UTF-8 로 받는다.
+#[cfg(windows)]
+fn registered_install_dir() -> Option<PathBuf> {
+    let script = format!(
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-ItemProperty -LiteralPath '{}' -ErrorAction SilentlyContinue).InstallLocation",
+        UNINSTALL_REG_KEY.replacen(r"HKCU\", r"HKCU:\", 1)
+    );
+    let mut cmd = std::process::Command::new(system_powershell_exe());
+    hide_console(&mut cmd);
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script]);
+    let out = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(15)).ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let text = text.trim_start_matches('\u{feff}').trim();
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
+#[cfg(not(windows))]
+fn registered_install_dir() -> Option<PathBuf> {
+    None
 }
 
 #[cfg(windows)]
@@ -1824,25 +1957,48 @@ mod win_gui {
         let mut is_uninstall = false;
         let mut zip_bytes = None;
 
+        // PKG-08: 상대 경로는 STATE 를 빌리기 전에 거절한다 — 안내 창이 떠 있는 동안에도 창 메시지가 STATE 를 읽는다.
+        let installing = STATE.with(|c| c.borrow().as_ref().map(|s| !s.busy && !s.is_uninstall).unwrap_or(false));
+        let mut typed = (None, None);
+        if installing {
+            let dir = gui_dir("설치 폴더", &get_hwnd_text(GetDlgItem(hwnd, ID_EDIT_INSTALL_DIR as i32)));
+            let data = gui_dir("데이터 폴더", &get_hwnd_text(GetDlgItem(hwnd, ID_EDIT_DATA_DIR as i32)));
+            match (dir, data) {
+                (Ok(dir), Ok(data)) => typed = (dir, data),
+                (Err(error), _) | (_, Err(error)) => {
+                    let title = wide("오류");
+                    let body = wide(&error);
+                    MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+                    return;
+                }
+            }
+        }
+        let mut shown_data = None;
+
         STATE.with(|c| {
             let mut ref_mut = c.borrow_mut();
             let Some(st) = ref_mut.as_mut() else { return };
             if st.busy {
                 return;
             }
-            let dir_txt = get_hwnd_text(GetDlgItem(hwnd, ID_EDIT_INSTALL_DIR as i32));
-            if !dir_txt.trim().is_empty() {
-                st.opts.install_dir = PathBuf::from(dir_txt.trim());
-            }
-            if !st.is_uninstall {
-                let data_txt = get_hwnd_text(GetDlgItem(hwnd, ID_EDIT_DATA_DIR as i32));
-                if !data_txt.trim().is_empty() {
-                    let new_data = PathBuf::from(data_txt.trim());
+            if st.is_uninstall {
+                let dir_txt = get_hwnd_text(GetDlgItem(hwnd, ID_EDIT_INSTALL_DIR as i32));
+                if !dir_txt.trim().is_empty() {
+                    st.opts.install_dir = PathBuf::from(dir_txt.trim());
+                }
+            } else {
+                if let Some(dir) = typed.0.take() {
+                    st.opts.install_dir = dir;
+                }
+                if let Some(new_data) = typed.1.take() {
                     if new_data != default_shared_data_dir() {
                         st.opts.custom_data_dir = true;
                     }
                     st.opts.data_dir = new_data;
                 }
+                // PKG-01: 손대지 않은 기본값이면, 고른 폴더의 옛 설치가 쓰던 데이터 폴더를 이어받는다.
+                inherit_data_dir(&mut st.opts, std::env::var(connect_engine::session::DATA_DIR_VAR).ok().as_deref());
+                shown_data = Some(st.opts.data_dir.clone());
                 st.opts.create_desktop_shortcut =
                     SendMessageW(GetDlgItem(hwnd, ID_CHK_DESKTOP as i32), BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
                 st.opts.create_start_menu_shortcut =
@@ -1857,6 +2013,10 @@ mod win_gui {
         });
 
         let Some(opts) = opts_snapshot else { return };
+        if let Some(data) = shown_data {
+            let text = wide(&data.to_string_lossy());
+            SetWindowTextW(GetDlgItem(hwnd, ID_EDIT_DATA_DIR as i32), text.as_ptr());
+        }
         EnableWindow(GetDlgItem(hwnd, ID_BTN_ACTION as i32), 0);
         EnableWindow(GetDlgItem(hwnd, ID_BTN_CANCEL as i32), 0);
 
@@ -2027,7 +2187,7 @@ fn main() {
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str());
 
-    let opts = match parse_args(&args, exe_name) {
+    let mut opts = match parse_args(&args, exe_name) {
         Ok(o) => o,
         Err(e) => {
             attach_parent_console();
@@ -2035,6 +2195,13 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    // PKG-01: 업그레이드는 옛 설치의 위치 · 데이터 폴더 · 바로 가기 선택에서 시작한다(창의 기본값도 같다).
+    if matches!(opts.action, Action::SilentInstall | Action::GuiInstall) {
+        let registered = if opts.explicit_dir { None } else { registered_install_dir() };
+        let variable = std::env::var(connect_engine::session::DATA_DIR_VAR).ok();
+        inherit_previous_install(&mut opts, registered.as_deref(), variable.as_deref());
+    }
 
     match &opts.action {
         Action::Help => {
@@ -2073,7 +2240,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            if let Err(e) = install_from_zip_bytes(&zip_bytes, Some(cur), &opts, |_p, _m| {}) {
+            if let Err(e) = run_silent_install(&zip_bytes, Some(cur), &opts, &mut std::io::stderr()) {
                 eprintln!("install error: {e}");
                 std::process::exit(1);
             }
@@ -2704,5 +2871,346 @@ mod plan32_tests {
         assert_eq!(install_done_message(&warn), warn);
         assert_eq!(install_done_message("설치가 완료되었습니다."), "설치가 완료되었습니다.");
         assert_eq!(install_done_message(""), "설치가 완료되었습니다.");
+    }
+}
+
+/// 2026-12-26 전수 점검(PKG) — 설치·업그레이드·제거. 임시 폴더만 쓰고, 바로 가기·레지스트리 플래그는 끈다.
+#[cfg(test)]
+mod pkg_tests {
+    use super::*;
+
+    fn root(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("connect-installer-pkg-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn payload(root: &Path, body: &str) -> (Vec<u8>, PathBuf) {
+        let stub = root.join("stub.exe");
+        let stage = root.join("stage");
+        let setup = root.join("Setup.exe");
+        fs::write(&stub, b"MZ-FAKE").unwrap();
+        fs::create_dir_all(stage.join("webview")).unwrap();
+        fs::write(stage.join("connect-desktop.exe"), format!("desktop-{body}")).unwrap();
+        fs::write(stage.join("connect-engine.exe"), format!("engine-{body}")).unwrap();
+        fs::write(stage.join("webview").join("main.js"), format!("js-{body}")).unwrap();
+        build_self_extracting_installer(&stub, &stage, &setup).unwrap();
+        (read_embedded_payload(&setup).unwrap().unwrap(), setup)
+    }
+
+    fn opts(install_dir: &Path, data_dir: &Path) -> InstallOptions {
+        InstallOptions {
+            action: Action::SilentInstall,
+            install_dir: install_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+            create_desktop_shortcut: false,
+            create_start_menu_shortcut: false,
+            register_uninstall: false,
+            launch_after_install: false,
+            custom_data_dir: true,
+            explicit_dir: true,
+        }
+    }
+
+    fn manifest(dir: &Path) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn pkg03_an_explicit_wrong_dir_never_uninstalls_the_folder_holding_the_uninstaller() {
+        let root = root("pkg03");
+        let app = root.join("app");
+        let other = root.join("other");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(app.join(MANIFEST_NAME), "{}").unwrap();
+        let un = app.join("Uninstall.exe");
+        fs::write(&un, b"u").unwrap();
+
+        // 설치 정보가 없는 폴더·없는 폴더를 지정해도 자기 폴더로 바꾸지 않는다.
+        assert_eq!(resolve_uninstall_target_with_exe(&other, true, Some(&un)), other);
+        let missing = root.join("typo");
+        assert_eq!(resolve_uninstall_target_with_exe(&missing, true, Some(&un)), missing);
+        // 지정한 없는 폴더는 성공이 아니라 오류다(종료 코드 1).
+        let error = uninstall_dir(&opts(&missing, &root.join("data")), |_, _| {}).unwrap_err();
+        assert!(error.contains("typo"), "{error}");
+        assert!(app.join(MANIFEST_NAME).is_file());
+        // `--dir` 없이 없는 기본 폴더는 종전대로 할 일 없음.
+        let mut implicit = opts(&missing, &root.join("data"));
+        implicit.explicit_dir = false;
+        uninstall_dir(&implicit, |_, _| {}).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pkg01_an_upgrade_keeps_the_previous_location_data_folder_and_shortcut_choices() {
+        let root = root("pkg01");
+        let (v1, setup) = payload(&root, "1");
+        let app = root.join("chosen-app");
+        let data = root.join("chosen-data");
+        install_from_zip_bytes(&v1, Some(&setup), &opts(&app, &data), |_, _| {}).unwrap();
+
+        // 옵션 없이 다시 실행: 기본 위치·기본 데이터 폴더·바로 가기 켜짐에서 시작한다.
+        let fresh = || InstallOptions { install_dir: root.join("default-app"), ..InstallOptions::default() };
+        let mut upgrade = fresh();
+        inherit_previous_install(&mut upgrade, Some(&app), None);
+        assert_eq!(upgrade.install_dir, app);
+        assert_eq!(upgrade.data_dir, data);
+        assert!(upgrade.custom_data_dir);
+        assert!(!upgrade.create_desktop_shortcut && !upgrade.create_start_menu_shortcut && !upgrade.register_uninstall);
+
+        // 명시한 값은 그대로 이긴다.
+        let mut explicit = opts(&root.join("elsewhere"), &root.join("new-data"));
+        inherit_previous_install(&mut explicit, Some(&app), None);
+        assert_eq!(explicit.install_dir, root.join("elsewhere"));
+        assert_eq!(explicit.data_dir, root.join("new-data"));
+        // 등록 정보 없이 `--dir` 로 같은 폴더를 가리켜도 데이터 폴더를 이어받는다.
+        let mut same = InstallOptions { install_dir: app.clone(), explicit_dir: true, ..InstallOptions::default() };
+        inherit_previous_install(&mut same, None, None);
+        assert_eq!(same.data_dir, data);
+
+        // 등록된 폴더에 설치 정보가 없으면 따라가지 않는다.
+        let mut gone = fresh();
+        inherit_previous_install(&mut gone, Some(&root.join("removed")), None);
+        assert_eq!(gone.install_dir, root.join("default-app"));
+        assert!(gone.create_desktop_shortcut && !gone.custom_data_dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pkg01_the_data_folder_variable_wins_over_the_previous_install_record() {
+        let root = root("pkg01-env");
+        let (v1, setup) = payload(&root, "1");
+        let app = root.join("app");
+        let recorded = root.join("recorded-data");
+        install_from_zip_bytes(&v1, Some(&setup), &opts(&app, &recorded), |_, _| {}).unwrap();
+        let variable = root.join("variable-data");
+        let fresh = || InstallOptions { install_dir: app.clone(), ..InstallOptions::default() };
+
+        // 실행할 때와 같은 순서다: 환경 변수 → 설치 정보.
+        let mut upgrade = fresh();
+        inherit_previous_install(&mut upgrade, None, Some(&format!("  {}  ", variable.display())));
+        assert_eq!(upgrade.data_dir, variable);
+        // 엔진이 버리는 값(빈 값 · 상대 경로)은 설치 정보를 따른다.
+        for ignored in ["", "   ", "relative-data"] {
+            let mut upgrade = fresh();
+            inherit_previous_install(&mut upgrade, None, Some(ignored));
+            assert_eq!(upgrade.data_dir, recorded, "{ignored:?}");
+        }
+        // `--data-dir` 이 가장 앞선다.
+        let mut explicit = opts(&app, &root.join("chosen-data"));
+        inherit_previous_install(&mut explicit, None, Some(&variable.display().to_string()));
+        assert_eq!(explicit.data_dir, root.join("chosen-data"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 최종 설치 정보를 쓴 뒤 백업을 다 지우기 전에 끊긴 상태 — 설치 정보에는 흔적이 없고 폴더만 남는다.
+    fn leftover(app: &Path) -> PathBuf {
+        let dir = app.join(format!("{BACKUP_PREFIX}4242-0"));
+        fs::create_dir_all(dir.join("webview")).unwrap();
+        fs::write(dir.join("webview").join("main.js"), "old").unwrap();
+        dir
+    }
+
+    #[test]
+    fn pkg12_leftover_backup_folders_are_removed_by_the_next_install_and_uninstall() {
+        let root = root("pkg12-leftover");
+        let (v1, setup) = payload(&root, "1");
+        let o = opts(&root.join("app"), &root.join("data"));
+        install_from_zip_bytes(&v1, Some(&setup), &o, |_, _| {}).unwrap();
+
+        let left = leftover(&o.install_dir);
+        install_from_zip_bytes(&v1, Some(&setup), &o, |_, _| {}).unwrap();
+        assert!(!left.exists(), "다음 설치가 치우지 않았다");
+
+        let left = leftover(&o.install_dir);
+        uninstall_dir(&o, |_, _| {}).unwrap();
+        assert!(!left.exists() && !o.install_dir.exists(), "제거 뒤에 설치 폴더가 남았다");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 링크를 만든다 — Windows 는 관리자 권한이 필요 없는 정션.
+    fn link_folder(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(made.success(), "정션을 만들지 못했다");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn pkg12_only_real_folders_named_by_the_installer_are_removed() {
+        let root = root("pkg12-names");
+        let (v1, setup) = payload(&root, "1");
+        let o = opts(&root.join("app"), &root.join("data"));
+        install_from_zip_bytes(&v1, Some(&setup), &o, |_, _| {}).unwrap();
+        let app = &o.install_dir;
+        // 이름 형식이 다른 폴더와 아래 단계의 폴더, 이름만 같은 파일, 정션은 남긴다.
+        let mut kept: Vec<PathBuf> = ["mine", "1", "-0", "1-", "1-2-copy"]
+            .iter()
+            .map(|tail| app.join(format!("{BACKUP_PREFIX}{tail}")))
+            .collect();
+        kept.push(app.join("webview").join(format!("{BACKUP_PREFIX}4242-0")));
+        for dir in &kept {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("mine.txt"), "keep").unwrap();
+        }
+        let file = app.join(format!("{BACKUP_PREFIX}7-0"));
+        fs::write(&file, "keep").unwrap();
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious.txt"), "keep").unwrap();
+        let link = app.join(format!("{BACKUP_PREFIX}8-0"));
+        link_folder(&link, &outside);
+
+        let check = |when: &str| {
+            for dir in &kept {
+                assert!(dir.join("mine.txt").is_file(), "{when}: {}", dir.display());
+            }
+            assert!(file.is_file(), "{when}: 파일");
+            assert!(fs::symlink_metadata(&link).is_ok(), "{when}: 정션");
+            assert!(outside.join("precious.txt").is_file(), "{when}: 정션을 따라갔다");
+        };
+        let left = leftover(app);
+        install_from_zip_bytes(&v1, Some(&setup), &o, |_, _| {}).unwrap();
+        assert!(!left.exists());
+        check("설치");
+        let left = leftover(app);
+        uninstall_dir(&o, |_, _| {}).unwrap();
+        assert!(!left.exists());
+        check("제거");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pkg07_a_silent_install_reports_what_it_could_not_create() {
+        let root = root("pkg07");
+        let (v1, setup) = payload(&root, "1");
+        let mut report = Vec::new();
+        run_silent_install(&v1, Some(&setup), &opts(&root.join("ok"), &root.join("data")), &mut report).unwrap();
+        assert!(report.is_empty(), "{}", String::from_utf8_lossy(&report));
+
+        let blocked = root.join("data-is-a-file");
+        fs::write(&blocked, b"x").unwrap();
+        run_silent_install(&v1, Some(&setup), &opts(&root.join("partial"), &blocked), &mut report).unwrap();
+        let report = String::from_utf8(report).unwrap();
+        assert!(report.contains("공용 사용자 폴더"), "{report}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pkg08_the_window_refuses_folders_that_are_not_absolute() {
+        for bad in ["rel\\app", "app", r"\rooted", "C:drive-relative", "\"C:\\quoted\""] {
+            assert!(gui_dir("설치 폴더", bad).is_err(), "{bad}");
+        }
+        assert_eq!(gui_dir("설치 폴더", "   ").unwrap(), None);
+        assert_eq!(gui_dir("설치 폴더", r" C:\Apps\Connect Code ").unwrap(), Some(PathBuf::from(r"C:\Apps\Connect Code")));
+    }
+
+    #[test]
+    fn pkg06_an_upgrade_without_shortcuts_keeps_the_record_of_the_ones_made_before() {
+        let root = root("pkg06");
+        let app = root.join("app");
+        let o = opts(&app, &root.join("data"));
+        let (v1, setup) = payload(&root, "1");
+        install_from_zip_bytes(&v1, Some(&setup), &o, |_, _| {}).unwrap();
+        assert_eq!(manifest(&app)["desktopShortcut"], false);
+        // 바로 가기·제거 항목을 만든 옛 설치를 흉내 낸다(시험에서는 실제로 만들지 않는다).
+        let mut old = manifest(&app);
+        for key in ["desktopShortcut", "startMenuShortcut", "registered"] {
+            old[key] = serde_json::json!(true);
+        }
+        fs::write(app.join(MANIFEST_NAME), old.to_string()).unwrap();
+
+        install_from_zip_bytes(&v1, Some(&setup), &o, |_, _| {}).unwrap();
+        for key in ["desktopShortcut", "startMenuShortcut", "registered"] {
+            assert_eq!(manifest(&app)[key], true, "{key} 기록이 사라졌다");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 복사 도중에 프로세스가 죽은 상황 — panic 은 되돌리기 없이 빠져나가므로 강제 종료와 같은 상태가 남는다.
+    fn interrupted_install(payload: &[u8], setup: &Path, o: &InstallOptions) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut extracted = 0;
+            let _ = install_from_zip_bytes(payload, Some(setup), o, |_, message| {
+                if message.starts_with("압축 해제 중") {
+                    extracted += 1;
+                    if extracted == 2 {
+                        panic!("simulated kill");
+                    }
+                }
+            });
+        }));
+        assert!(result.is_err(), "설치가 끊기지 않았다");
+    }
+
+    #[test]
+    fn pkg12_an_interrupted_first_install_can_be_reinstalled_or_removed() {
+        let root = root("pkg12");
+        let (v1, setup) = payload(&root, "1");
+
+        let again = opts(&root.join("again"), &root.join("data"));
+        interrupted_install(&v1, &setup, &again);
+        install_from_zip_bytes(&v1, Some(&setup), &again, |_, _| {}).unwrap();
+        assert_eq!(fs::read_to_string(again.install_dir.join("webview").join("main.js")).unwrap(), "js-1");
+        assert!(manifest(&again.install_dir).get("installing").is_none());
+
+        let gone = opts(&root.join("gone"), &root.join("data"));
+        interrupted_install(&v1, &setup, &gone);
+        uninstall_dir(&gone, |_, _| {}).unwrap();
+        assert!(!gone.install_dir.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pkg12_an_interrupted_upgrade_can_be_reinstalled_and_a_failed_one_keeps_the_old_record() {
+        let root = root("pkg12-up");
+        let (v1, setup) = payload(&root, "1");
+        let o = opts(&root.join("app"), &root.join("data"));
+        install_from_zip_bytes(&v1, Some(&setup), &o, |_, _| {}).unwrap();
+        let before = fs::read_to_string(o.install_dir.join(MANIFEST_NAME)).unwrap();
+
+        // 새 파일이 늘어난 판으로 올리다가 실패하면(폴더 자리에 파일) 옛 설치 정보 그대로다.
+        let stage = root.join("stage");
+        fs::create_dir_all(stage.join("zz")).unwrap();
+        fs::write(stage.join("added.dll"), "added").unwrap();
+        fs::write(stage.join("zz").join("x.txt"), "x").unwrap();
+        build_self_extracting_installer(&root.join("stub.exe"), &stage, &setup).unwrap();
+        let v2 = read_embedded_payload(&setup).unwrap().unwrap();
+        fs::write(o.install_dir.join("zz"), "blocks the folder").unwrap();
+        assert!(install_from_zip_bytes(&v2, Some(&setup), &o, |_, _| {}).is_err());
+        assert_eq!(fs::read_to_string(o.install_dir.join(MANIFEST_NAME)).unwrap(), before);
+        assert!(!o.install_dir.join("added.dll").exists());
+        fs::remove_file(o.install_dir.join("zz")).unwrap();
+
+        // 올리다가 죽어도 새로 늘어난 파일이 "남의 파일"로 거절되지 않는다.
+        interrupted_install(&v2, &setup, &o);
+        // 끊긴 설치의 옛 파일이 든 백업은 다시 설치가 성공하기 전에는 지우지 않는다.
+        let saved_old_exe = || {
+            fs::read_dir(&o.install_dir).unwrap().flatten().any(|e| {
+                e.file_name().to_string_lossy().starts_with(".connect-upgrade")
+                    && e.path().join("connect-desktop.exe").is_file()
+            })
+        };
+        assert!(saved_old_exe());
+        fs::write(o.install_dir.join("zz"), "blocks the folder").unwrap();
+        assert!(install_from_zip_bytes(&v2, Some(&setup), &o, |_, _| {}).is_err());
+        assert!(saved_old_exe(), "실패한 다시 설치가 백업을 지웠다");
+        fs::remove_file(o.install_dir.join("zz")).unwrap();
+        install_from_zip_bytes(&v2, Some(&setup), &o, |_, _| {}).unwrap();
+        assert_eq!(fs::read_to_string(o.install_dir.join("added.dll")).unwrap(), "added");
+        // 끊긴 설치가 남긴 백업 폴더도 치운다.
+        assert!(!fs::read_dir(&o.install_dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".connect-upgrade")));
+        let _ = fs::remove_dir_all(&root);
     }
 }

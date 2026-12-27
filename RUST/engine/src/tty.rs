@@ -90,6 +90,38 @@ pub fn prompt_permission(read_line: &mut dyn FnMut() -> Option<String>, tool: &s
     }
 }
 
+/// 도구 승인의 답 — `y` 는 이번 한 번, `a` 는 항상 허용(`trust.json` 에 남는다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolApproval {
+    Deny,
+    Once,
+    Always,
+}
+
+/// 터미널의 도구 승인. `a` 는 규칙을 남길 수 있는 호출(`can_remember`)에만 내고 받는다. `None` 은 중단/EOF.
+pub fn prompt_tool_permission(
+    read_line: &mut dyn FnMut() -> Option<String>,
+    tool: &str,
+    reason: &str,
+    can_remember: bool,
+) -> Option<ToolApproval> {
+    let keys = if can_remember { "[y=이번만 / a=항상 허용 / N]" } else { "[y/N]" };
+    eprint!("[권한] {tool} — {reason}\n  승인? {keys} ");
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    loop {
+        let line = read_line()?;
+        if can_remember && matches!(line.trim().to_lowercase().as_str(), "a" | "always") {
+            return Some(ToolApproval::Always);
+        }
+        match arbitrate(&line) {
+            StdinLine::Permission(true) => return Some(ToolApproval::Once),
+            // `/cancel` — 거부로 처리.
+            StdinLine::Permission(false) | StdinLine::Steer(_) => return Some(ToolApproval::Deny),
+            _ => eprintln!("  {} 중 하나로 답해 주세요.", if can_remember { "y · a · n" } else { "y · n" }),
+        }
+    }
+}
+
 /// 터미널 질문 문구 — 선택지는 한 줄에 하나씩 번호를 **한 번만** 붙인다.
 ///
 /// RC-14(실행 QA 4차 2026-12-03): 예전 형식 문자열 `" {}\n  {}. {c}"` 가 번호를 두 번 찍어
@@ -167,28 +199,6 @@ pub fn format_tool_error(message: &str, result: &Value) -> String {
         out.push_str("  …(이하 생략)\n");
     }
     out
-}
-
-/// plan 이벤트 중복 제거 — 원본 `ttyRenderer` 의 plan 중복 방지.
-/// 같은 plan 상태(지문)가 연속되면 한 번만 표시한다.
-#[derive(Debug, Clone, Default)]
-pub struct PlanDeduper {
-    last: Option<String>,
-}
-
-impl PlanDeduper {
-    pub fn new() -> Self {
-        PlanDeduper { last: None }
-    }
-
-    /// `fingerprint` 가 마지막과 같으면 `false`(중복 — 표시 안 함), 다르면 `true`.
-    pub fn should_show(&mut self, fingerprint: &str) -> bool {
-        if self.last.as_deref() == Some(fingerprint) {
-            return false;
-        }
-        self.last = Some(fingerprint.to_string());
-        true
-    }
 }
 
 /// SH-03(코드감사 2026-12-01): 예전엔 `read_steer`와 `stdin_lines`가 각자 새
@@ -327,6 +337,21 @@ mod tests {
         assert_eq!(prompt_permission(&mut read, "bash", "x"), None);
     }
 
+    /// LOOP-3: `y` 는 이번만, `a` 만 항상 허용. 남길 수 없는 호출에서는 `a` 를 받지 않는다.
+    #[test]
+    fn tool_approval_separates_once_from_always() {
+        let ask = |lines: &[&str], can_remember: bool| {
+            let mut lines = lines.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();
+            prompt_tool_permission(&mut move || lines.next(), "bash", "echo hi", can_remember)
+        };
+        assert_eq!(ask(&["y"], true), Some(ToolApproval::Once));
+        assert_eq!(ask(&["A"], true), Some(ToolApproval::Always));
+        assert_eq!(ask(&["n"], true), Some(ToolApproval::Deny));
+        assert_eq!(ask(&["/cancel"], true), Some(ToolApproval::Deny));
+        assert_eq!(ask(&["a", "y"], false), Some(ToolApproval::Once));
+        assert_eq!(ask(&["a"], false), None);
+    }
+
     #[test]
     fn prompt_question_number_choice() {
         let mut lines = vec!["2".to_string()].into_iter();
@@ -375,16 +400,5 @@ mod tests {
         assert_eq!(arbitrate_steer("   "), SteerAction::None);
         assert_eq!(arbitrate_steer("y"), SteerAction::None);
         assert_eq!(arbitrate_steer("n"), SteerAction::None);
-    }
-
-    #[test]
-    fn plan_deduper_suppresses_repeats() {
-        let mut d = PlanDeduper::new();
-        assert!(d.should_show("plan-a"));
-        // 같은 지문 — 중복 억제.
-        assert!(!d.should_show("plan-a"));
-        assert!(!d.should_show("plan-a"));
-        // 다른 지문 — 표시.
-        assert!(d.should_show("plan-b"));
     }
 }

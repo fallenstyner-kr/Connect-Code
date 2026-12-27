@@ -64,11 +64,38 @@ impl ContextStore {
             .map_err(|e| e.to_string())?;
         let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
         Self::init_schema(&conn)?;
-        Ok(ContextStore {
+        let store = ContextStore {
             conn,
             db_path: path.to_string_lossy().into_owned(),
             workspace_root: workspace.to_path_buf(),
-        })
+        };
+        if crate::gate::prune_due(&path) {
+            // 정리 실패는 저장소를 못 쓰게 만들지 않는다.
+            let _ = store.prune(crate::gate::STORE_MAX_AGE, STORE_MAX_CHARS);
+        }
+        Ok(store)
+    }
+
+    /// CTX-09: 오래된 행과, 새것부터 세어 총 글자 수 한도를 넘는 행을 지운다(색인은 트리거가 함께 지운다).
+    fn prune(&self, max_age: std::time::Duration, max_chars: u64) -> Result<(), String> {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(max_age)
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64);
+        self.conn
+            .execute(
+                "DELETE FROM contexts WHERE created_at <> '' AND CAST(created_at AS INTEGER) < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "DELETE FROM contexts WHERE rowid IN (SELECT rowid FROM (SELECT rowid, SUM(length(content)) OVER \
+                 (ORDER BY CAST(created_at AS INTEGER) DESC, rowid DESC) - length(content) AS newer FROM contexts) WHERE newer >= ?1)",
+                params![i64::try_from(max_chars).unwrap_or(i64::MAX)],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// 스키마 — contexts 테이블 + FTS5 색인 + 동기 트리거.
@@ -160,6 +187,7 @@ impl ContextStore {
                 .and_then(|(id, s, len)| Some((id?, s?, len)));
             if let Some((existing_id, existing_sha, existing_len)) = existing {
                 if existing_sha == sha && existing_len >= expected_chars {
+                    self.touch_file_fact(path);
                     return Ok(existing_id);
                 }
             }
@@ -188,6 +216,16 @@ impl ContextStore {
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         )
+    }
+
+    /// T6: 다시 읽은 파일의 보관 시각을 새로 한다 — 나이 상한으로 지워지지 않게. 갱신마다 재색인하므로
+    /// 하루보다 오래된 행만 고친다.
+    fn touch_file_fact(&self, path: &str) {
+        let now = crate::session::epoch_secs() as i64;
+        let _ = self.conn.execute(
+            "UPDATE contexts SET created_at = ?3 WHERE source = 'files' AND (tool_name = ?1 OR tool_name LIKE ?2 ESCAPE '\\') AND CAST(created_at AS INTEGER) < ?4",
+            params![path, Self::file_chunk_pattern(path), now.to_string(), now - 86_400],
+        );
     }
 
     /// `store_file_fact`가 새로 쓰기 전에 같은 경로의 기존 행을 지운다 — 평범한 저장(`tool_name
@@ -378,6 +416,9 @@ impl ContextStore {
         (rows, last)
     }
 }
+
+/// 저장소가 보관하는 본문 총 글자 수 상한.
+const STORE_MAX_CHARS: u64 = 200_000_000;
 
 /// `context_restore` 한 번이 돌려주는 본문 상한(글자). 복원 결과는 출력 게이트를 거치지 않으므로
 /// 여기서 크기를 정한다 — 넘으면 `nextLineStart` 로 이어 받는다.
@@ -598,6 +639,43 @@ mod tests {
         assert_eq!(store2.retrieve(&id2).unwrap(), "second");
         let hits = store2.search(&["first".to_string()], 5, true).unwrap();
         assert_eq!(hits.len(), 1, "이전 open 때 저장한 데이터도 그대로 조회돼야 한다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctx09_old_and_over_limit_rows_are_pruned() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        let add = |body: &str| store.store("s1", "tool", "bash", "text", body, "").unwrap();
+        let (old, mid, new) = (add("aaaaaaaaaa"), add("bbbbbbbbbb"), add("cccccccccc"));
+        store.conn().execute("UPDATE contexts SET created_at = '1000' WHERE id = ?1", params![old]).unwrap();
+        store.prune(crate::gate::STORE_MAX_AGE, 1_000).unwrap();
+        assert!(store.retrieve(&old).is_none(), "rows past the age limit go");
+        assert!(store.retrieve(&mid).is_some() && store.retrieve(&new).is_some());
+        store.prune(crate::gate::STORE_MAX_AGE, 10).unwrap();
+        assert!(store.retrieve(&mid).is_none(), "the oldest rows go first over the size limit");
+        assert!(store.retrieve(&new).is_some());
+        assert!(store.search(&["bbbbbbbbbb".into()], 5, true).unwrap().is_empty(), "the index follows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T6: 같은 내용을 다시 읽으면 보관 시각을 새로 한다 — 하루 안에는 다시 쓰지 않는다(갱신마다 재색인한다).
+    #[test]
+    fn t6_rereading_unchanged_content_refreshes_an_old_timestamp() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        let sha = format!("sha256:{}", "a".repeat(64));
+        let id = store.store_file_fact("src/a.rs", &sha, "fn a() {}").unwrap();
+        let created = || -> i64 {
+            store.conn().query_row("SELECT CAST(created_at AS INTEGER) FROM contexts WHERE id = ?1", params![id], |r| r.get(0)).unwrap()
+        };
+        store.conn().execute("UPDATE contexts SET created_at = '1000'", []).unwrap();
+        assert_eq!(store.store_file_fact("src/a.rs", &sha, "fn a() {}").unwrap(), id);
+        assert!(created() > 1000 + 86_400, "{}", created());
+        let recent = crate::session::epoch_secs() as i64 - 3_600;
+        store.conn().execute("UPDATE contexts SET created_at = ?1", params![recent.to_string()]).unwrap();
+        store.store_file_fact("src/a.rs", &sha, "fn a() {}").unwrap();
+        assert_eq!(created(), recent, "a fresh row is left alone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -570,6 +570,7 @@ pub fn repair_unanswered_tool_calls(session_file: &Path) -> bool {
     if any_turn_in_flight(session_file) {
         return false;
     }
+    let _lock = SessionFileLock::acquire_blocking(session_file);
     let mut store = read_store(session_file);
     let Some(idx) = active_index(&store) else {
         return false;
@@ -616,6 +617,7 @@ fn append_interrupted_messages(
     partial: &str,
     unknown_reason: Option<&str>,
 ) -> std::io::Result<()> {
+    let _lock = SessionFileLock::acquire_blocking(session_file);
     let mut store = read_store(session_file);
     let now = epoch_secs().to_string();
     let idx = conversation_index(&mut store, conversation, &now);
@@ -675,6 +677,7 @@ fn append_aborted_turn_in(
     if user_t.is_empty() {
         return Ok(());
     }
+    let _lock = SessionFileLock::acquire_blocking(session_file);
     let mut store = read_store(session_file);
     let now = epoch_secs().to_string();
     let idx = conversation_index(&mut store, conversation, &now);
@@ -904,9 +907,20 @@ fn any_turn_in_flight(session_file: &Path) -> bool {
 /// 다른 프로세스가 이 세션으로 실행 중이면(흔적 파일이 있으면) 건드리지 않는다 — 호스트는 자기 엔진이
 /// 실행 중이 아닐 때만 부른다.
 pub fn close_unfinished_turn(session_file: &Path) -> bool {
+    close_unfinished_turn_with_reason(session_file, None)
+}
+
+/// 사용자가 끊은 실행의 턴을 닫는다 — "앱이 종료되어" 가 아니라 사용자가 중지했다고 남긴다.
+pub fn close_unfinished_turn_after_user_stop(session_file: &Path) -> bool {
+    let reason = crate::i18n::tr("사용자가 실행을 중지했습니다.", "The user stopped the run.");
+    close_unfinished_turn_with_reason(session_file, Some(&reason))
+}
+
+fn close_unfinished_turn_with_reason(session_file: &Path, stop_reason: Option<&str>) -> bool {
     if any_turn_in_flight(session_file) {
         return false;
     }
+    let _lock = SessionFileLock::acquire_blocking(session_file);
     let mut store = read_store(session_file);
     let Some(idx) = active_index(&store) else {
         return false;
@@ -923,11 +937,14 @@ pub fn close_unfinished_turn(session_file: &Path) -> bool {
     if !unfinished {
         return false;
     }
-    let mut msgs = close_tool_calls(msgs, None);
-    let note = crate::i18n::tr(
-        "이전 실행이 끝나기 전에 앱이 종료되어 이 요청의 답을 받지 못했습니다. 이어서 하려면 다시 요청하세요.",
-        "The app closed before the previous run finished, so this request got no answer. Ask again to continue.",
-    );
+    let mut msgs = close_tool_calls(msgs, stop_reason);
+    let note = match stop_reason {
+        Some(reason) => format!("{reason} {}", crate::i18n::tr("이어서 하려면 다시 요청하세요.", "Ask again to continue.")),
+        None => crate::i18n::tr(
+            "이전 실행이 끝나기 전에 앱이 종료되어 이 요청의 답을 받지 못했습니다. 이어서 하려면 다시 요청하세요.",
+            "The app closed before the previous run finished, so this request got no answer. Ask again to continue.",
+        ),
+    };
     msgs.push(json!({ "role": "assistant", "content": format!("[중단됨]\n\n{note}") }));
     conv["messages"] = Value::Array(msgs);
     conv["updatedAt"] = json!(epoch_secs().to_string());
@@ -1028,6 +1045,89 @@ pub(crate) fn read_store(session_file: &Path) -> Value {
         );
     }
     json!({ "conversations": [] })
+}
+
+/// AGG-001: 크로스 프로세스 세션 파일 락 (RAII — Drop 시 자동 해제). 세션 파일을 읽고 다시 쓰는 곳은
+/// 모두 잡는다 — 잠금 없이 이름을 바꾸면 그 사이 저장된 새 메시지가 사라진다(CTX-07).
+/// 5초 안에 못 잡으면 잠금 없이 진행한다(저장을 버리지 않는다). 죽은 프로세스의 잠금과 15초 넘은 잠금은 회수한다.
+///
+/// 잠금 파일에는 `<pid> <임의 값>` 을 적는다 — 내 것일 때만 지운다. 예전 형식(빈 파일)은 시간 규칙만 본다.
+pub struct SessionFileLock {
+    path: PathBuf,
+    /// 내가 잡았을 때 적은 내용.
+    owner: Option<String>,
+}
+
+/// 잠근 프로세스가 끝났다고 확실히 말할 수 있는가. `/proc` 이 없는 unix(macOS)는 알 수 없어 시간 규칙만 쓴다.
+fn lock_holder_is_dead(content: &str) -> bool {
+    let pid = content.split_whitespace().next().and_then(|p| p.parse::<u32>().ok());
+    cfg!(any(windows, target_os = "linux")) && pid.is_some_and(|pid| !crate::p18_compact::is_os_pid_alive(pid))
+}
+
+impl SessionFileLock {
+    fn try_take(path: &Path) -> Option<String> {
+        let create = || {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).ok()?;
+            let owner = format!("{} {}", std::process::id(), uuid::Uuid::new_v4().simple());
+            // 적지 못하면 예전 형식(빈 파일)처럼 시간 규칙으로 회수된다.
+            let _ = std::io::Write::write_all(&mut file, owner.as_bytes());
+            Some(owner)
+        };
+        if let Some(owner) = create() {
+            return Some(owner);
+        }
+        let held = std::fs::read_to_string(path).unwrap_or_default();
+        let dead = lock_holder_is_dead(&held);
+        let old = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().unwrap_or_default() > std::time::Duration::from_secs(15));
+        // 지우기 직전에 다시 읽는다 — 그 사이 다른 프로세스가 회수해 새로 잡았으면 그대로 둔다.
+        if (dead || old) && std::fs::read_to_string(path).unwrap_or_default() == held {
+            let _ = std::fs::remove_file(path);
+            return create();
+        }
+        None
+    }
+
+    fn prepare(session_file: &Path) -> (PathBuf, std::time::Instant) {
+        let path = session_file.with_extension("json.lock");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        (path, std::time::Instant::now() + std::time::Duration::from_secs(5))
+    }
+
+    /// 비동기 경로용 — 기다리는 동안 tokio 워커를 양보한다(plan/01 §3.3).
+    pub async fn acquire(session_file: &Path) -> Self {
+        let (path, deadline) = Self::prepare(session_file);
+        loop {
+            let owner = Self::try_take(&path);
+            if owner.is_some() || std::time::Instant::now() >= deadline {
+                return Self { path, owner };
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    pub fn acquire_blocking(session_file: &Path) -> Self {
+        let (path, deadline) = Self::prepare(session_file);
+        loop {
+            let owner = Self::try_take(&path);
+            if owner.is_some() || std::time::Instant::now() >= deadline {
+                return Self { path, owner };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for SessionFileLock {
+    fn drop(&mut self) {
+        // 오래 걸려 회수당했으면 지금의 잠금은 남의 것이다.
+        if self.owner.as_deref().is_some_and(|mine| std::fs::read_to_string(&self.path).is_ok_and(|now| now == mine)) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn write_store(session_file: &Path, v: &Value) -> std::io::Result<()> {
@@ -1378,6 +1478,7 @@ pub fn merge_reasoning_echo(
     scope: &str,
     entries: &[(String, String)],
 ) -> std::io::Result<usize> {
+    let _lock = SessionFileLock::acquire_blocking(session_file);
     let mut store = read_store(session_file);
     let Some(i) = active_index(&store) else {
         return Ok(0);
@@ -1496,6 +1597,7 @@ pub fn active_display_messages(session_file: &Path) -> Vec<Value> {
 /// 새 대화를 연다 — 지금 대화는 목록에 남는다(보관). 지금 대화가 비어 있으면 그것을 그대로 쓴다
 /// (빈 대화가 목록에 쌓이지 않게).
 pub fn start_new_conversation(session_file: &Path) -> std::io::Result<String> {
+    let _lock = SessionFileLock::acquire_blocking(session_file);
     let mut store = read_store(session_file);
     if let Some(i) = active_index(&store) {
         let conv = &store["conversations"][i];
@@ -1520,6 +1622,7 @@ pub fn start_new_conversation(session_file: &Path) -> std::io::Result<String> {
 
 /// 고른 대화를 활성으로 올린다. 그런 id 가 없으면 `false` (파일은 그대로).
 pub fn activate_conversation(session_file: &Path, id: &str) -> std::io::Result<bool> {
+    let _lock = SessionFileLock::acquire_blocking(session_file);
     let mut store = read_store(session_file);
     let found = store["conversations"]
         .as_array()
@@ -1569,6 +1672,7 @@ fn conversation_title(c: &Value) -> String {
 
 /// 대화 이름 바꾸기 (`ui-session rename <id> b64:<title>` — 원본 `store.renameById`).
 pub fn rename_conversation(session_file: &Path, id: &str, new_title: &str) -> std::io::Result<bool> {
+    let _lock = SessionFileLock::acquire_blocking(session_file);
     let mut store = read_store(session_file);
     let Some(convs) = store["conversations"].as_array_mut() else {
         return Ok(false);
@@ -1591,6 +1695,7 @@ pub fn rename_conversation(session_file: &Path, id: &str, new_title: &str) -> st
 
 /// 대화 삭제 (`ui-session delete <id>`). 삭제된 대화가 활성이었으면 다음 최신 대화로 자동 전환한다.
 pub fn delete_conversation(session_file: &Path, id: &str) -> std::io::Result<bool> {
+    let _lock = SessionFileLock::acquire_blocking(session_file);
     let mut store = read_store(session_file);
     let was_active = store["active"].as_str() == Some(id);
     let Some(convs) = store["conversations"].as_array_mut() else {
@@ -1628,6 +1733,7 @@ pub fn delete_conversation(session_file: &Path, id: &str) -> std::io::Result<boo
 
 /// 대화 상단 고정 토글 (`ui-session pin <id>`). 변경된 `pinned` 상태를 반환.
 pub fn toggle_pin_conversation(session_file: &Path, id: &str) -> std::io::Result<Option<bool>> {
+    let _lock = SessionFileLock::acquire_blocking(session_file);
     let mut store = read_store(session_file);
     let Some(convs) = store["conversations"].as_array_mut() else {
         return Ok(None);
@@ -1977,6 +2083,19 @@ mod tests {
         assert!(close_unfinished_turn(&only_user));
         assert_eq!(read_store(&only_user)["conversations"][0]["messages"][1]["role"], "assistant");
 
+        // 사용자가 끊은 실행이면 도구 결과 자리와 닫는 글 모두 앱 종료가 아니라 중지라고 적는다.
+        let stopped = tmp_session("unfinished-stopped", &json!({ "conversations": [{ "id": "a", "messages": [
+            { "role": "user", "content": "run it" },
+            { "role": "assistant", "content": "", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "bash", "arguments": "{}" } }] },
+        ] }] }));
+        assert!(close_unfinished_turn_after_user_stop(&stopped));
+        let msgs = read_store(&stopped)["conversations"][0]["messages"].as_array().unwrap().clone();
+        for m in &msgs[2..] {
+            let text = m["content"].as_str().unwrap();
+            assert!(text.contains("중지") || text.contains("stopped the run"), "{text}");
+            assert!(!text.contains("앱이 종료") && !text.contains("The app"), "{text}");
+        }
+
         // 다른 프로세스가 실행 중이면(흔적 파일) 건드리지 않는다.
         let busy = tmp_session("unfinished-busy", &json!({ "conversations": [{ "id": "a", "messages": [
             { "role": "user", "content": "running elsewhere" },
@@ -1984,7 +2103,7 @@ mod tests {
         std::fs::write(inflight_path(&busy, 4_000_000_001).unwrap(), "{\"prompts\":[]}").unwrap();
         assert!(!close_unfinished_turn(&busy));
         assert_eq!(read_store(&busy)["conversations"][0]["messages"].as_array().unwrap().len(), 1);
-        for f in [&file, &only_user, &busy] {
+        for f in [&file, &only_user, &stopped, &busy] {
             let _ = std::fs::remove_dir_all(f.parent().unwrap());
         }
     }
@@ -2132,6 +2251,75 @@ mod tests {
     fn digest16_shape() {
         assert_eq!(digest16("abc").len(), 16);
         assert_ne!(digest16("abc"), digest16("abd"));
+    }
+
+    /// CTX-07: 이름 바꾸기·고정은 저장 잠금을 기다린다 — 그 사이 저장된 메시지를 덮어쓰지 않는다.
+    #[test]
+    fn renaming_and_pinning_wait_for_the_session_lock() {
+        let file = tmp_session("lock", &json!({ "conversations": [ { "id": "c1", "messages": [] } ] }));
+        for pin in [false, true] {
+            let lock = SessionFileLock::acquire_blocking(&file);
+            let path = file.clone();
+            let writer = std::thread::spawn(move || {
+                if pin {
+                    toggle_pin_conversation(&path, "c1").unwrap();
+                } else {
+                    rename_conversation(&path, "c1", "new name").unwrap();
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!writer.is_finished());
+            // 잠금을 쥔 쪽이 저장한 것은 뒤의 쓰기에도 남아야 한다.
+            let mut store = read_store(&file);
+            store["conversations"][0]["messages"] = json!([ { "role": "user", "content": format!("saved {pin}") } ]);
+            write_store(&file, &store).unwrap();
+            drop(lock);
+            writer.join().unwrap();
+            assert_eq!(read_store(&file)["conversations"][0]["messages"][0]["content"], format!("saved {pin}"));
+        }
+        assert_eq!(read_store(&file)["conversations"][0]["title"], "new name");
+        assert_eq!(read_store(&file)["conversations"][0]["pinned"], true);
+    }
+
+    /// L11: 죽은 프로세스의 잠금은 바로 회수하고, 내 것이 아닌 잠금은 지우지 않는다. 빈 잠금(예전 형식)은 시간 규칙.
+    #[test]
+    fn the_session_lock_names_its_owner() {
+        use std::time::{Duration, Instant, SystemTime};
+        let file = tmp_session("lockowner", &json!({ "conversations": [] }));
+        let lock_path = file.with_extension("json.lock");
+
+        // 끝난 프로세스의 잠금 — 15초를 기다리지 않고 바로 가져온다.
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap()
+        } else {
+            std::process::Command::new("true").spawn().unwrap()
+        };
+        let dead = child.id();
+        child.wait().unwrap();
+        std::fs::write(&lock_path, format!("{dead} left-behind")).unwrap();
+        let started = Instant::now();
+        let lock = SessionFileLock::acquire_blocking(&file);
+        assert!(lock.owner.is_some() && started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+
+        // 그 사이 다른 프로세스가 회수해 새로 잡았다 — 놓을 때 남의 잠금을 지우지 않는다.
+        let other = format!("{} someone-else", std::process::id());
+        std::fs::write(&lock_path, &other).unwrap();
+        drop(lock);
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), other);
+        // 살아 있는 프로세스의 새 잠금은 존중한다.
+        assert!(SessionFileLock::try_take(&lock_path).is_none() && lock_path.exists());
+
+        // 예전 형식(빈 파일)은 15초가 지나야 회수한다.
+        std::fs::write(&lock_path, "").unwrap();
+        assert!(SessionFileLock::try_take(&lock_path).is_none() && lock_path.exists());
+        let stale = SystemTime::now() - Duration::from_secs(20);
+        std::fs::File::options().write(true).open(&lock_path).unwrap().set_modified(stale).unwrap();
+        assert!(SessionFileLock::try_take(&lock_path).is_some());
+
+        // 내 잠금은 놓으면 사라진다.
+        let _ = std::fs::remove_file(&lock_path);
+        drop(SessionFileLock::acquire_blocking(&file));
+        assert!(!lock_path.exists());
     }
 
     #[test]

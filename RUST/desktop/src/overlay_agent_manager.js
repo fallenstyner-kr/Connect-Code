@@ -100,6 +100,7 @@
     connTest: {},        // agentId -> { testing, ok, status, latencyMs, models, message }
     modelsCache: {},     // agentId -> [modelId, ...]
     skillFilter: "",
+    keyDrafts: {},       // agentId -> 아직 저장하지 않은 API 키 (메모리에만, 다시 그려도 남게)
     toast: null,
     dragSkillIdx: -1,
     focusSel: false,      // 키보드 이동 뒤 다시 그린 목록에서 선택 카드에 포커스를 돌려준다
@@ -492,6 +493,7 @@
     }
     state.open = false;
     state.pendingDraft = null;
+    state.keyDrafts = {};
     var bd = document.getElementById("connectAgentManagerModal");
     if (bd) bd.classList.remove("is-open");
   }
@@ -574,6 +576,37 @@
     }
 
     return '<svg class="cc-am-svg" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="xMidYMin meet">' + edges.join("") + nodes.join("") + '</svg>';
+  }
+
+  function filteredSkills() {
+    var filterLower = (state.skillFilter || "").trim().toLowerCase();
+    return (state.availableSkills || []).filter(function (m) {
+      if (!filterLower) return true;
+      return (m.name || "").toLowerCase().indexOf(filterLower) >= 0 ||
+             (m.skill_id || "").toLowerCase().indexOf(filterLower) >= 0 ||
+             (m.description || "").toLowerCase().indexOf(filterLower) >= 0;
+    });
+  }
+
+  function skillLibraryHtml(agent) {
+    var boundPaths = {};
+    (agent.skills || []).forEach(function (b) { boundPaths[(b.source_path || "").toLowerCase()] = true; boundPaths[(b.skill_id || "").toLowerCase()] = true; });
+    var libFiltered = filteredSkills();
+    return libFiltered.length === 0
+      ? '<div style="color:var(--muted,#94a3b8);padding:8px">' + esc(ko ? "발견된 스킬이 없습니다." : "No skills discovered.") + '</div>'
+      : libFiltered.map(function (m, i) {
+          var isBound = !!(boundPaths[(m.source_path || "").toLowerCase()] || boundPaths[(m.skill_id || "").toLowerCase()]);
+          var trig = (m.triggers && m.triggers.length) ? (" · triggers: " + m.triggers.slice(0, 3).join(", ")) : "";
+          return (
+            '<label class="cc-am-skill-item" style="cursor:pointer">' +
+            '  <input type="checkbox" class="cc-am-lib-chk" data-lib-idx="' + i + '"' + (isBound ? " checked" : "") + '/>' +
+            '  <div class="cc-am-skill-info">' +
+            '    <div class="cc-am-skill-name">' + esc(m.name || m.skill_id) + ' <span style="font-weight:400;color:var(--muted,#94a3b8)">(' + esc(m.skill_id) + ')</span></div>' +
+            '    <div class="cc-am-skill-desc">' + esc((m.description || m.source_path) + trig) + '</div>' +
+            '  </div>' +
+            '</label>'
+          );
+        }).join("");
   }
 
   function render() {
@@ -811,8 +844,6 @@
         agent.skills.sort(function (a, b) { return (a.priority || 0) - (b.priority || 0); });
       }
       var bound = agent.skills || [];
-      var boundPaths = {};
-      bound.forEach(function (b) { boundPaths[(b.source_path || "").toLowerCase()] = true; boundPaths[(b.skill_id || "").toLowerCase()] = true; });
 
       var boundHtml = bound.length === 0
         ? '<div style="padding:10px;border:1px dashed var(--line,#2a3240);border-radius:6px;color:var(--muted,#94a3b8);text-align:center">' + esc(ko ? "장착된 스킬이 없습니다. 아래 라이브러리에서 체크하거나 .md 파일을 업로드하세요." : "No bound skills. Check skills below or upload a .md file.") + '</div>'
@@ -832,30 +863,6 @@
             );
           }).join("");
 
-      var filterLower = (state.skillFilter || "").trim().toLowerCase();
-      var libFiltered = (state.availableSkills || []).filter(function (m) {
-        if (!filterLower) return true;
-        return (m.name || "").toLowerCase().indexOf(filterLower) >= 0 ||
-               (m.skill_id || "").toLowerCase().indexOf(filterLower) >= 0 ||
-               (m.description || "").toLowerCase().indexOf(filterLower) >= 0;
-      });
-
-      var libHtml = libFiltered.length === 0
-        ? '<div style="color:var(--muted,#94a3b8);padding:8px">' + esc(ko ? "발견된 스킬이 없습니다." : "No skills discovered.") + '</div>'
-        : libFiltered.map(function (m, i) {
-            var isBound = !!(boundPaths[(m.source_path || "").toLowerCase()] || boundPaths[(m.skill_id || "").toLowerCase()]);
-            var trig = (m.triggers && m.triggers.length) ? (" · triggers: " + m.triggers.slice(0, 3).join(", ")) : "";
-            return (
-              '<label class="cc-am-skill-item" style="cursor:pointer">' +
-              '  <input type="checkbox" class="cc-am-lib-chk" data-lib-idx="' + i + '"' + (isBound ? " checked" : "") + '/>' +
-              '  <div class="cc-am-skill-info">' +
-              '    <div class="cc-am-skill-name">' + esc(m.name || m.skill_id) + ' <span style="font-weight:400;color:var(--muted,#94a3b8)">(' + esc(m.skill_id) + ')</span></div>' +
-              '    <div class="cc-am-skill-desc">' + esc((m.description || m.source_path) + trig) + '</div>' +
-              '  </div>' +
-              '</label>'
-            );
-          }).join("");
-
       rightTabBody =
         '<div class="cc-am-row" style="justify-content:space-between">' +
         '  <span class="cc-am-label">' + esc(ko ? "장착된 Skills (드래그 또는 ↑↓로 우선순위 정렬)" : "Bound Skills (Drag or ↑↓ to reorder priority)") + '</span>' +
@@ -865,7 +872,7 @@
         '<div style="display:flex;flex-direction:column;gap:5px" id="ccAmBoundSkillsList">' + boundHtml + '</div>' +
         '<div class="cc-am-div" style="margin-top:6px">' + esc(ko ? "스킬 라이브러리 (" + state.availableSkills.length + ")" : "Skill Library (" + state.availableSkills.length + ")") + '</div>' +
         '<input class="cc-am-input" id="ccAmSkillSearch" type="text" placeholder="' + esc(ko ? "스킬 검색..." : "Search skills...") + '" value="' + esc(state.skillFilter) + '"/>' +
-        '<div style="display:flex;flex-direction:column;gap:5px">' + libHtml + '</div>';
+        '<div style="display:flex;flex-direction:column;gap:5px" id="ccAmSkillLib">' + skillLibraryHtml(agent) + '</div>';
     } else if (state.activeTab === "mcp") {
       // Tab 3: Per-Function MCP Bindings
       var mcpList = Array.isArray(agent.mcp_bindings) ? agent.mcp_bindings : [];
@@ -1473,9 +1480,17 @@
     if (prov) prov.addEventListener("change", function () { agent.server.provider_type = prov.value; state.dirty = true; });
     if (burl) burl.addEventListener("input", function () { agent.server.base_url = burl.value.trim(); state.dirty = true; });
     if (kref) kref.addEventListener("input", function () { agent.server.api_key_ref = kref.value.trim(); state.dirty = true; });
+    // 창을 다시 그리면(알림이 사라질 때 · 실행 상태) 칸이 새로 만들어진다 — 치던 키를 되살린다.
+    if (kraw) {
+      kraw.value = state.keyDrafts[agent.id] || "";
+      kraw.addEventListener("input", function () { state.keyDrafts[agent.id] = kraw.value; });
+    }
     if (saveSecBtn && kraw) saveSecBtn.addEventListener("click", function () {
       var rawVal = kraw.value.trim();
+      // 빈 값 저장은 저장해 둔 키를 지운다 — 묻고 나서 보낸다.
+      if (!rawVal && !window.confirm(ko ? "입력한 키가 없습니다. 저장해 둔 API 키를 삭제할까요?" : "No key entered. Delete the stored API key?")) return;
       postHost({ type: "agentManager:saveSecret", agentId: agent.id, apiKey: rawVal });
+      delete state.keyDrafts[agent.id];
       kraw.value = "";
     });
     // 키 칸에서 Enter 는 [키체인 저장] 과 같다 — 폼 제출(페이지 이동)은 막는다.
@@ -1574,12 +1589,14 @@
       });
     }
 
+    // 검색칸을 새로 만들면 한글 조합이 깨지고 커서가 끝으로 간다 — 목록만 다시 그린다.
     var skSearch = bd.querySelector("#ccAmSkillSearch");
     if (skSearch) skSearch.addEventListener("input", function () {
       state.skillFilter = skSearch.value;
-      render();
-      var again = bd.querySelector("#ccAmSkillSearch");
-      if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+      var lib = bd.querySelector("#ccAmSkillLib");
+      if (!lib) return;
+      lib.innerHTML = skillLibraryHtml(agent);
+      bindSkillLibrary();
     });
 
     function normalizePriorities() {
@@ -1653,34 +1670,31 @@
     });
 
     // Library checkboxes
-    var filterLower = (state.skillFilter || "").trim().toLowerCase();
-    var libFiltered = (state.availableSkills || []).filter(function (m) {
-      if (!filterLower) return true;
-      return (m.name || "").toLowerCase().indexOf(filterLower) >= 0 ||
-             (m.skill_id || "").toLowerCase().indexOf(filterLower) >= 0 ||
-             (m.description || "").toLowerCase().indexOf(filterLower) >= 0;
-    });
-    bd.querySelectorAll(".cc-am-lib-chk").forEach(function (chk) {
-      chk.addEventListener("change", function () {
-        var li = parseInt(chk.getAttribute("data-lib-idx"), 10);
-        var meta = libFiltered[li];
-        if (!meta) return;
-        if (chk.checked) {
-          agent.skills.push({
-            skill_id: meta.skill_id,
-            source_path: meta.source_path,
-            priority: agent.skills.length + 1,
-            enabled: true
-          });
-        } else {
-          agent.skills = agent.skills.filter(function (s) {
-            return s.skill_id !== meta.skill_id && s.source_path !== meta.source_path;
-          });
-        }
-        normalizePriorities();
-        render();
+    function bindSkillLibrary() {
+      var libFiltered = filteredSkills();
+      bd.querySelectorAll(".cc-am-lib-chk").forEach(function (chk) {
+        chk.addEventListener("change", function () {
+          var li = parseInt(chk.getAttribute("data-lib-idx"), 10);
+          var meta = libFiltered[li];
+          if (!meta) return;
+          if (chk.checked) {
+            agent.skills.push({
+              skill_id: meta.skill_id,
+              source_path: meta.source_path,
+              priority: agent.skills.length + 1,
+              enabled: true
+            });
+          } else {
+            agent.skills = agent.skills.filter(function (s) {
+              return s.skill_id !== meta.skill_id && s.source_path !== meta.source_path;
+            });
+          }
+          normalizePriorities();
+          render();
+        });
       });
-    });
+    }
+    bindSkillLibrary();
 
     // Tab 3: MCP 기능 매핑
     var addMcpBtn = bd.querySelector("#ccAmAddMcpBtn");

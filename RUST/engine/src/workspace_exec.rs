@@ -146,6 +146,16 @@ pub fn plugin_item(workspace: &Path, manifest: &PluginManifest, tool: &str) -> O
         digests.push(';');
         digests.push_str(&file_digests(Path::new(root), &words));
     }
+    // 원문 낱말로는 안 잡히는 실행 파일(`./bin/server` → `server.cmd`, `${CLAUDE_PLUGIN_ROOT}/x.js`)도 내용이 바뀌면
+    // 다시 묻는다. 이미 들어 있는 내용은 더하지 않는다 — 지난 승인이 그대로 맞는다.
+    let (command, args) = crate::plugin::adapter_invocation(adapter, manifest.root_directory.as_deref());
+    for file in std::iter::once(&command).chain(&args).map(Path::new).filter(|p| p.is_absolute() && p.is_file()) {
+        let hash = digest(file);
+        if !digests.contains(&hash) {
+            digests.push(';');
+            digests.push_str(&hash);
+        }
+    }
     let mut parts = vec![manifest.id.as_str(), digests.as_str()];
     parts.extend(words.iter().copied());
     Some(ExecItem::new(
@@ -444,6 +454,61 @@ mod tests {
         std::fs::write(dir.join("tools").join("server.js"), "two").unwrap();
         crate::tools::invalidate_skill_index_cache();
         assert_ne!(print(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stdio_plugin(root: &Path, command: &str, args: &[&str]) -> PluginManifest {
+        PluginManifest {
+            id: "p".into(),
+            name: "p".into(),
+            adapter: Some(crate::plugin::PluginAdapterConfig {
+                r#type: "stdio".into(),
+                command: command.into(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+                timeout_ms: None,
+            }),
+            root_directory: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        }
+    }
+
+    /// 원문 낱말로 이미 잡히던 플러그인은 지난 승인이 그대로 맞는다 — 업그레이드했다고 다시 묻지 않는다.
+    #[test]
+    fn a_plugin_approved_before_files_were_resolved_is_not_asked_again() {
+        let dir = ws("pluginold");
+        let root = dir.join("plug");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin").join("run.js"), "one").unwrap();
+        for words in [["node", "bin/run.js"], ["npx", "some-package"]] {
+            let digests = format!("{};{}", file_digests(&dir, &words), file_digests(&root, &words));
+            let parts = ["p", digests.as_str(), words[0], words[1]];
+            let approved = ExecItem::new(ExecKind::PluginTool, "p/run", &words.join(" "), &root.to_string_lossy(), &parts);
+            let now = plugin_item(&dir, &stdio_plugin(&root, words[0], &words[1..]), "run").expect("item");
+            assert_eq!(now.fingerprint, approved.fingerprint, "{words:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T10: 실제로 실행되는 플러그인 파일의 내용이 바뀌면 다시 승인받는다 — 원문 낱말이 그 파일을 가리키지 않아도.
+    #[test]
+    fn a_plugin_file_found_by_resolving_is_part_of_the_approval() {
+        let dir = ws("pluginfiles");
+        let bin = dir.join("plug").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let print = |command: &str, args: &[&str]| {
+            plugin_item(&dir, &stdio_plugin(&dir.join("plug"), command, args), "run").expect("item").fingerprint
+        };
+        let mut cases = vec![("run.js", "node", vec!["${CLAUDE_PLUGIN_ROOT}/bin/run.js"]), ("run.js", "node", vec!["bin/run.js"])];
+        if cfg!(windows) {
+            cases.push(("server.cmd", "./bin/server", vec![]));
+        }
+        for (file, command, args) in cases {
+            std::fs::write(bin.join(file), "one").unwrap();
+            let before = print(command, &args);
+            assert_eq!(print(command, &args), before);
+            std::fs::write(bin.join(file), "two").unwrap();
+            assert_ne!(print(command, &args), before, "{command} {args:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

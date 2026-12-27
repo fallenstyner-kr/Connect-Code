@@ -989,6 +989,7 @@ impl Settings {
         if let Some(k) = from_file.0 {
             s.api_key = Some(k);
         }
+        // 앱이 첫 실행 때 기본 주소를 config.json 에 스스로 적으므로, 기본 주소와 같은 파일 값은 '지정 안 함'으로 보고 `.env` 를 따른다.
         if from_file.1 != default_url {
             s.base_url = from_file.1;
         }
@@ -1993,6 +1994,25 @@ mod tests {
         assert!((s.temperature - 0.77).abs() < 1e-9, "파일에 없는 키는 환경변수가 채운다");
     }
 
+    /// config.json 의 baseUrl 이 기본 주소와 똑같으면 `.env`·환경변수가 이기고, 다르면 파일이 이긴다
+    /// (앱이 기본 주소를 파일에 스스로 적기 때문 — 아니면 `.env` 에 적은 주소가 늘 무시된다).
+    #[test]
+    fn t3_env_base_url_wins_only_over_the_default_written_by_the_app() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-t3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("config.json");
+        assert!(Settings::ensure_installed(&path), "the app writes the default address itself");
+        std::env::set_var("CONNECT_BASE_URL", "http://127.0.0.1:9/v1");
+        let installed = Settings::load_silent(&Some(path.clone()));
+        std::fs::write(&path, r#"{ "baseUrl": "http://127.0.0.1:7/v1" }"#).expect("write");
+        let chosen = Settings::load_silent(&Some(path.clone()));
+        std::env::remove_var("CONNECT_BASE_URL");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(installed.expect("load").base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(chosen.expect("load").base_url, "http://127.0.0.1:7/v1");
+    }
+
     /// U-3: 스네이크 케이스 최상위 키(`base_url` 등)도 카멜 케이스와 같이 읽힌다.
     #[test]
     fn snake_case_top_level_keys_are_read() {
@@ -2340,6 +2360,8 @@ mod tests {
 
     #[test]
     fn vscode_full_settings_export_loads_all_sections_and_mcp() {
+        // 파일의 baseUrl 이 기본 주소라 다른 시험이 넣은 CONNECT_BASE_URL 이 이긴다 — 겹치지 않게 잠근다.
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("connect-vsc-export-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("connect-code-settings.json");

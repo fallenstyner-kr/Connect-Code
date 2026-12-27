@@ -1361,13 +1361,12 @@ pub fn image_generate_with(
 /// 도구 실행 — `docx_create` · `docx_read` · `pdf_create` · `pdf_read` ·
 /// `image_create` · `image_read` · `image_generate`.
 ///
-/// `fetcher` 는 이미지 생성의 네트워크 주입점 (원본 `fetcher` 옵션과 같은 자리) —
-/// 없으면 이 빌드의 기본 fetcher(SafeFetch 경로) 로 나간다.
+/// `image_generate` 는 지원하지 않는다고 답한다 — 도구 목록에 없고 만든 이미지를 파일로 저장하지도 않는다 (AG-04).
 pub fn run_tool(
     name: &str,
     input: &Value,
     cwd: &Path,
-    fetcher: Option<&crate::integrations::IntegrationFetcher>,
+    _fetcher: Option<&crate::integrations::IntegrationFetcher>,
 ) -> CoworkResult {
     let path = input["path"].as_str().unwrap_or("").trim();
     // A-04: an empty path used to fall back to `<cwd>/out` and silently create/read a stray file.
@@ -1415,13 +1414,10 @@ pub fn run_tool(
             image_create(&p, w, h, rgb)
         }
         "image_read" => image_read(&p),
-        "image_generate" => {
-            let prompt = input["prompt"].as_str().unwrap_or("");
-            let model = input["model"].as_str().unwrap_or("dall-e-3");
-            let size = input["size"].as_str();
-            let n = input["n"].as_u64().unwrap_or(1) as u32;
-            image_generate_with(prompt, model, size, n, fetcher, None)
-        }
+        "image_generate" => CoworkResult::err(crate::i18n::tr(
+            "IMAGE_CAPABILITY_NOT_SUPPORTED: 이미지 생성(image_generate)은 지원하지 않습니다.",
+            "IMAGE_CAPABILITY_NOT_SUPPORTED: image generation (image_generate) is not supported.",
+        )),
         other => CoworkResult::err(format!("unknown cowork tool: {other}")),
     }
 }
@@ -1987,10 +1983,11 @@ mod tests {
         let calls = Calls::default();
         let fetcher: crate::integrations::IntegrationFetcher =
             RecordingFetcher::new(&calls, 200, r#"{"data":[{"b64_json":"AAA="}]}"#);
+        // AG-04: 만든 이미지를 저장하지 못하는 도구는 지원하지 않는다고 답하고 요청도 내보내지 않는다.
         let r = run_tool("image_generate", &input, &d, Some(&fetcher));
-        assert!(r.ok, "{}", r.message);
-        assert_eq!(r.value["model"], "dall-e-2");
-        assert_eq!(r.value["prompt"], "a bird");
+        assert!(!r.ok);
+        assert!(r.message.contains("IMAGE_CAPABILITY_NOT_SUPPORTED"), "{}", r.message);
+        assert!(calls.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "요청이 나가면 안 된다");
         let _ = std::fs::remove_dir_all(&d);
     }
 

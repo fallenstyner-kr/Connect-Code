@@ -1176,7 +1176,9 @@ pub async fn preflight_gate_async(
     };
 
     let bounds = lookup_known_window_bounds(registry, key, now_ms, None, false);
-    let mut resolved = crate::p9_runtime::resolve_window(default_window, bounds.learned_max_tokens, None);
+    // 설정·서버 창이 학습한 창보다 작으면 그쪽을 따른다 — 학습값이 낡았으면 창을 넘겨 보낸다(CTX-04).
+    let learned = bounds.learned_max_tokens.filter(|&l| !opts.window_configured || l <= default_window);
+    let mut resolved = crate::p9_runtime::resolve_window(default_window, learned, None);
     if resolved.source == "default" && opts.window_configured {
         resolved.source = if opts.window_from_server {
             "server"
@@ -1449,6 +1451,9 @@ pub async fn preflight_gate_async(
 const CLEARED_NOTE: &str = "Old tool result content cleared";
 /// 이보다 짧은 결과는 비워도 줄지 않는다.
 const CLEAR_MIN_CHARS: usize = 600;
+/// 게이트 봉투를 비울 때 남기는 앞 · 뒤 미리 보기 길이(문자).
+const CLEARED_HEAD_CHARS: usize = 200;
+const CLEARED_TAIL_CHARS: usize = 800;
 
 /// 마지막 어시스턴트 응답 뒤로 `gap_minutes` 이상 지났는가 — 서버 캐시가 이미 사라졌을 시간.
 /// 시각을 모르거나(0) 간격이 0 이면 발동하지 않는다.
@@ -1489,16 +1494,25 @@ pub fn time_based_microcompact(
             .cloned()
             .unwrap_or_else(|| ("tool".to_string(), None));
         // 이미 게이트된 봉투면 그 보관분을 가리킨다 — 원본이 거기 있다.
-        let kept = serde_json::from_str::<Value>(content)
-            .ok()
-            .and_then(|v| v["artifactId"].as_str().map(str::to_string));
+        let envelope = serde_json::from_str::<Value>(content).ok().filter(|v| v["artifactId"].is_string());
+        let kept = envelope.as_ref().and_then(|v| v["artifactId"].as_str().map(str::to_string));
         let Some(id) = kept.or_else(|| save(&name, content)) else { continue };
-        history[i]["content"] = json!(json!({
+        let mut stub = json!({
             "cleared": true,
             "artifactId": id,
             "note": format!("{CLEARED_NOTE} after a long pause. Restore it with context_restore(artifactId=\"{id}\") if needed."),
-        })
-        .to_string());
+        });
+        // T5: 봉투의 보관 파일은 그새 정리돼 없을 수 있고 여기서는 확인할 수 없다 — 짧은 미리 보기를 남긴다.
+        if let Some(v) = &envelope {
+            if let Some(head) = v["head"].as_str() {
+                stub["head"] = json!(head.chars().take(CLEARED_HEAD_CHARS).collect::<String>());
+            }
+            if let Some(tail) = v["tail"].as_str() {
+                let skip = tail.chars().count().saturating_sub(CLEARED_TAIL_CHARS);
+                stub["tail"] = json!(tail.chars().skip(skip).collect::<String>());
+            }
+        }
+        history[i]["content"] = json!(stub.to_string());
         changed = true;
         if name == "read_file" {
             evicted.extend(path);
@@ -1637,13 +1651,20 @@ pub fn build_post_compact_file_restore_text(
         if file_cap_tokens < 32 {
             break;
         }
-        let max_chars = (file_cap_tokens.saturating_mul(4)) as usize;
-        let snippet = if decoded.text.chars().count() > max_chars {
-            let cut: String = decoded.text.chars().take(max_chars).collect();
-            format!("{cut}\n…(post-compact file restore truncated)")
-        } else {
-            decoded.text
-        };
+        let mut max_chars = (file_cap_tokens.saturating_mul(4)) as usize;
+        let mut snippet: String = decoded.text.chars().take(max_chars).collect();
+        // 4글자=1토큰은 영문에만 맞다 — 한글 등은 추정 토큰이 예산에 들 때까지 더 줄인다(CTX-08).
+        loop {
+            let tok = estimate_tokens(&snippet);
+            if tok <= file_cap_tokens {
+                break;
+            }
+            max_chars = ((max_chars as u64).saturating_mul(file_cap_tokens) / tok) as usize;
+            snippet = snippet.chars().take(max_chars).collect();
+        }
+        if snippet.len() < decoded.text.len() {
+            snippet.push_str("\n…(post-compact file restore truncated)");
+        }
         let tok = estimate_tokens(&snippet);
         used_tokens = used_tokens.saturating_add(tok);
         sections.push(format!("### File: {rel}\n```\n{snippet}\n```"));
@@ -2144,6 +2165,30 @@ mod tests {
         assert_eq!(g.verdict, "send");
         assert_eq!(g.window_source, "default");
         assert!(!g.compacted);
+    }
+
+    /// CTX-04: 설정·서버 창보다 큰 학습 창은 쓰지 않는다(작은 학습 창은 그대로 이긴다).
+    #[test]
+    fn a_learned_window_larger_than_the_configured_one_is_ignored() {
+        let c = ContextCompactor::new(CompactConfig::default());
+        let mut reg = crate::p11_runtime::ContextWindowRegistry::new();
+        assert!(reg.observe(&key(), 200_000, 10));
+        let opts = PreflightOptions { window_configured: true, ..Default::default() };
+        let mut h = big_history(2);
+        let g = preflight_gate_with_options(&c, &mut h, &mut reg, &key(), 20, 8_192, 2_048, &opts);
+        assert_eq!(g.window, 8_192);
+    }
+
+    /// CTX-08: 파일 복원은 글자 수가 아니라 추정 토큰으로 자른다.
+    #[test]
+    fn restored_korean_files_stay_inside_the_token_budget() {
+        let dir = std::env::temp_dir().join(format!("connect-compact-ko-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ko.txt"), "가나다라".repeat(1_000)).unwrap();
+        let text = build_post_compact_file_restore_text(&dir, &["ko.txt".to_string()], 200, 1_000).unwrap();
+        assert!(estimate_tokens(&text) <= 300, "{}", estimate_tokens(&text));
+        assert!(text.contains("truncated"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3300,6 +3345,26 @@ mod tests {
         let mut history = vec![json!({ "role": "tool", "tool_call_id": "a", "content": "x".repeat(2_000) })];
         assert!(!time_based_microcompact(&mut history, 0, &mut |_, _| None).0);
         assert_eq!(history[0]["content"].as_str().unwrap().len(), 2_000);
+    }
+
+    /// T5: 이미 게이트된 봉투를 비울 때 짧은 미리 보기를 남긴다 — 보관 파일이 정리돼 없어졌으면 이것만 남는다.
+    #[test]
+    fn t5_a_cleared_envelope_keeps_a_short_preview() {
+        let envelope = json!({
+            "truncated": true,
+            "artifactId": "art-bash-gone",
+            "head": format!("HEAD-{}", "h".repeat(5_000)),
+            "tail": format!("{}-TAIL", "t".repeat(20_000)),
+        })
+        .to_string();
+        let mut history = vec![json!({ "role": "tool", "tool_call_id": "a", "content": envelope })];
+        let (changed, _) = time_based_microcompact(&mut history, 0, &mut |_, _| panic!("이미 보관한 것은 다시 보관하지 않는다"));
+        assert!(changed);
+        let cleared = history[0]["content"].as_str().unwrap();
+        assert!(cleared.contains("art-bash-gone"), "{cleared}");
+        assert!(cleared.contains("HEAD-") && cleared.contains("-TAIL"), "{cleared}");
+        assert!(cleared.len() < 2_000, "{}", cleared.len());
+        assert!(!time_based_microcompact(&mut history, 0, &mut |_, _| None).0, "한 번만 비운다");
     }
 
     #[test]

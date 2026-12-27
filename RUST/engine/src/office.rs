@@ -840,11 +840,16 @@ fn find_slides(pres: &str, rels: &str) -> Vec<String> {
 /// `ppt/_rels/presentation.xml.rels` 의 `Target` → ZIP 안 경로 (Q-07). 상대(`slides/slide1.xml` · `./slides/…` · `../ppt/…`)와
 /// 절대(`/ppt/slides/slide1.xml`) 표기를 모두 푼다 — 예전엔 절대 표기가 `ppt/ppt/…` 로 깨져 모든 슬라이드가 빈 글이었다.
 fn resolve_ppt_rel_target(target: &str) -> String {
+    resolve_rel_target("ppt", target)
+}
+
+/// 관계의 `Target` → ZIP 안 경로. `folder` 는 그 관계를 가진 파트가 있는 폴더.
+fn resolve_rel_target(folder: &str, target: &str) -> String {
     let normalized = target.replace('\\', "/");
     if let Some(abs) = normalized.strip_prefix('/') {
         return abs.to_string();
     }
-    let mut parts: Vec<&str> = vec!["ppt"];
+    let mut parts: Vec<&str> = folder.split('/').collect();
     for seg in normalized.split('/') {
         match seg {
             "" | "." => {}
@@ -911,9 +916,8 @@ pub fn ppt_read_text(path: &Path, slide: Option<usize>) -> OfficeResult {
         let xml = entries.get(slide_path).map(|s| s.as_str()).unwrap_or("");
         let text = extract_slide_text(xml);
         // speaker notes.
-        let notes_path = format!("ppt/notesSlides/notesSlide{}.xml", num);
-        let notes = entries
-            .get(&notes_path)
+        let notes = notes_part(&entries, slide_path)
+            .and_then(|part| entries.get(&part))
             .map(|s| extract_slide_text(s))
             .unwrap_or_default();
         out.push(json!({
@@ -926,6 +930,16 @@ pub fn ppt_read_text(path: &Path, slide: Option<usize>) -> OfficeResult {
         "path": path.to_string_lossy().to_string(),
         "slides": out,
     }))
+}
+
+/// TOOL-07: 슬라이드의 노트 파트 — 노트 파일 번호는 슬라이드 번호와 무관하므로 슬라이드의 rels 를 따라간다.
+fn notes_part(entries: &HashMap<String, String>, slide_path: &str) -> Option<String> {
+    let (folder, file) = slide_path.rsplit_once('/')?;
+    let rels = entries.get(&format!("{folder}/_rels/{file}.rels"))?;
+    crate::xlsx::relationships(rels)
+        .into_iter()
+        .find(|(_, kind, _)| kind.ends_with("/notesSlide"))
+        .map(|(_, _, target)| resolve_rel_target(folder, &target))
 }
 
 /// `ppt_create` 의 슬라이드 필드 — 도구 스키마(`tools.rs`)와 같은 목록.
@@ -1402,6 +1416,33 @@ mod tests {
         assert_eq!(xml.matches("<a:tc>").count(), 9, "every row is padded to the same width");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&abs);
+    }
+
+    /// TOOL-07: 노트 파일 번호는 슬라이드 번호가 아니다 — 슬라이드의 rels 가 가리키는 노트를 읽는다.
+    #[test]
+    fn tool07_speaker_notes_follow_the_slide_relationship() {
+        let path = tmp("tool07.pptx");
+        let _ = std::fs::remove_file(&path);
+        let r = ppt_create(&path, &json!([{ "title": "one" }, { "title": "two" }, { "title": "three" }]));
+        assert!(r.ok, "{}", r.message);
+        let mut entries = read_zip(&path).unwrap();
+        entries.insert(
+            "ppt/notesSlides/notesSlide1.xml".into(),
+            "<p:notes><a:p><a:r><a:t>third slide note</a:t></a:r></a:p></p:notes>".into(),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide3.xml.rels".into(),
+            "<Relationships><Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/></Relationships>".into(),
+        );
+        let noted = tmp("tool07-notes.pptx");
+        let _ = std::fs::remove_file(&noted);
+        write_zip(&noted, &entries).unwrap();
+        let read = ppt_read_text(&noted, None);
+        assert!(read.ok, "{}", read.message);
+        let notes: Vec<&str> = read.value["slides"].as_array().unwrap().iter().map(|s| s["notes"].as_str().unwrap()).collect();
+        assert_eq!(notes, ["", "", "third slide note"]);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&noted);
     }
 
     #[test]

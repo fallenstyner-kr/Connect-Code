@@ -117,7 +117,8 @@ pub struct Binding {
     pub display: Display,
     /// 이 기록이 시작하는 단계(0부터). 재승인(`NeedsApproval`) 뒤에는 그 단계다.
     pub from: usize,
-    /// `from` 이후 첫 화면을 바꾸는 단계(click·double·right·open). 그 뒤 단계의 대상은 재일치에서 뺀다.
+    /// `from` 이후 첫 화면을 바꾸는 단계(click·double·right·open, 다시 승인받는 자리 있는 scroll). 그 뒤 단계의
+    /// 대상은 재일치에서 뺀다.
     pub first_change: Option<usize>,
     /// 키 단계가 클릭보다 앞서는 묶음에서만 기록한다(그렇지 않으면 클릭 뒤 앞 창을 쓴다).
     pub foreground: Option<WindowRef>,
@@ -149,6 +150,11 @@ pub fn bind_from(batch: &Batch, driver: &dyn DesktopDriver, from: usize) -> Resu
         (Some(_), None) => true,
         _ => false,
     };
+    // 자리를 정한 scroll 에서 다시 승인받는 기록(`from > 0`)은 그 휠이 화면을 옮긴다 — 뒤의 클릭까지 휠 전의 화면에
+    // 고정하면 승인해도 `target-changed` 로만 끝난다. 고정은 그 휠까지이고, 뒤 단계는 새 화면을 다시 승인받는다.
+    // 뒤에 화면을 바꾸는 단계가 없으면 더 물을 것이 없으니 그대로 둔다.
+    let rescrolls = from > 0 && steps.get(from).is_some_and(|s| s.action == Action::Scroll && s.at.is_some());
+    let first_change = first_change.map(|first| if rescrolls { from } else { first });
     let cursor = driver.cursor()?;
 
     let (mut foreground, mut focus, mut field) = (None, None, None);

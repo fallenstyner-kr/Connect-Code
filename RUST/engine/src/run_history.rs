@@ -17,6 +17,9 @@ pub const LAST_RUN_FILE: &str = "last-run.json";
 /// plan/11 N-6: 이력 파일이 보관하는 최대 실행 수. 매 호출이 파일 전체를 다시 쓰므로 상한이 없으면 쓰기 시간이
 /// 이력 길이에 비례해 늘어난다. 넘치면 가장 오래된 것부터 버린다(이 프로세스의 진행 중 실행은 항상 뒤쪽에 있다).
 pub const MAX_HISTORY_RECORDS: usize = 2000;
+/// 도구 목록(`kind: "tool"`)을 남기는 최근 실행 수. 한 실행에 100개 × 300자까지라 모든 실행에 두면 이력이 수백 MB 가 되고,
+/// 쓸 때마다 전체를 다시 쓴다. 더 오래된 실행은 요청·결과만 남는다.
+pub const MAX_RUNS_WITH_TOOLS: usize = 20;
 
 /// 한 실행의 타임라인 항목.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -130,17 +133,15 @@ impl RunHistory {
         self.upsert(rec);
     }
 
-    /// 타임라인 항목 — 도구 호출 · 이벤트 (SEC-H01: 기록 시점 마스킹).
-    pub fn timeline(&mut self, run_id: &str, kind: &str, text: &str, turn: u32) {
-        if let Some(r) = self.records.iter().find(|r| r.run_id == run_id) {
-            let mut r = r.clone();
-            r.timeline.push(RunTimelineEntry {
-                kind: kind.to_string(),
-                text: crate::exec_log::redact_secrets(text),
+    /// 도구 기록 `(글, 턴)` 을 더한다 (SEC-H01: 기록 시점 마스킹). 저장은 이어지는 `finish` 가 한다 —
+    /// 호출마다 이력 파일 전체를 다시 쓰지 않는다.
+    pub fn add_tools(&mut self, run_id: &str, tools: Vec<(String, u32)>) {
+        if let Some(r) = self.records.iter_mut().find(|r| r.run_id == run_id) {
+            r.timeline.extend(tools.into_iter().map(|(text, turn)| RunTimelineEntry {
+                kind: "tool".to_string(),
+                text: crate::exec_log::redact_secrets(&text),
                 turn,
-            });
-            r.iterations = turn;
-            self.upsert(r);
+            }));
         }
     }
 
@@ -249,6 +250,7 @@ impl RunHistory {
             let excess = merged.len() - MAX_HISTORY_RECORDS;
             merged.drain(..excess);
         }
+        keep_recent_tools(&mut merged);
         let raw: String = merged
             .iter()
             .filter_map(|r| serde_json::to_string(r).ok())
@@ -275,6 +277,20 @@ impl RunHistory {
         let mut mine = self.records.iter().rev().filter(|r| workspace_key(&r.workspace) == workspace).peekable();
         mine.next_if(|r| r.stop_reason.is_empty());
         mine.next()
+    }
+}
+
+/// 시작 시각이 최근인 `MAX_RUNS_WITH_TOOLS` 개 실행에만 도구 목록을 남긴다(파일의 순서는 시각 순이 아니다).
+fn keep_recent_tools(records: &mut [RunRecord]) {
+    let mut with_tools: Vec<(u64, usize)> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.timeline.iter().any(|e| e.kind == "tool"))
+        .map(|(i, r)| (r.started.parse().unwrap_or(0), i))
+        .collect();
+    with_tools.sort_unstable_by(|a, b| b.cmp(a));
+    for &(_, i) in with_tools.iter().skip(MAX_RUNS_WITH_TOOLS) {
+        records[i].timeline.retain(|e| e.kind != "tool");
     }
 }
 
@@ -316,10 +332,11 @@ pub fn run_tool(input: &Value, workspace: &Path) -> (bool, Value, String) {
         .unwrap_or(30) as usize;
     match history.lookup(run_id) {
         Some(r) => {
+            // 상한을 넘으면 뒤쪽(최근 도구 · run-end)을 남긴다.
             let timeline: Vec<Value> = r
                 .timeline
                 .iter()
-                .take(max)
+                .skip(r.timeline.len().saturating_sub(max))
                 .map(|e| json!({ "kind": e.kind, "text": crate::exec_log::redact_secrets(&e.text), "turn": e.turn }))
                 .collect();
             (
@@ -380,6 +397,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// L9: 도구 목록은 최근 실행에만 남는다 — 요청·결과는 그대로이고 예전 기록도 읽힌다.
+    #[test]
+    fn only_recent_runs_keep_their_tool_list() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-runhist-tools-{}", uuid::Uuid::new_v4()));
+        let logs = dir.join(crate::exec_log::LOGS_DIR_NAME);
+        std::fs::create_dir_all(&logs).unwrap();
+        // 파일에서 뒤에 있는 것일수록 오래된 실행 — 순서가 아니라 시작 시각으로 고른다.
+        let seeded: String = (0..MAX_RUNS_WITH_TOOLS + 5)
+            .map(|i| {
+                json!({ "run_id": format!("old-{i}"), "request": "r", "stop_reason": "completed", "started": (1000 - i).to_string(),
+                    "timeline": [{ "kind": "run-start", "text": "r" }, { "kind": "tool", "text": "bash ok", "turn": 1 }] })
+                .to_string()
+                    + "\n"
+            })
+            .collect();
+        std::fs::write(logs.join(HISTORY_FILE), seeded).unwrap();
+        let mut h = RunHistory::load(&dir);
+        h.start("run-new", "do X");
+        h.add_tools("run-new", vec![("read_file ok".into(), 1)]);
+        h.finish("run-new", "completed", "done", 1);
+        let saved = RunHistory::load(&dir);
+        let tools = |id: &str| saved.lookup(id).unwrap().timeline.iter().filter(|e| e.kind == "tool").count();
+        assert_eq!(saved.records.len(), MAX_RUNS_WITH_TOOLS + 6);
+        assert_eq!(saved.records.iter().filter(|r| r.timeline.iter().any(|e| e.kind == "tool")).count(), MAX_RUNS_WITH_TOOLS);
+        assert_eq!((tools("run-new"), tools("old-0"), tools(&format!("old-{}", MAX_RUNS_WITH_TOOLS + 4))), (1, 1, 0));
+        assert_eq!(saved.lookup(&format!("old-{}", MAX_RUNS_WITH_TOOLS + 4)).unwrap().timeline.len(), 1, "run-start 는 남는다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn record_and_lookup() {
         let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -387,7 +434,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let mut h = RunHistory::new(&dir);
         h.start("run-1", "do X");
-        h.timeline("run-1", "tool", "bash", 1);
+        h.add_tools("run-1", vec![("bash ok".into(), 1)]);
         h.finish("run-1", "completed", "done", 1);
         let r = h.lookup("run-1").unwrap();
         assert_eq!(r.stop_reason, "completed");

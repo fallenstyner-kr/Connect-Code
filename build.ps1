@@ -67,6 +67,33 @@ function Run-Cargo {
     } finally { Pop-Location }
 }
 
+# 스테이징 폴더만 지운다 — temp\ 에는 다른 작업물이 있을 수 있어 비었을 때만 지운다.
+function Remove-Stage([string]$stageDir) {
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    $tempRoot = Split-Path $stageDir -Parent
+    if ((Test-Path -LiteralPath $tempRoot) -and (@(Get-ChildItem -LiteralPath $tempRoot -Force).Count -eq 0)) {
+        Remove-Item -LiteralPath $tempRoot -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# VSIX 를 묶는 도구의 경로. 없으면 빌드한다 — 건너뛰면 VSIX 없이 성공으로 끝난다.
+function Get-Vsixpack {
+    $built = Join-Path $rust "target\$Configuration\connect-vsixpack.exe"
+    foreach ($candidate in @((Join-Path $dist 'connect-vsixpack.exe'), $built)) {
+        if (Test-Path $candidate) { return $candidate }
+    }
+    Push-Location $rust
+    try {
+        $flags = @('build', '-p', 'connect-vsixpack')
+        if ($Configuration -eq 'Release') { $flags += '--release' }
+        Write-Host "cargo $($flags -join ' ')"
+        & cargo @flags | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "vsixpack 빌드 실패 ($LASTEXITCODE)" }
+    } finally { Pop-Location }
+    if (-not (Test-Path $built)) { throw "vsixpack 를 찾을 수 없습니다: $built" }
+    return $built
+}
+
 function Run-VsCode {
     $vscRoot = Join-Path $rust 'wrapper\vscode'
     Push-Location $vscRoot
@@ -74,68 +101,63 @@ function Run-VsCode {
         Write-Host 'node scripts\build-vsix-win.mjs --skip-package'
         & node scripts\build-vsix-win.mjs --skip-package
         if ($LASTEXITCODE -ne 0) { throw "vscode 컴파일 실패 ($LASTEXITCODE)" }
-        $vsixpack = Join-Path $dist 'connect-vsixpack.exe'
-        if (-not (Test-Path $vsixpack)) {
-            $vsixpack = Join-Path $rust "target\$Configuration\connect-vsixpack.exe"
-        }
-        if (Test-Path $vsixpack) {
-            $pkg = Get-Content (Join-Path $vscRoot 'package.json') -Raw | ConvertFrom-Json
-            $ver = $pkg.version
-            $stageDir = Join-Path $PSScriptRoot 'temp\vsix-stage'
-            Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-            New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-            try {
-                foreach ($item in @('package.json','package.nls.json','package.nls.ko.json','out','assets','media','scripts')) {
-                    $srcItem = Join-Path $vscRoot $item
-                    if (Test-Path $srcItem) {
-                        Copy-Item -Path $srcItem -Destination (Join-Path $stageDir $item) -Recurse -Force
-                    }
+        $vsixpack = Get-Vsixpack
+        $pkg = Get-Content (Join-Path $vscRoot 'package.json') -Raw | ConvertFrom-Json
+        $ver = $pkg.version
+        $stageDir = Join-Path $PSScriptRoot 'temp\vsix-stage'
+        Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+        try {
+            foreach ($item in @('package.json','package.nls.json','package.nls.ko.json','out','assets','media','scripts')) {
+                $srcItem = Join-Path $vscRoot $item
+                if (Test-Path $srcItem) {
+                    Copy-Item -Path $srcItem -Destination (Join-Path $stageDir $item) -Recurse -Force
                 }
-                foreach ($dep in @('undici','parse5')) {
-                    $depSrc = Join-Path $vscRoot "node_modules\$dep"
-                    if (Test-Path $depSrc) {
-                        $depDst = Join-Path $stageDir "node_modules\$dep"
-                        New-Item -ItemType Directory -Path (Split-Path $depDst -Parent) -Force | Out-Null
-                        Copy-Item -Path $depSrc -Destination $depDst -Recurse -Force
-                    }
-                }
-                foreach ($resRel in @('resources\icons','resources\mcp\node\context-store')) {
-                    $resSrc = Join-Path $vscRoot $resRel
-                    if (Test-Path $resSrc) {
-                        $resDst = Join-Path $stageDir $resRel
-                        New-Item -ItemType Directory -Path (Split-Path $resDst -Parent) -Force | Out-Null
-                        Copy-Item -Path $resSrc -Destination $resDst -Recurse -Force
-                    }
-                }
-                # 확장 소개 페이지는 사용자용 안내(wrapper/vscode/README.md)를 쓴다 — 개발자용 RUST/README.md 가 아니다 (35차 BUG-027).
-                # Windows 에서 확장은 데스크톱 호스트(브리지)를 쓴다 — 실행 파일 두 개를 함께 싣는다.
-                Push-Location $rust
-                try {
-                    & cargo build --release -p connect-desktop -p connect-engine
-                    if ($LASTEXITCODE -ne 0) { throw "브리지용 cargo 빌드 실패 ($LASTEXITCODE)" }
-                } finally { Pop-Location }
-                $binDst = Join-Path $stageDir 'bin'
-                New-Item -ItemType Directory -Path $binDst -Force | Out-Null
-                foreach ($exe in @('connect-desktop.exe','connect-engine.exe')) {
-                    Copy-Item -Path (Join-Path $rust "target\release\$exe") -Destination $binDst -Force -ErrorAction Stop
-                }
-                $readmeSrc = Join-Path $vscRoot 'README.md'
-                if (Test-Path $readmeSrc) {
-                    Copy-Item -Path $readmeSrc -Destination (Join-Path $stageDir 'readme.md') -Force
-                }
-                $licenseSrc = Join-Path $vscRoot 'resources\mcp\node\context-store\LICENSE.txt'
-                if (Test-Path $licenseSrc) {
-                    Copy-Item -Path $licenseSrc -Destination (Join-Path $stageDir 'LICENSE.txt') -Force
-                }
-                $vsixOut = Join-Path $dist "connect-code-$ver.vsix"
-                & $vsixpack --stage $stageDir --out $vsixOut
-                if ($LASTEXITCODE -ne 0) { throw "vsixpack 실패 ($LASTEXITCODE)" }
-                $vf = Get-Item $vsixOut
-                Write-Host "dist\$($vf.Name) <- $([math]::Round($vf.Length / 1KB, 1)) KB"
-                Remove-StaleVersioned 'connect-code-*.vsix' $vf.Name
-            } finally {
-                Remove-Item (Join-Path $PSScriptRoot 'temp') -Recurse -Force -ErrorAction SilentlyContinue
             }
+            foreach ($dep in @('undici','parse5')) {
+                $depSrc = Join-Path $vscRoot "node_modules\$dep"
+                if (Test-Path $depSrc) {
+                    $depDst = Join-Path $stageDir "node_modules\$dep"
+                    New-Item -ItemType Directory -Path (Split-Path $depDst -Parent) -Force | Out-Null
+                    Copy-Item -Path $depSrc -Destination $depDst -Recurse -Force
+                }
+            }
+            foreach ($resRel in @('resources\icons','resources\mcp\node\context-store')) {
+                $resSrc = Join-Path $vscRoot $resRel
+                if (Test-Path $resSrc) {
+                    $resDst = Join-Path $stageDir $resRel
+                    New-Item -ItemType Directory -Path (Split-Path $resDst -Parent) -Force | Out-Null
+                    Copy-Item -Path $resSrc -Destination $resDst -Recurse -Force
+                }
+            }
+            # 확장 소개 페이지는 사용자용 안내(wrapper/vscode/README.md)를 쓴다 — 개발자용 RUST/README.md 가 아니다 (35차 BUG-027).
+            # Windows 에서 확장은 데스크톱 호스트(브리지)를 쓴다 — 실행 파일 두 개를 함께 싣는다.
+            Push-Location $rust
+            try {
+                & cargo build --release -p connect-desktop -p connect-engine
+                if ($LASTEXITCODE -ne 0) { throw "브리지용 cargo 빌드 실패 ($LASTEXITCODE)" }
+            } finally { Pop-Location }
+            $binDst = Join-Path $stageDir 'bin'
+            New-Item -ItemType Directory -Path $binDst -Force | Out-Null
+            foreach ($exe in @('connect-desktop.exe','connect-engine.exe')) {
+                Copy-Item -Path (Join-Path $rust "target\release\$exe") -Destination $binDst -Force -ErrorAction Stop
+            }
+            $readmeSrc = Join-Path $vscRoot 'README.md'
+            if (Test-Path $readmeSrc) {
+                Copy-Item -Path $readmeSrc -Destination (Join-Path $stageDir 'readme.md') -Force
+            }
+            $licenseSrc = Join-Path $vscRoot 'resources\mcp\node\context-store\LICENSE.txt'
+            if (Test-Path $licenseSrc) {
+                Copy-Item -Path $licenseSrc -Destination (Join-Path $stageDir 'LICENSE.txt') -Force
+            }
+            $vsixOut = Join-Path $dist "connect-code-$ver.vsix"
+            & $vsixpack --stage $stageDir --out $vsixOut
+            if ($LASTEXITCODE -ne 0) { throw "vsixpack 실패 ($LASTEXITCODE)" }
+            $vf = Get-Item $vsixOut
+            Write-Host "dist\$($vf.Name) <- $([math]::Round($vf.Length / 1KB, 1)) KB"
+            Remove-StaleVersioned 'connect-code-*.vsix' $vf.Name
+        } finally {
+            Remove-Stage $stageDir
         }
     } finally { Pop-Location }
 }
@@ -170,16 +192,15 @@ function Run-Installer {
     $stub = Join-Path $rust "target\$Configuration\connect-installer.exe"
     $desktopExe = Join-Path $rust "target\$Configuration\connect-desktop.exe"
     $engineExe = Join-Path $rust "target\$Configuration\connect-engine.exe"
-    if (-not (Test-Path $stub) -or -not (Test-Path $desktopExe) -or -not (Test-Path $engineExe)) {
-        Run-Cargo
-    }
+    # exe 가 있어도 증분 빌드한다 — 건너뛰면 옛 바이너리를 새 버전 이름으로 포장한다.
+    Run-Cargo
     $ver = Get-WorkspaceVersion
     $stageDir = Join-Path $PSScriptRoot 'temp\installer-stage'
     Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
     try {
-        Copy-Item $desktopExe -Destination $stageDir -Force
-        Copy-Item $engineExe -Destination $stageDir -Force
+        Copy-Item $desktopExe -Destination $stageDir -Force -ErrorAction Stop
+        Copy-Item $engineExe -Destination $stageDir -Force -ErrorAction Stop
         $wvSrc = Join-Path $rust 'webview'
         if (Test-Path $wvSrc) {
             Copy-Item -Path $wvSrc -Destination (Join-Path $stageDir 'webview') -Recurse -Force
@@ -192,18 +213,14 @@ function Run-Installer {
         Write-Host "dist\$($item.Name) <- $([math]::Round($item.Length / 1KB, 1)) KB"
         Remove-StaleVersioned 'ConnectCode-Desktop-Setup-*.exe' $item.Name
     } finally {
-        Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-        $tempRoot = Join-Path $PSScriptRoot 'temp'
-        if ((Test-Path $tempRoot) -and (@(Get-ChildItem $tempRoot -Force).Count -eq 0)) {
-            Remove-Item $tempRoot -Force -ErrorAction SilentlyContinue
-        }
+        Remove-Stage $stageDir
     }
 }
 
 switch ($Target) {
-    'desktop'   { Run-Cargo; Run-Installer }
+    'desktop'   { Run-Installer }
     'installer' { Run-Installer }
     'vscode'    { Run-VsCode }
     'vs2022'    { Run-Vs2022 }
-    'all'       { Run-Cargo; Run-Installer; Run-VsCode; Run-Vs2022 }
+    'all'       { Run-Installer; Run-VsCode; Run-Vs2022 }
 }

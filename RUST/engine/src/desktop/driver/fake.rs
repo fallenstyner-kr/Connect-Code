@@ -50,6 +50,13 @@ fn default_dpi() -> u32 {
     96
 }
 
+/// `at_ms` 부터 쓰는 프레임 색.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FakeTimedFrame {
+    pub at_ms: u64,
+    pub color: [u8; 3],
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct FakeFrame {
     /// [r, g, b] — 한 가지 색으로 채운다.
@@ -81,6 +88,9 @@ pub struct FakeWindow {
     /// 비밀번호 칸이 있는 창인가.
     #[serde(default)]
     pub password: bool,
+    /// 키 메시지(Tab·Enter)를 받은 뒤 포커스가 비밀번호 칸으로 옮겨 간다(SCR-01).
+    #[serde(default)]
+    pub password_after_key: bool,
     /// [x, y, w, h] — `window_at` 이 이 사각형으로 찾는다.
     #[serde(default)]
     pub rect: [i32; 4],
@@ -192,6 +202,9 @@ pub struct FakeScript {
     /// 첫 입력 뒤부터 capture 가 쓰는 프레임 (화면 변화 판정용).
     #[serde(default)]
     pub frames_after_input: Option<Vec<FakeFrame>>,
+    /// 백그라운드 캡처(`bg_capture`)의 화면이 시각에 따라 저절로 바뀐다 — 기다리는 동안의 변화.
+    #[serde(default)]
+    pub bg_frames_at: Vec<FakeTimedFrame>,
     /// `open` 뒤 앞에 올 프로그램.
     #[serde(default)]
     pub open_brings: Option<FakeOpenBrings>,
@@ -670,6 +683,8 @@ impl DesktopDriver for FakeDriver {
         let color = self.script.frames.first().map_or([128, 128, 128], |f| f.color);
         let changed = self.st().input_seen;
         let color = if changed { self.script.frames_after_input.as_ref().and_then(|f| f.first()).map_or(color, |f| f.color) } else { color };
+        let now = self.st().now;
+        let color = self.script.bg_frames_at.iter().filter(|f| f.at_ms <= now).max_by_key(|f| f.at_ms).map_or(color, |f| f.color);
         let bgra = [color[2], color[1], color[0], 255].repeat(region.width as usize * region.height as usize);
         Ok((Frame { width: region.width as u32, height: region.height as u32, bgra }, region))
     }
@@ -708,7 +723,8 @@ impl DesktopDriver for FakeDriver {
     }
 
     fn bg_typing_safe(&self, window: &WindowRef) -> bool {
-        self.script.windows.iter().any(|w| w.hwnd == window.hwnd && !w.password)
+        let key_posted = self.count(|c| matches!(c, FakeCall::Post { message, .. } if message.starts_with("Key"))) > 0;
+        self.script.windows.iter().any(|w| w.hwnd == window.hwnd && !w.password && !(w.password_after_key && key_posted))
     }
 
     fn focused_field(&self, window: &WindowRef) -> Option<FieldRef> {

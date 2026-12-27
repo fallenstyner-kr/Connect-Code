@@ -325,7 +325,12 @@ pub struct RunExecutionLog {
     workspace: String,
     started: bool,
     config: ExecutionLogConfig,
+    /// 실행 이력(`run_log_lookup`)에 옮길 도구 기록 `(글, 턴)` — 최근 것만.
+    recent_tools: std::collections::VecDeque<(String, u32)>,
 }
+
+/// 실행 이력 한 건에 남기는 도구 기록의 상한.
+pub const MAX_HISTORY_TOOL_ENTRIES: usize = 100;
 
 impl RunExecutionLog {
     /// 공유 로그 폴더(`resolve_logs_dir`)에 런 로그를 연다.
@@ -347,6 +352,7 @@ impl RunExecutionLog {
             workspace: workspace.to_string_lossy().into_owned(),
             started: false,
             config,
+            recent_tools: Default::default(),
         }
     }
 
@@ -431,6 +437,14 @@ impl RunExecutionLog {
 
     /// 도구 호출 기록 — 입력·결과는 마스킹.
     pub fn tool(&mut self, name: &str, input: &Value, ok: bool, message: &str, turn: u32) {
+        let mut text = format!("{name} {} {}", if ok { "ok" } else { "failed" }, redact_value(input));
+        if !ok {
+            text.push_str(&format!(" — {}", redact_secrets(message)));
+        }
+        if self.recent_tools.len() >= MAX_HISTORY_TOOL_ENTRIES {
+            self.recent_tools.pop_front();
+        }
+        self.recent_tools.push_back((text.chars().take(300).collect(), turn));
         self.write(json!({
             "event": "tool",
             "runId": self.run_id,
@@ -441,6 +455,11 @@ impl RunExecutionLog {
             "message": redact_secrets(message),
             "at": now_iso(),
         }));
+    }
+
+    /// 모아 둔 도구 기록을 꺼낸다.
+    pub fn take_recent_tools(&mut self) -> Vec<(String, u32)> {
+        std::mem::take(&mut self.recent_tools).into()
     }
 
     /// 일반 이벤트.

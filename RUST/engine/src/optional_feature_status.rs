@@ -61,7 +61,7 @@ fn grpc_line(settings: &Value) -> String {
     let status = crate::grpc_server::grpc_status(settings);
     match status.state {
         "disabled" => "grpc: disabled".into(),
-        "missing_dependency" => format!("grpc: enabled (missing optional dependency {})", status.dependency["name"].as_str().unwrap_or("")),
+        "missing_dependency" => "grpc: enabled, but not supported in this build (nothing is started)".into(),
         _ => format!("grpc: {} ({}:{})", status.state, status.host, status.port),
     }
 }
@@ -203,7 +203,7 @@ mod tests {
         });
         let lines = optional_feature_lines(&s);
         // 의존성 없는 빌드의 grpc 답 (원본 messageFor → missing_dependency).
-        assert_eq!(lines[0], "grpc: enabled (missing optional dependency @grpc/grpc-js)");
+        assert_eq!(lines[0], "grpc: enabled, but not supported in this build (nothing is started)");
         assert_eq!(lines[1], "otel: enabled (endpoint configured)");
         assert_eq!(lines[3], "smartRouter: enabled (2 candidates)");
         assert_eq!(lines[6], "imagePaste: enabled - Pasted images are saved in the app's data folder (not the workspace) as connect-data:attachments/…, sent to the provider as image content blocks when the active profile allows it (visionInput), and always named by path in the prompt so the model can re-read them with read_media_file.");

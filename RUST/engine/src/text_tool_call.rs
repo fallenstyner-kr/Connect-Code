@@ -144,13 +144,17 @@ fn extract_call_exprs(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// 호출마다 고유한 id — 서버가 비워 보냈거나 글에서 뽑아낸 호출용. 턴이 바뀌어도 겹치지 않아야 결과 짝이 맞는다 (CTX-06).
+pub fn new_call_id() -> String {
+    format!("tc-{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+}
+
 /// `TextToolCall` → `provider.rs::ToolCall`(id 자동 부여).
 pub fn to_tool_calls(calls: &[TextToolCall]) -> Vec<crate::provider::ToolCall> {
     calls
         .iter()
-        .enumerate()
-        .map(|(i, c)| crate::provider::ToolCall {
-            id: format!("tc-{i}"),
+        .map(|c| crate::provider::ToolCall {
+            id: new_call_id(),
             name: c.name.clone(),
             input: c.input.clone(),
         })
@@ -211,8 +215,8 @@ mod tests {
             },
         ];
         let tcs2 = to_tool_calls(&tcs);
-        assert_eq!(tcs2[0].id, "tc-0");
-        assert_eq!(tcs2[1].id, "tc-1");
+        assert!(tcs2[0].id.starts_with("tc-"));
+        assert_ne!(tcs2[0].id, tcs2[1].id);
         assert_eq!(tcs2[1].name, "b");
     }
 }

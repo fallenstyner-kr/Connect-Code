@@ -365,16 +365,22 @@ pub fn run_undo_action_with_options(
         um.rewind_last(None)
     };
     let undo_notice = um.take_undo_notice();
-    let with_notice = |msg: String| match &undo_notice {
-        Some(n) => format!("{msg} — {n}"),
-        None => msg,
+    // DT-06: 저장 실패를 버리면 화면은 성공이라 말하는데 목록은 예전 그대로였다.
+    let save_error = um.save(ws).err().map(|e| {
+        tr!("되돌리기 기록(undo.json)을 저장하지 못했습니다 — 목록이 실제 파일과 다를 수 있습니다: {e}", "Could not save the undo record (undo.json) — the list may not match the files: {e}")
+    });
+    let with_notice = |msg: String| {
+        [undo_notice.as_deref(), save_error.as_deref()]
+            .into_iter()
+            .flatten()
+            .fold(msg, |msg, extra| format!("{msg} — {extra}"))
     };
     match res {
         Ok(restored) => {
-            let _ = um.save(ws);
             let action = if redo { &tr!("다시 적용(Redo)", "Redo") } else { &tr!("되돌리기(Undo)", "Undo") };
             let mut msg = if skip && restored.is_empty() {
-                tr!("충돌 체크포인트를 건너뛰었습니다. 이전 체크포인트를 되돌리려면 Undo 를 다시 누르세요.", "Skipped the conflicting checkpoint. Press Undo again to revert the previous one.")
+                // 충돌만이 아니라 잠긴 파일도 건너뛴다 — 까닭은 엔진 안내(undo_notice)가 덧붙는다.
+                tr!("체크포인트를 건너뛰었습니다 — 파일은 지금 내용 그대로입니다. 이전 체크포인트를 되돌리려면 Undo 를 다시 누르세요.", "Skipped the checkpoint — the files keep their current content. Press Undo again to revert the previous one.")
             } else if restored.is_empty() {
                 tr!("{action} 할 파일 변경이 없습니다.", "{action}: there are no file changes.")
             } else {
@@ -389,26 +395,30 @@ pub fn run_undo_action_with_options(
                 "restored": restored,
                 "skipped": skip,
                 "backupDir": backup_dir,
+                "saveError": save_error,
                 "message": with_notice(msg),
                 "status": undo_status_view(workspace),
             })
         }
         Err(block) => {
-            let _ = um.save(ws);
             let reason = block["reason"]
                 .as_str()
                 .map(str::to_string)
             .unwrap_or_else(|| tr!("파일이 이후에 외부에서 수정되어 되돌릴 수 없습니다.", "The file was changed outside the app afterwards, so it cannot be undone."));
-            // 중단 보호 안내는 충돌이 아니다 — 강제·건너뛰기 선택지를 띄우지 않고 글로만 알린다.
+            // 중단 보호 안내는 충돌이 아니다 — 글로만 알린다. 복원 실패(TOOL-03, 잠긴 파일)는 Undo 에만 배너를 띄워
+            // "건너뛰기" 로 지나갈 수 있게 한다(화면은 강제를 보이지 않는다). Redo 의 실패는 글로만 알린다.
             let guard = block["abortedTurnGuard"].as_bool().unwrap_or(false);
+            let restore_failed = block["restoreFailed"].as_bool().unwrap_or(false);
             json!({
                 "ok": false,
                 // Y-16: 화면의 충돌 배너가 Undo 용 "건너뛰기 · 강제" 를 Redo 충돌에는 보이지 않게 어느 동작인지 싣는다.
                 "action": if redo { "redo" } else { "undo" },
-                "blocked": !guard,
+                "blocked": !guard && !(restore_failed && redo),
                 "abortedTurnGuard": guard,
+                "restoreFailed": restore_failed,
                 "checkpointId": block["checkpointId"],
                 "conflictedFiles": block["conflictedFiles"],
+                "saveError": save_error,
                 "message": with_notice(reason.to_string()),
                 "status": undo_status_view(workspace),
             })
@@ -621,6 +631,120 @@ mod tests {
         assert_eq!(blocked["blocked"], true, "{blocked}");
         assert_eq!(blocked["action"], "redo", "{blocked}");
         assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "user\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOOL-03: 잠긴 파일이라 되돌리지 못하면 아무것도 바꾸지 않고 배너로 알린다(강제는 보이지 않는다 — 화면이
+    /// `restoreFailed` 로 거른다). 잠금을 풀면 그대로 다시 되돌릴 수 있다.
+    #[test]
+    fn a_locked_file_keeps_the_checkpoint_until_it_is_unlocked() {
+        fn set_readonly(path: &Path, on: bool) {
+            let mut perm = std::fs::metadata(path).unwrap().permissions();
+            perm.set_readonly(on);
+            std::fs::set_permissions(path, perm).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("connect-undo-locked-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fpath = dir.join("a.txt");
+        std::fs::write(&fpath, "one\n").unwrap();
+        let mut um = connect_engine::undo::UndoManager::load(&dir);
+        let id = um.start_prompt();
+        um.record_before("a.txt");
+        std::fs::write(&fpath, "two\n").unwrap();
+        um.record_after("a.txt");
+        um.commit(&id);
+        um.save(&dir).unwrap();
+        let ws = dir.to_str().unwrap();
+
+        set_readonly(&fpath, true);
+        let res = run_undo_action(ws, false);
+        set_readonly(&fpath, false);
+        assert_eq!((&res["ok"], &res["blocked"], &res["restoreFailed"]), (&json!(false), &json!(true), &json!(true)), "{res}");
+        let message = res["message"].as_str().unwrap_or_default();
+        assert_eq!(message.matches("a.txt").count(), 1, "the file is named once: {res}");
+        assert_eq!(res["status"]["checkpoints"].as_array().map(Vec::len), Some(1), "{res}");
+
+        assert_eq!(run_undo_action(ws, false)["ok"], true);
+        assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "one\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A6(검토): 잠긴 파일 때문에 막힌 Undo 는 "건너뛰기" 로 지나갈 수 있고, 결과 문구가 충돌이라고 말하지 않는다.
+    /// Redo 의 실패는 글로만 알린다.
+    #[test]
+    fn rv_a6_a_locked_file_offers_a_skip_that_says_what_it_did() {
+        fn set_readonly(path: &Path, on: bool) {
+            let mut perm = std::fs::metadata(path).unwrap().permissions();
+            perm.set_readonly(on);
+            std::fs::set_permissions(path, perm).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("connect-undo-skip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fpath = dir.join("a.txt");
+        std::fs::write(&fpath, "one\n").unwrap();
+        let turn = |body: &str| {
+            let mut um = connect_engine::undo::UndoManager::load(&dir);
+            let id = um.start_prompt();
+            um.record_before("a.txt");
+            std::fs::write(&fpath, body).unwrap();
+            um.record_after("a.txt");
+            um.commit(&id);
+            um.save(&dir).unwrap();
+        };
+        let ws = dir.to_str().unwrap();
+
+        turn("two\n");
+        set_readonly(&fpath, true);
+        let blocked = run_undo_action(ws, false);
+        assert_eq!((&blocked["blocked"], &blocked["restoreFailed"], &blocked["action"]), (&json!(true), &json!(true), &json!("undo")), "{blocked}");
+        let skipped = run_undo_action_with_options(ws, false, blocked["checkpointId"].as_str(), false, true);
+        set_readonly(&fpath, false);
+        assert_eq!(skipped["ok"], true, "{skipped}");
+        let message = skipped["message"].as_str().unwrap_or_default();
+        assert!(!message.contains("충돌") && !message.contains("conflicting"), "a locked file is not a conflict: {message}");
+        assert_eq!(skipped["status"]["checkpoints"].as_array().map(Vec::len), Some(0), "{skipped}");
+
+        turn("three\n");
+        assert_eq!(run_undo_action(ws, false)["ok"], true);
+        set_readonly(&fpath, true);
+        let redo = run_undo_action(ws, true);
+        set_readonly(&fpath, false);
+        assert_eq!((&redo["ok"], &redo["blocked"]), (&json!(false), &json!(false)), "{redo}");
+        // 배너는 복원 실패에 "강제" 를 보이지 않는다.
+        assert!(include_str!("overlay_enhancements.js").contains("if (!restoreFailed) actRow.appendChild(forceB);"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DT-06: `undo.json` 을 쓰지 못하면 성공만 말하지 않고 실패를 함께 알린다.
+    #[cfg(windows)]
+    #[test]
+    fn dt06_a_failed_undo_state_save_is_reported() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("connect-undo-save-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fpath = dir.join("a.txt");
+        std::fs::write(&fpath, "one\n").unwrap();
+        let mut um = connect_engine::undo::UndoManager::load(&dir);
+        let id = um.start_prompt();
+        um.record_before("a.txt");
+        std::fs::write(&fpath, "two\n").unwrap();
+        um.record_after("a.txt");
+        um.commit(&id);
+        um.save(&dir).unwrap();
+        // 읽기만 함께 허용해 연다 — 바꿔 치우기(rename)가 실패한다.
+        const FILE_SHARE_READ: u32 = 1;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(connect_engine::storage::path(&dir, "undo.json"))
+            .unwrap();
+
+        let res = run_undo_action(dir.to_str().unwrap(), false);
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "one\n", "{res}");
+        let reason = res["saveError"].as_str().unwrap_or_default();
+        assert!(!reason.is_empty(), "{res}");
+        assert!(res["message"].as_str().unwrap_or_default().contains(reason), "{res}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

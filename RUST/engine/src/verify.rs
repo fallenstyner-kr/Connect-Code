@@ -56,6 +56,16 @@ impl CompletionVerifier {
 
     /// 검증 명령을 전부 실행한다. 하나라도 실패하면 `ok=false`.
     pub fn verify(&self, workspace: &Path) -> VerifyOutcome {
+        self.verify_cancellable(workspace, None, None)
+    }
+
+    /// `verify` + 중지. 중지 신호를 받으면 도는 명령을 끊고 남은 명령은 실행하지 않는다.
+    pub fn verify_cancellable(
+        &self,
+        workspace: &Path,
+        control_file: Option<&Path>,
+        cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> VerifyOutcome {
         if self.commands.is_empty() {
             return VerifyOutcome {
                 ran: false,
@@ -67,23 +77,18 @@ impl CompletionVerifier {
         let mut all_ok = true;
         let mut results = Vec::new();
         for cmd in &self.commands {
-            let out = run_cmd(cmd, workspace);
-            match out {
-                Ok((code, stdout, stderr)) => {
-                    if code != 0 {
-                        all_ok = false;
-                    }
-                    results.push(json!({
-                        "command": cmd,
-                        "exitCode": code,
-                        "stdout": stdout,
-                        "stderr": stderr,
-                    }));
-                }
-                Err(e) => {
-                    all_ok = false;
-                    results.push(json!({ "command": cmd, "error": e.to_string() }));
-                }
+            let (code, stdout, stderr, aborted) = run_cmd(cmd, workspace, control_file, cancel);
+            if code != 0 || aborted {
+                all_ok = false;
+            }
+            results.push(json!({
+                "command": cmd,
+                "exitCode": code,
+                "stdout": stdout,
+                "stderr": stderr,
+            }));
+            if aborted {
+                break;
             }
         }
         VerifyOutcome {
@@ -104,7 +109,13 @@ impl CompletionVerifier {
 /// 영원히 멈췄다. CI 스타일 검증 명령이 보통 끝나는 시간보다 넉넉하게 10분을 둔다.
 const VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-fn run_cmd(command: &str, workspace: &Path) -> Result<(i32, String, String), std::io::Error> {
+/// (종료 코드, stdout, stderr, 중지됨)
+fn run_cmd(
+    command: &str,
+    workspace: &Path,
+    control_file: Option<&Path>,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> (i32, String, String, bool) {
     // SH-07: `.output()`은 타임아웃·취소 감시·자식 트리 정리가 없고 stdin 도 상속해
     // 대화형 입력을 기다리면 영원히 멈췄다. `tools::run_bash_streamed_cancellable`
     // (stdin 격리 + 타임아웃 + `ChildJobGuard`/`kill_process_tree`)로 바꾼다.
@@ -112,8 +123,8 @@ fn run_cmd(command: &str, workspace: &Path) -> Result<(i32, String, String), std
         command,
         workspace,
         VERIFY_TIMEOUT,
-        None,
-        None,
+        control_file,
+        cancel,
         &mut |_which, _line| {},
     );
     let mut stderr = stream.stderr.join("\n");
@@ -123,7 +134,7 @@ fn run_cmd(command: &str, workspace: &Path) -> Result<(i32, String, String), std
         }
         stderr.push_str(&format!("verification command timed out after {}s", VERIFY_TIMEOUT.as_secs()));
     }
-    Ok((stream.exit_code, stream.stdout.join("\n"), stderr))
+    (stream.exit_code, stream.stdout.join("\n"), stderr, stream.aborted)
 }
 
 #[cfg(test)]
@@ -155,6 +166,28 @@ mod tests {
         let out = v.verify(&std::env::temp_dir());
         assert!(out.ran);
         assert!(out.ok, "{}", out.message);
+    }
+
+    /// LOOP-2: 중지하면 끝까지 기다리지 않고, 남은 명령도 돌리지 않는다.
+    #[test]
+    fn a_stop_ends_the_running_command_and_skips_the_rest() {
+        let slow = if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" };
+        let dir = std::env::temp_dir().join(format!("connect-verify-stop-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            let _ = tx.send(true);
+            tx
+        });
+        let v = CompletionVerifier::new(vec![slow.into(), slow.into()]);
+        let started = std::time::Instant::now();
+        let out = v.verify_cancellable(&dir, None, Some(&rx));
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+        assert!(!out.ok);
+        assert_eq!(out.result["commands"].as_array().unwrap().len(), 1, "{}", out.result);
+        drop(stopper.join());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

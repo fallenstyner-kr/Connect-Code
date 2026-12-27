@@ -66,6 +66,45 @@ impl MemoryArtifactSink {
     }
 }
 
+/// CTX-09: 보관본(아티팩트 · 컨텍스트 저장소)의 보존 한도 — 최근 `context_restore` id 가 계속 살아 있게 넉넉히 둔다.
+pub(crate) const STORE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+const ARTIFACTS_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// 이 경로를 정리할 때가 됐는가 — 프로세스에서 처음이거나 지난 정리 뒤 6시간이 지났을 때.
+pub(crate) fn prune_due(path: &std::path::Path) -> bool {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let mut last = LAST.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if last.get(path).is_some_and(|at| at.elapsed() < PRUNE_EVERY) {
+        return false;
+    }
+    last.insert(path.to_path_buf(), std::time::Instant::now());
+    true
+}
+
+/// 오래됐거나, 새것부터 세어 총량 한도를 넘는 아티팩트 파일을 지운다. 폴더와 링크는 건드리지 않는다.
+fn prune_artifacts(dir: &std::path::Path, max_age: std::time::Duration, max_total: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let meta = e.metadata().ok().filter(|m| m.is_file())?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut newer = 0u64;
+    for (modified, len, path) in files {
+        // 가장 새것은 한도보다 커도 남는다 — 방금 저장한 id 는 복원할 수 있어야 한다.
+        if newer >= max_total || modified.elapsed().is_ok_and(|age| age > max_age) {
+            let _ = std::fs::remove_file(path);
+        } else {
+            newer = newer.saturating_add(len);
+        }
+    }
+}
+
 /// 영속 아티팩트 저장소 — 원본 `ArtifactRepository`.
 /// 메모리 sink 를 `.connect-code/artifacts/` 디렉터리에 영속 저장으로 개선.
 pub struct ArtifactRepository {
@@ -101,6 +140,9 @@ impl ArtifactRepository {
         let path = self.safe_path(id)?;
         std::fs::create_dir_all(&self.artifacts_dir)
             .map_err(|e| format!("Failed to create artifacts dir: {}", e))?;
+        if prune_due(&self.artifacts_dir) {
+            prune_artifacts(&self.artifacts_dir, STORE_MAX_AGE, ARTIFACTS_MAX_BYTES);
+        }
         std::fs::write(&path, content)
             .map_err(|e| format!("Failed to write artifact '{}': {}", id, e))
     }
@@ -464,6 +506,31 @@ mod tests {
         assert!(repo.exists("art-1"));
         repo.delete("art-1").unwrap();
         assert!(!repo.exists("art-1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CTX-09: 나이와 총량 한도를 넘은 보관본은 지우고 최근 것은 남긴다.
+    #[test]
+    fn ctx09_old_and_over_limit_artifacts_are_pruned() {
+        let dir = std::env::temp_dir().join(format!("connect-art-prune-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let write = |name: &str, age_days: u32| {
+            std::fs::write(dir.join(name), "0123456789").unwrap();
+            let file = std::fs::File::options().write(true).open(dir.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - day * age_days).unwrap();
+        };
+        write("old", 40);
+        write("mid", 2);
+        write("new", 0);
+        prune_artifacts(&dir, STORE_MAX_AGE, 1_000);
+        assert!(!dir.join("old").exists() && dir.join("mid").exists() && dir.join("new").exists());
+        prune_artifacts(&dir, STORE_MAX_AGE, 10);
+        assert!(!dir.join("mid").exists() && dir.join("new").exists());
+        prune_artifacts(&dir, STORE_MAX_AGE, 1);
+        assert!(dir.join("new").exists(), "the newest artifact always stays");
+        assert!(prune_due(&dir));
+        assert!(!prune_due(&dir), "one prune per period");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

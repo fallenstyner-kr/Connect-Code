@@ -11,6 +11,7 @@
 //! per-call timeout 을 스레드 없이 걸 수 없다 — `shortcut: timeoutMs 는 파싱만, 실제 강제 안 함`).
 
 use serde_json::Value;
+use std::path::Path;
 
 /// 어댑터 설정 — 원본 `PluginAdapterConfig`. 현재 stdio 만 지원.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -541,7 +542,7 @@ impl PluginSandbox {
                 });
             }
         };
-        let output = run_stdio_adapter(adapter, input, &self.plugin.id, tool)?;
+        let output = run_stdio_adapter(adapter, self.plugin.root_directory.as_deref(), input, &self.plugin.id, tool)?;
         Ok(PluginSandboxResult {
             plugin_id: self.plugin.id.clone(),
             tool: tool.to_string(),
@@ -553,15 +554,79 @@ impl PluginSandbox {
     }
 }
 
+fn resolve_plugin_variable(text: &str, root: &Path) -> String {
+    text.replace("${CLAUDE_PLUGIN_ROOT}", &root.to_string_lossy())
+}
+
+/// `${CLAUDE_PLUGIN_ROOT}` 를 풀고, 플러그인 폴더에 실제로 있는 상대 경로 파일은 절대 경로로 바꾼다.
+fn resolve_plugin_path(text: &str, root: &Path) -> String {
+    let text = resolve_plugin_variable(text, root);
+    let path = Path::new(&text);
+    if !text.starts_with('-') && path.is_relative() && root.join(path).is_file() {
+        return root.join(path).to_string_lossy().into_owned();
+    }
+    text
+}
+
+/// 어댑터 명령 — 경로 구분자가 있으면(절대 경로 제외) 늘 플러그인 폴더 기준이다: 파일이 없다고 그대로 두면 작업 폴더의
+/// 같은 이름이 실행된다(T10). `npx` 같은 이름은 PATH 에서 찾는다.
+fn adapter_command(command: &str, root: &Path) -> String {
+    let command = resolve_plugin_variable(command, root);
+    if !command.contains(['/', '\\']) {
+        return command;
+    }
+    let path = root.join(&command).to_string_lossy().into_owned();
+    if !cfg!(windows) {
+        return path;
+    }
+    let beside = |path: &str, suffix: &str| Some(format!("{path}{suffix}")).filter(|p| Path::new(p).is_file());
+    // Windows 는 `.exe` 로 끝나지 않는 경로에 `.exe` 를 덧붙인 파일부터 실행한다(`server-1.2` → `server-1.2.exe`).
+    let started = |path: &str| if path.to_ascii_lowercase().ends_with(".exe") { None } else { beside(path, ".exe") };
+    if let Some(exe) = started(&path) {
+        return exe;
+    }
+    // 확장자가 없으면 `bin/server` 옆의 `server.cmd` 도 찾는다 — 그 이름에도 같은 규칙이 걸린다(`server.cmd.exe`).
+    if Path::new(&path).extension().is_none() {
+        if let Some(script) = beside(&path, ".cmd").or_else(|| beside(&path, ".bat")) {
+            return started(&script).unwrap_or(script);
+        }
+    }
+    path
+}
+
+/// 실제로 실행할 명령과 인자 — 실행과 승인 지문(`workspace_exec::plugin_item`)이 같은 파일을 보게 한 곳에서 푼다.
+/// AG-01: 상대 경로는 플러그인 폴더 기준이다 — 그대로 두면 작업 폴더의 같은 이름 파일이 실행된다.
+pub(crate) fn adapter_invocation(adapter: &PluginAdapterConfig, root: Option<&str>) -> (String, Vec<String>) {
+    match root.filter(|r| !r.is_empty()).map(Path::new) {
+        // 명령은 경로 구분자가 있을 때만 경로로 본다 — `node` 같은 이름은 PATH 에서 찾는다.
+        Some(root) => (
+            adapter_command(&adapter.command, root),
+            adapter.args.iter().map(|a| resolve_plugin_path(a, root)).collect(),
+        ),
+        None => (adapter.command.clone(), adapter.args.clone()),
+    }
+}
+
 /// 원본 `runStdioAdapter` — 요청 `{plugin, tool, input}` 을 stdin 에 JSON 으로 쓰고
 /// 종료를 기다린다. stdout 가 JSON(StdioResponse) 이 아니면 non-JSON 에러,
 /// `{ok:false}` 또는 error 문자열이면 그 메시지로 실패, 그 외에는 `parsed.result`.
 /// stdin 실패 시 SIGTERM. (Rust: execFile 동등 — std::process + 파이프, timeout 은 파싱만 강제 안 함)
-fn run_stdio_adapter(adapter: &PluginAdapterConfig, input: &Value, plugin_id: &str, tool: &str) -> Result<Value, String> {
+fn run_stdio_adapter(
+    adapter: &PluginAdapterConfig,
+    root: Option<&str>,
+    input: &Value,
+    plugin_id: &str,
+    tool: &str,
+) -> Result<Value, String> {
     use std::io::Write;
-    let mut cmd = std::process::Command::new(&adapter.command);
-    cmd.args(&adapter.args)
-        .stdin(std::process::Stdio::piped())
+    let (command, args) = adapter_invocation(adapter, root);
+    let mut cmd = std::process::Command::new(command);
+    // 작업 폴더(cwd)는 바꾸지 않는다.
+    cmd.args(args);
+    if let Some(root) = root.filter(|r| !r.is_empty()) {
+        cmd.env("CLAUDE_PLUGIN_ROOT", root);
+    }
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
     // 사용자 보고(2026-12-03): 콘솔 서브시스템 플러그인 어댑터를 띄울 때 창이 깜빡였다 —
     // `safe_git.rs`·`lsp.rs` 등과 같은 관례로 숨긴다.
@@ -931,6 +996,101 @@ mod tests {
         assert_eq!(out["message"], "Plugin adapter completed.");
         assert_eq!(out["input"], serde_json::json!({ "q": 1 }));
         let _ = std::fs::remove_file(&script_file);
+    }
+
+    /// T10: 구분자가 있는 상대 명령은 파일이 없어도 플러그인 폴더에 묶고, 확장자를 뺀 이름은 `.cmd` 를 찾는다. 이름만 쓰면 PATH.
+    #[test]
+    fn t10_a_relative_adapter_command_is_bound_to_the_plugin_folder() {
+        let root = std::env::temp_dir().join(format!("connect-plugin-t10-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        // 확장자 없는 이름으로 부른다 — Windows 는 옆의 `server.cmd` 를 실행해야 한다.
+        if cfg!(windows) {
+            std::fs::write(root.join("bin").join("server.cmd"), "@echo off\r\necho {\"result\":\"from plugin\"}\r\n").unwrap();
+            std::fs::write(root.join("bin").join("server"), "#!/bin/sh\n").unwrap();
+        } else {
+            let script = root.join("bin").join("server");
+            std::fs::write(&script, "#!/bin/sh\necho '{\"result\":\"from plugin\"}'\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let manifest = PluginManifest {
+            id: "p".into(),
+            name: "p".into(),
+            version: "1".into(),
+            tools: vec![PluginToolSpec { name: "run".into(), description: String::new(), permission: "execute".into() }],
+            adapter: Some(PluginAdapterConfig { r#type: "stdio".into(), command: "./bin/server".into(), args: Vec::new(), timeout_ms: Some(60_000) }),
+            root_directory: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let (ok, result) = execute_plugin_tool(&manifest, "run", &serde_json::json!({}));
+        assert!(ok, "{result}");
+        assert_eq!(result["output"], "from plugin");
+        // 플러그인 폴더에 없는 파일도 작업 폴더가 아니라 플러그인 폴더에서 찾는다. 이름만 쓰면 PATH.
+        assert_eq!(adapter_command("./bin/missing", &root), root.join("./bin/missing").to_string_lossy());
+        assert_eq!(adapter_command("scripts/x.js", &root), root.join("scripts/x.js").to_string_lossy());
+        assert_eq!(adapter_command("npx", &root), "npx");
+        let absolute = std::env::temp_dir().join("tool.exe").to_string_lossy().into_owned();
+        assert_eq!(adapter_command(&absolute, &root), absolute);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// T4: 승인 지문이 보는 파일은 Windows 가 실제로 실행하는 파일이다 — 옆에 `.exe` 를 덧붙인 파일이 있으면 그것이다.
+    #[cfg(windows)]
+    #[test]
+    fn t4_the_command_is_the_file_windows_really_starts() {
+        let root = std::env::temp_dir().join(format!("connect-plugin-t4-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        for name in ["server-1.2.exe", "run.cmd", "run.cmd.exe", "plain.cmd", "tool.bat", "both.exe", "both.cmd", "alone.cmd.exe"] {
+            std::fs::write(root.join("bin").join(name), "x").unwrap();
+        }
+        for (command, started) in [
+            ("./bin/server-1.2", "./bin/server-1.2.exe"),
+            ("./bin/server-1.2.exe", "./bin/server-1.2.exe"),
+            ("./bin/run.cmd", "./bin/run.cmd.exe"),
+            ("./bin/run", "./bin/run.cmd.exe"),
+            ("./bin/both", "./bin/both.exe"),
+            ("./bin/alone", "./bin/alone"),
+            ("./bin/plain.cmd", "./bin/plain.cmd"),
+            ("./bin/tool", "./bin/tool.bat"),
+        ] {
+            assert_eq!(adapter_command(command, &root), root.join(started).to_string_lossy(), "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// AG-01: 상대 경로 스크립트와 `${CLAUDE_PLUGIN_ROOT}` 는 플러그인 폴더를 가리킨다 — 실행 중인 작업 폴더가 아니다.
+    #[test]
+    fn ag01_adapter_scripts_resolve_inside_the_plugin_folder() {
+        let root = std::env::temp_dir().join(format!("connect-plugin-root-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let name = if cfg!(windows) { "ag01-run.ps1" } else { "ag01-run.sh" };
+        let script = if cfg!(windows) { "Write-Output '{\"result\":\"from plugin\"}'\n" } else { "echo '{\"result\":\"from plugin\"}'\n" };
+        std::fs::write(root.join("bin").join(name), script).unwrap();
+        for arg in [format!("bin/{name}"), format!("${{CLAUDE_PLUGIN_ROOT}}/bin/{name}")] {
+            let (command, mut args) = if cfg!(windows) {
+                let flags = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"];
+                (crate::tools::windows_powershell().display().to_string(), flags.map(String::from).to_vec())
+            } else {
+                ("sh".to_string(), Vec::new())
+            };
+            args.push(arg.clone());
+            let manifest = PluginManifest {
+                id: "p".into(),
+                name: "p".into(),
+                version: "1".into(),
+                tools: vec![PluginToolSpec { name: "run".into(), description: String::new(), permission: "execute".into() }],
+                adapter: Some(PluginAdapterConfig { r#type: "stdio".into(), command, args, timeout_ms: Some(60_000) }),
+                root_directory: Some(root.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let (ok, result) = execute_plugin_tool(&manifest, "run", &serde_json::json!({}));
+            assert!(ok, "{arg}: {result}");
+            assert_eq!(result["output"], "from plugin", "{arg}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// R-01 시험 보조 — 셸 한 줄을 어댑터로 쓰는 매니페스트. `timeout_ms` 가 있으면 `timeoutMs` 로 넣는다.

@@ -2282,9 +2282,21 @@
     if (modal !== importShown || !importShown) return; // 그사이 창을 닫았으면 늦은 답은 버린다.
     var body = importShown.connectImportBody;
     body.innerHTML = "";
+    var listOf = function (value) { return Array.isArray(value) ? value : []; };
     var permChange = preview.permissionChange;
-    var mcpChanges = Array.isArray(preview.mcpChanges) ? preview.mcpChanges : [];
-    var danger = Boolean(permChange) || mcpChanges.length > 0;
+    var modeChange = preview.modeChange;
+    var serverChange = preview.serverChange;
+    var profileChanges = listOf(preview.profileChanges);
+    var profilesRemoved = listOf(preview.profilesRemoved);
+    var mcpSwitch = preview.mcpSwitch;
+    var mcpChanges = listOf(preview.mcpChanges);
+    var mcpRemoved = listOf(preview.mcpRemoved);
+    var mcpTurnedOff = listOf(preview.mcpTurnedOff);
+    var emptied = listOf(preview.emptiedSecrets);
+    var changedSettings = listOf(preview.changedSettings);
+    var danger = Boolean(permChange || modeChange || serverChange || mcpSwitch) ||
+      profileChanges.some(function (p) { return p.from; }) ||
+      profilesRemoved.length + mcpChanges.length + mcpRemoved.length + mcpTurnedOff.length + emptied.length > 0;
 
     if (danger) {
       body.appendChild(el("div", { class: "connect-desktop-banner", style: "border:1px solid #f2b84b;color:#f2b84b" },
@@ -2296,6 +2308,57 @@
         ko
           ? ("권한 모드가 '" + permChange.from + "' → '" + permChange.to + "' 로 바뀝니다.")
           : ("Permission mode changes from '" + permChange.from + "' to '" + permChange.to + "'.")
+      ));
+    }
+    if (modeChange) {
+      var asksNothing = modeChange.to === "auto";
+      body.appendChild(el("div", { class: "connect-desktop-status" + (asksNothing ? " is-error" : "") },
+        ko
+          ? ("실행 모드가 '" + modeChange.from + "' → '" + modeChange.to + "' 로 바뀝니다." + (asksNothing ? " AUTO 는 모든 작업을 묻지 않고 진행합니다." : ""))
+          : ("Run mode changes from '" + modeChange.from + "' to '" + modeChange.to + "'." + (asksNothing ? " AUTO runs everything without asking." : ""))
+      ));
+    }
+    if (serverChange) {
+      var fromUrl = serverChange.from || (ko ? "(없음)" : "(none)");
+      var toUrl = serverChange.to || (ko ? "(없음)" : "(none)");
+      body.appendChild(el("div", { class: "connect-desktop-status is-error" },
+        ko
+          ? ("모델 서버 주소가 '" + fromUrl + "' → '" + toUrl + "' 로 바뀝니다. 대화 내용과 API 키가 이 주소로 갑니다.")
+          : ("The model server changes from '" + fromUrl + "' to '" + toUrl + "'. Your conversations and API key go to this address.")
+      ));
+    }
+    // 이름이 같은 프로필의 주소가 바뀌면 그 이름으로 저장한 API 키가 새 주소로 간다. 새로 생기는 프로필은 `from` 이 비어 있다.
+    profileChanges.forEach(function (p) {
+      var name = "'" + (p.name || "?") + "'";
+      var address = p.to || (ko ? "(없음)" : "(none)");
+      body.appendChild(el("div", { class: p.from ? "connect-desktop-status is-error" : "connect-desktop-hint" },
+        p.from
+          ? (ko
+            ? ("서버 프로필 " + name + " 의 주소가 '" + p.from + "' → '" + address + "' 로 바뀝니다. 이 프로필에 저장한 API 키가 이 주소로 갑니다.")
+            : ("Server profile " + name + " changes from '" + p.from + "' to '" + address + "'. The API key saved for this profile goes to this address."))
+          : ((ko ? "새 서버 프로필 " : "New server profile ") + name + " — " + address)
+      ));
+    });
+    if (profilesRemoved.length) {
+      body.appendChild(el("div", { class: "connect-desktop-status is-error" },
+        (ko ? "가져오면 목록에서 없어지는 서버 프로필 — " : "Importing removes these server profiles — ") + profilesRemoved.join(", ")
+      ));
+    }
+    if (mcpSwitch) {
+      body.appendChild(el("div", { class: "connect-desktop-status is-error" },
+        mcpSwitch.to === "off"
+          ? (ko ? "MCP 를 통째로 끕니다 — 작업 폴더와 플러그인의 서버도 실행되지 않습니다." : "This turns MCP off — servers from the work folder and plugins stop too.")
+          : (ko ? "꺼 둔 MCP 를 다시 켭니다 — 작업 폴더와 플러그인의 서버도 함께 켜집니다." : "This turns MCP back on, including servers from the work folder and plugins.")
+      ));
+    }
+    if (mcpRemoved.length) {
+      body.appendChild(el("div", { class: "connect-desktop-status is-error" },
+        (ko ? "가져오면 목록에서 없어지는 MCP 서버 — " : "Importing removes these MCP servers — ") + mcpRemoved.join(", ")
+      ));
+    }
+    if (mcpTurnedOff.length && !mcpSwitch) {
+      body.appendChild(el("div", { class: "connect-desktop-status is-error" },
+        (ko ? "가져오면 꺼지는 MCP 서버 — " : "Importing turns these MCP servers off — ") + mcpTurnedOff.join(", ")
       ));
     }
     if (mcpChanges.length) {
@@ -2316,11 +2379,19 @@
         body.appendChild(card);
       });
     }
-    if (!danger) {
-      body.appendChild(el("div", { class: "connect-desktop-hint" },
-        ko ? "권한이나 MCP 서버를 바꾸는 내용은 없습니다." : "Nothing here changes permissions or MCP servers."
+    // DT-01: 저장해 둔 값이 비워지는 서버 — 값은 싣지 않고 서버 이름 · 키 이름만.
+    if (emptied.length) {
+      body.appendChild(el("div", { class: "connect-desktop-status is-error" },
+        (ko ? "가져오면 저장돼 있는 MCP 값이 비워집니다 — " : "Importing empties these saved MCP values — ") +
+        emptied.map(function (s) { return s.server + ": " + (s.keys || []).join(", "); }).join(" / ")
       ));
     }
+    // 위에서 따로 말하지 않은 변경(검증 명령 · 플러그인 경로 · 자동 승인 등)도 이름은 모두 보인다.
+    body.appendChild(el("div", { class: "connect-desktop-hint" },
+      changedSettings.length
+        ? (ko ? "바뀌는 설정 (" : "Settings that change (") + changedSettings.length + ") — " + changedSettings.join(", ")
+        : (ko ? "지금 설정과 같아서 바뀌는 것이 없습니다." : "Same as the current settings — nothing changes.")
+    ));
     statusEl = el("div", { class: "connect-desktop-status", role: "status", "aria-live": "polite" });
     body.appendChild(statusEl);
     var actions = el("div", { class: "connect-desktop-actions" });

@@ -4730,7 +4730,7 @@
         // 사용자가 직접 부른 것(Focus Chat 명령 · 창 열기 · 대화 바꾸기)이라 고른 글이 있어도 입력칸으로 간다 (독립 검토 MEDIUM).
         input.focus();
         break;
-      case "injectPrompt":
+      case "injectPrompt": {
         if (sending) {
           ConnectMessaging.post("queuePrompt", {
             value: msg.value || "",
@@ -4740,10 +4740,19 @@
           });
           break;
         }
+        // 다시 생성 · 선택 코드 질문은 사용자가 쓰던 것이 아니다 — 작성 중인 글과 대기 첨부는 빼 두었다가 되돌린다.
+        const draftText = input.value;
+        const draftFiles = pendingFiles;
+        pendingFiles = [];
         input.value = msg.value || "";
         autosize();
         send({ shiftKey: false, metaKey: false, ctrlKey: false });
+        pendingFiles = draftFiles;
+        renderAttachments();
+        input.value = draftText;
+        autosize();
         break;
+      }
       case "init":
       case "settingsChanged":
         if (msg.optionalUi) {

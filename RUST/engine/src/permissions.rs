@@ -183,7 +183,7 @@ fn is_quote_escape(q: char, ch: char, windows: bool) -> bool {
 /// 따옴표(`'...'`, `"..."`) 내부 리터럴을 공백으로 치환하되 따옴표 기호는 남긴다 (`R-10`).
 fn strip_quoted_literals(command: &str) -> String {
     let mut out = String::with_capacity(command.len());
-    let chars: Vec<char> = command.chars().collect();
+    let chars: Vec<char> = crate::shell_parse::plain(command).chars().collect();
     let mut i = 0;
     let mut quote: Option<char> = None;
     while i < chars.len() {
@@ -198,23 +198,15 @@ fn strip_quoted_literals(command: &str) -> String {
                 i += 2;
                 continue;
             }
-            let is_close = if q == '\'' {
-                matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
-            } else {
-                matches!(ch, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}')
-            };
-            if is_close {
+            if crate::shell_parse::quote_kind(ch) == Some(q) {
                 quote = None;
                 out.push(q);
             } else {
                 out.push(' ');
             }
-        } else if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-            quote = Some('\'');
-            out.push('\'');
-        } else if matches!(ch, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}') {
-            quote = Some('"');
-            out.push('"');
+        } else if let Some(kind) = crate::shell_parse::quote_kind(ch) {
+            quote = Some(kind);
+            out.push(kind);
         } else if !(ch == '`' && cfg!(windows)) {
             // 낱말 속 백틱(`Re`move-Item`)은 PowerShell 이 지운다 — 분석에서도 지운다.
             out.push(ch);
@@ -237,8 +229,10 @@ fn has_inline_code_runner(stripped_lower: &str) -> bool {
 const MAX_NESTING: usize = 4;
 
 /// 파이프/세미콜론/개행 단위로 나눈 각 git 세그먼트가 작업트리 삭제/덮어쓰기 동작인지 분석한다 (`R-05` · `R-10`).
-fn is_destructive_git_segment(words: &[&str]) -> bool {
-    let mut tokens: Vec<&str> = words.to_vec();
+fn is_destructive_git_segment(segment: &[crate::shell_parse::Token]) -> bool {
+    // 명령 자리부터, 따옴표를 벗긴 낱말로 본다 — 예약어(`do` · `then`)와 cmd 의 `if` 조건은 `command_index` 가 건너뛴다.
+    let at = crate::shell_parse::command_index(segment);
+    let mut tokens: Vec<&str> = segment[at..].iter().map(|t| crate::shell_parse::unwrapped(&t.text)).collect();
     // 앞의 래퍼 (`sudo`, `cmd /c`, `call`, `exec`) 건너뜀
     while let Some(&first) = tokens.first() {
         let fl = first.trim_matches(|c| matches!(c, '(' | ')' | '"' | '\'')).to_ascii_lowercase();
@@ -376,7 +370,7 @@ const CODE_DELETE_CALLS: &[&str] = &[
 ];
 
 /// 명령 자리에 오면 삭제인 낱말.
-const DELETE_WORDS: &[&str] = &["rm", "del", "erase", "rmdir", "rd", "ri", "unlink", "shred"];
+const DELETE_WORDS: &[&str] = &["rm", "del", "erase", "rmdir", "rd", "ri", "unlink", "shred", "rimraf"];
 
 /// 따옴표로 불러도(`& 'Remove-Item' x`) 삭제인 cmdlet. 따옴표 밖의 표기는 `DELETE_CALLS` 가 본다.
 const DELETE_CMDLETS: &[&str] = &["remove-item", "clear-content", "clear-recyclebin"];
@@ -408,8 +402,78 @@ fn mirrors_with_deletion(tokens: &[crate::shell_parse::Token], at: usize) -> boo
     };
     rest[robocopy..]
         .iter()
-        .flat_map(|t| t.text.split_whitespace())
+        .flat_map(|t| crate::shell_parse::unwrapped(&t.text).split_whitespace())
         .any(|arg| ROBOCOPY_DELETES.contains(&arg.to_ascii_lowercase().as_str()))
+}
+
+/// 프로그램 뒤의 플래그를 건너뛴 첫 낱말 자리. `takes_value` 플래그는 그 값까지, `skip` 낱말도 건너뛴다.
+fn first_operand<'a>(
+    rest: &'a [crate::shell_parse::Token],
+    takes_value: &[&str],
+    skip: &[&str],
+) -> &'a [crate::shell_parse::Token] {
+    let mut k = 0;
+    while let Some(token) = rest.get(k) {
+        let text = token.text.as_str();
+        if takes_value.contains(&text) {
+            k += 2;
+        } else if text.starts_with('-') || skip.contains(&text) {
+            k += 1;
+        } else {
+            break;
+        }
+    }
+    rest.get(k..).unwrap_or(&[])
+}
+
+/// TOOL-04: 다른 명령을 거쳐 지우는가 — `find -delete` · `find -exec rm` · `xargs -0 rm` ·
+/// `xargs -n 1 git branch -D` · `ForEach-Object Delete` · `npx rimraf`.
+fn deletes_through(tokens: &[crate::shell_parse::Token], at: usize) -> bool {
+    use crate::shell_parse::{command_index, program_name, Token};
+    let deletes = |rest: &[Token]| {
+        is_destructive_git_segment(rest)
+            || rest.get(command_index(rest)).is_some_and(|c| {
+                names_delete_cmdlet(c) || program_name(c).is_some_and(|n| DELETE_WORDS.contains(&n.as_str()))
+            })
+    };
+    // `xargs` 는 앞붙임 낱말이라 `at` 이 그 뒤를 가리킨다 — 값이 붙는 플래그까지 건너뛰고 실행 프로그램을 본다.
+    if let Some(i) = tokens.iter().take(at + 1).position(|t| program_name(t).as_deref() == Some("xargs")) {
+        const VALUE_FLAGS: &[&str] = &[
+            "-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--max-args",
+            "--max-procs", "--max-lines", "--max-chars",
+        ];
+        if deletes(first_operand(&tokens[i + 1..], VALUE_FLAGS, &[])) {
+            return true;
+        }
+    }
+    let Some(command) = tokens.get(at).and_then(program_name) else {
+        return false;
+    };
+    let rest = &tokens[at + 1..];
+    let is = |t: &Token, name: &str| !t.quoted && t.text.eq_ignore_ascii_case(name);
+    match command.as_str() {
+        "find" => rest.iter().enumerate().any(|(k, t)| {
+            // `-exec` 의 명령은 `\;` 나 `+` 까지다 — 끝 표시와 그 뒤의 낱말은 인자가 아니다.
+            let inner = rest[k + 1..].split(|t| is(t, "\\") || is(t, "+")).next().unwrap_or(&[]);
+            is(t, "-delete") || (["-exec", "-execdir", "-ok", "-okdir"].iter().any(|flag| is(t, flag)) && deletes(inner))
+        }),
+        "foreach-object" | "foreach" | "%" => {
+            let member = match rest.first() {
+                Some(flag) if flag.text.len() > 1 && "-membername".starts_with(&flag.text.to_ascii_lowercase()) => {
+                    rest.get(1)
+                }
+                first => first,
+            };
+            member.is_some_and(|m| m.text.eq_ignore_ascii_case("delete"))
+        }
+        "npx" | "bunx" | "pnpx" | "npm" | "pnpm" | "yarn" | "bun" => {
+            first_operand(rest, &["-p", "--package"], &["exec", "dlx", "x", "run"])
+                .first()
+                .and_then(program_name)
+                .is_some_and(|n| n == "rimraf" || n.starts_with("rimraf@"))
+        }
+        _ => false,
+    }
 }
 
 /// 삭제 명령인가 — `rm` · `del` · `erase` · `rmdir` · `rd` · `Remove-Item`(`ri`) · `unlink` ·
@@ -427,7 +491,8 @@ fn deletes_within(command: &str, depth: usize) -> bool {
         return false;
     }
     let nested = crate::shell_parse::nested(command);
-    nested.shell.iter().any(|s| deletes_within(s, depth + 1))
+    nested.scripts().any(|s| deletes_within(s, depth + 1))
+        || crate::shell_parse::subexpressions(command).iter().any(|s| deletes_within(s, depth + 1))
         || nested.code.iter().any(|code| {
             let lower = code.to_lowercase();
             DELETE_CALLS.iter().chain(CODE_DELETE_CALLS).any(|c| lower.contains(c))
@@ -446,17 +511,29 @@ pub fn is_destructive_git_only(command: &str) -> bool {
     {
         return false;
     }
-    crate::shell_parse::segments(command).iter().any(|seg| {
-        let words: Vec<&str> = seg.tokens.iter().map(|t| t.text.as_str()).collect();
-        is_destructive_git_segment(&words)
-    }) && !crate::shell_parse::segments(command).iter().any(|seg| {
-        let at = crate::shell_parse::command_index(&seg.tokens);
-        seg.tokens.get(at).is_some_and(|c| names_delete_cmdlet(c) || crate::shell_parse::program_name(c).is_some_and(|n| DELETE_WORDS.contains(&n.as_str())))
-    })
+    let segments = crate::shell_parse::segments(command);
+    segments.iter().any(|seg| is_destructive_git_segment(&seg.tokens))
+        && !segments.iter().any(|seg| {
+            let at = crate::shell_parse::command_index(&seg.tokens);
+            seg.tokens.get(at).is_some_and(|c| {
+                names_delete_cmdlet(c)
+                    || crate::shell_parse::program_name(c).is_some_and(|n| DELETE_WORDS.contains(&n.as_str()))
+            })
+        })
 }
+
+/// `find` 의 묶음 `\( … \)` · 끝 표시 `\;`(`\` 만 남긴다) · 줄 잇기 · 파일 자리 `{}` — 인자인데 토크나이저가 거기서 명령을 자른다.
+/// `{}` 는 낱말로 남긴다 — 없애면 `xargs -I{} docker rm {}` 의 `docker` 가 `-I` 의 값이 되어 `rm` 이 명령으로 보인다.
+const FIND_PUNCTUATION: &[(&str, &str)] =
+    &[("\\(", " "), ("\\)", " "), ("\\;", " \\ "), ("\\\r\n", " "), ("\\\n", " "), ("{}", "_")];
 
 /// 이 단계의 글자만 본다 (따옴표 안 글은 제외).
 fn deletes_here(command: &str) -> bool {
+    // T2: 바꿔서 한 번 더 본다 — `find . -exec grep -q x {} \; -delete` 의 `-delete` 가 `find` 에 다시 붙는다.
+    let joined = FIND_PUNCTUATION.iter().fold(command.to_string(), |text, (mark, plain)| text.replace(mark, plain));
+    if joined != command && deletes_here(&joined) {
+        return true;
+    }
     let stripped = strip_quoted_literals(command).to_lowercase();
     if DELETE_CALLS.iter().any(|c| stripped.contains(c)) {
         return true;
@@ -465,9 +542,7 @@ fn deletes_here(command: &str) -> bool {
         return true;
     }
     crate::shell_parse::segments(command).iter().any(|seg| {
-        // git 하위명령은 낱말(따옴표를 벗긴 인자 포함)로 정확히 판정한다.
-        let words: Vec<&str> = seg.tokens.iter().map(|t| t.text.as_str()).collect();
-        if is_destructive_git_segment(&words) {
+        if is_destructive_git_segment(&seg.tokens) {
             return true;
         }
         // 괄호·중괄호 안의 명령 자리와 `& "del"`.
@@ -475,6 +550,9 @@ fn deletes_here(command: &str) -> bool {
         let assigns = seg.tokens.get(at + 1).map(|t| t.text == "=").unwrap_or(false);
         if assigns {
             return false;
+        }
+        if deletes_through(&seg.tokens, at) {
+            return true;
         }
         let Some(command) = seg.tokens.get(at) else {
             return false;
@@ -550,7 +628,7 @@ fn obfuscated_within(command: &str, depth: usize) -> bool {
         return true;
     }
     let nested = crate::shell_parse::nested(command);
-    nested.opaque || nested.shell.iter().any(|s| obfuscated_within(s, depth + 1))
+    nested.opaque || nested.scripts().any(|s| obfuscated_within(s, depth + 1))
 }
 
 fn obfuscated_here(command: &str) -> bool {
@@ -636,10 +714,13 @@ fn touches_outside_checked(command: &str, cwd: &Path, trust_env: bool) -> bool {
     // 따옴표를 지키는 토큰으로 본다 — 공백이 든 작업 폴더의 경로(`"C:\내 폴더\out"`)가 쪼개져 "밖"으로 오판되지 않게.
     // 프로그램 자리도 건너뛰지 않는다 — 괄호로 나뉜 토막(`[IO.File]::WriteAllText('../x')`)에서는 인자가 맨 앞에 온다.
     crate::shell_parse::segments(command).iter().any(|segment| {
+        let program = crate::shell_parse::command_index(&segment.tokens);
         segment.tokens.iter().enumerate().any(|(i, token)| {
-            // `$env:X = …` 의 왼쪽은 경로가 아니라 변수 이름이다.
-            !segment.tokens.get(i + 1).is_some_and(|next| next.text == "=" && token.text.to_ascii_lowercase().starts_with("$env:"))
-                && word_writes_outside(&token.text, cwd, trust_env)
+            // `$env:X = …` 의 왼쪽은 경로가 아니라 변수 이름이고, `& $env:ComSpec /c …` 는 cmd 를 부르는 것이다.
+            let assigned = segment.tokens.get(i + 1).is_some_and(|next| next.text == "=");
+            let runs_cmd = i == program && crate::shell_parse::program_name(token).as_deref() == Some("cmd");
+            let names_variable = (assigned || runs_cmd) && token.text.to_ascii_lowercase().starts_with("$env:");
+            !names_variable && word_writes_outside(&token.text, cwd, trust_env)
         })
     })
 }
@@ -647,10 +728,14 @@ fn touches_outside_checked(command: &str, cwd: &Path, trust_env: bool) -> bool {
 /// 낱말 하나에 작업 폴더 밖을 가리키는 경로가 있는가 — 쓰기 판정. 읽기 판정(`word_reaches_outside`)보다 엄격해서,
 /// 알 수 없는 `$env:` 변수와 `/` 로 시작하는 절대 경로는 실제로 있는지 따지지 않고 밖으로 본다.
 fn word_writes_outside(word: &str, cwd: &Path, trust_env: bool) -> bool {
-    let mut word = word.trim_start_matches(['<', '>']);
+    // 여러 줄 글은 경로가 아니다 — 파일에 쓸 내용 속의 `/dev/null` · `href="/a/b"` 를 쓰는 곳으로 보지 않는다.
+    if word.contains('\n') {
+        return false;
+    }
+    let mut word = crate::shell_parse::unwrapped(word).trim_start_matches(['<', '>']);
     if word.starts_with('-') {
         match word.split_once([':', '=']) {
-            Some((_, value)) => word = value,
+            Some((_, value)) => word = crate::shell_parse::unwrapped(value),
             None => return false,
         }
     }
@@ -846,7 +931,8 @@ fn reads_outside_within(command: &str, cwd: &Path, allowed: &[PathBuf], depth: u
             .tokens
             .iter()
             .enumerate()
-            .any(|(i, token)| i != program && word_reaches_outside(&token.text, cwd, allowed, trust_env))
+            .filter(|(i, token)| *i != program && !(*i < program && crate::shell_parse::sets_variable(&token.text)))
+            .any(|(_, token)| word_reaches_outside(&token.text, cwd, allowed, trust_env))
     });
     here || (depth < MAX_NESTING
         && crate::shell_parse::nested(command)
@@ -857,10 +943,13 @@ fn reads_outside_within(command: &str, cwd: &Path, allowed: &[PathBuf], depth: u
 
 /// 낱말 하나(`C:\\x` · `--file=../x` · `-Path:~/x` · `>..\\x`)에 작업 폴더 밖 경로가 있는가.
 fn word_reaches_outside(word: &str, cwd: &Path, allowed: &[PathBuf], trust_env: bool) -> bool {
-    let mut word = word.trim_start_matches(['<', '>']);
+    if word.contains('\n') {
+        return false;
+    }
+    let mut word = crate::shell_parse::unwrapped(word).trim_start_matches(['<', '>']);
     if word.starts_with('-') {
         match word.split_once([':', '=']) {
-            Some((_, value)) => word = value,
+            Some((_, value)) => word = crate::shell_parse::unwrapped(value),
             None => return false,
         }
     }
@@ -976,7 +1065,7 @@ fn classify_within(command: &str, depth: usize) -> CriticalAction {
         lane: "critical".into(),
         reason: reason.to_string(),
     };
-    for script in &nested.shell {
+    for script in nested.scripts() {
         let inner = classify_within(script, depth + 1);
         if inner.critical {
             return inner;
@@ -1421,6 +1510,248 @@ mod tests {
         }
     }
 
+    /// TOOL-04: 다른 명령을 거쳐 지우는 형태도 삭제로 묻는다.
+    #[test]
+    fn tool04_indirect_deletes_require_confirmation() {
+        for command in [
+            "find . -delete",
+            "find build -type f -name '*.o' -delete",
+            r"find . -name '*.tmp' -exec rm {} \;",
+            r"find . -execdir rm -f {} +",
+            "sudo find /var/tmp -mtime +7 -delete",
+            "find . -print0 | xargs -0 rm",
+            "git ls-files -o | xargs -0 -r rm -f",
+            "cat list.txt | xargs -n 1 rm",
+            "ls | xargs -d '\\n' sudo rm",
+            "ls | xargs -I{} rm {}",
+            "ls | xargs -I {} rm -rf {}",
+            "git branch --merged | xargs -n 1 git branch -D",
+            "git ls-files -m | xargs -r git checkout --",
+            r"find . -name .git -prune -execdir git clean -fd \;",
+            r#"forfiles /p logs /m *.log /d -30 /c "cmd /c del @path""#,
+            r#"cmd /c forfiles /p logs /c "cmd /c rd /s /q @path""#,
+            "Get-ChildItem *.log | ForEach-Object Delete",
+            "gci tmp | % Delete",
+            "gci tmp | ForEach-Object -MemberName Delete",
+            "npx rimraf dist",
+            "npx -y rimraf node_modules",
+            "pnpm exec rimraf dist",
+            "yarn rimraf build",
+            "rimraf dist",
+            "bash -c 'A=1 rm -rf build'",
+            "env A=1 B=2 rm -rf build",
+            r#"bash -c "eval 'rm -rf build'""#,
+            r#"Write-Output "removed $(rm -v a.txt)""#,
+            r#""$(if ($old) { Remove-Item a.txt })""#,
+        ] {
+            assert!(is_delete_command(command), "must be a delete: {command}");
+        }
+        // PowerShell 5.1 이 넘기면서 안쪽 따옴표가 사라져, 찾을 글 속의 `|` · `;` 뒤가 명령이 된다.
+        if cfg!(windows) {
+            for command in [
+                r#"bash -c 'grep -E "cp|rm" a.txt'"#,
+                r#"bash -c "grep -E ""cp|rm"" a.txt""#,
+                r#"bash -c 'git commit -m "don''t keep it; rm -rf old"'"#,
+                // 여러 줄 글 속의 작은따옴표 하나가 뒤의 삭제를 가리지 않는다.
+                "@'\ndon't panic\n'@ | Set-Content a.txt; Remove-Item b.txt",
+                "cmd --% /c echo it's done & rd /s /q build",
+                r#"powershell -NoProfile -Command 'Select-String "cp|del" a.txt'"#,
+                r#"powershell -Command 'Write-Output "done; Remove-Item a.txt"'"#,
+            ] {
+                assert!(is_delete_command(command), "must be a delete: {command}");
+            }
+        }
+    }
+
+    /// T2: `find` 의 `\( … \)` · `{}` · `\;` 는 토크나이저가 거기서 명령을 잘라도 삭제로 알아본다.
+    #[test]
+    fn t2_find_punctuation_does_not_hide_a_delete() {
+        for command in [
+            r"find . \( -name '*.o' -o -name '*.tmp' \) -delete",
+            r"find . \( -name a \) -exec rm {} \;",
+            r"find . -type f \( -name '*.log' -o -name '*.bak' \) -exec rm -f {} +",
+            r#"bash -c "find . \( -name a \) -delete""#,
+            r"find . -type f -exec grep -q foo {} \; -delete",
+            r"find . -name '*.tmp' -exec echo {} \; -exec rm {} \;",
+            r"find . -exec ls {} + -delete",
+            r"find . -name '*.orig' -exec git checkout -- {} \;",
+            "find . -type f \\\n  -name '*.log' \\\n  -delete",
+            "find . -type f \\\r\n  -exec rm {} \\;",
+        ] {
+            assert!(is_delete_command(command), "must be a delete: {command}");
+        }
+        for command in [
+            r"find . \( -name a \) -print",
+            r"find . \( -name '*.o' -o -name '-delete' \) -print",
+            r"find . -exec echo {} \; -exec cat {} \;",
+            r"find . -type f -exec grep -l foo {} \; -print",
+            r"find . -name .git -execdir git checkout main \;",
+            r"find . -name .git -execdir git checkout main \; -print",
+            r#"bash -c "find . -name .git -execdir git checkout main \;""#,
+        ] {
+            assert!(!is_delete_command(command), "must not be a delete: {command}");
+        }
+    }
+
+    /// T2: 반복문·조건문의 예약어 뒤도 명령 자리다.
+    #[test]
+    fn t2_deletes_inside_loops_and_conditions_ask() {
+        for command in [
+            r#"for f in *.tmp; do rm "$f"; done"#,
+            r#"while read -r f; do rm -f "$f"; done < list.txt"#,
+            "if [ -d build ]; then rm -rf build; fi",
+            "if [ -d build ]; then echo hi; else rm -rf out; fi",
+            "if ! rm x; then echo failed; fi",
+            "for d in a b; do git -C $d reset --hard; done",
+            r#"cmd /c "if exist build rmdir /s /q build""#,
+            r#"cmd /c "if not exist keep.txt del a.txt""#,
+            r#"cmd /c "for /d %i in (build*) do rmdir /s /q %i""#,
+            r#"cmd /c "for %i in (*.tmp) do @del %i""#,
+            // cmd 의 조건은 공백 든 경로여도, 겹쳐 있어도 그 뒤가 명령이다.
+            r#"cmd /c if exist "my dir" rd /s /q "my dir""#,
+            r#"cmd /c "if exist a if exist b del b""#,
+            r#"cmd /c "if exist node_modules npx rimraf node_modules""#,
+            r#"cmd /c "if exist src robocopy src dst /MIR""#,
+            r#"cmd /c "if exist .git git reset --hard""#,
+            r#"cmd /c "if %ERRORLEVEL% neq 0 del a.txt""#,
+            r#"cmd /c 'if /i not "%X%"=="1" del a.txt'"#,
+            // 안쪽 따옴표를 겹쳐 쓰지 않은 줄도 cmd 는 끝까지 실행한다.
+            r#"cmd /c "if exist "my dir" rd /s /q "my dir"""#,
+            r#"cmd /c "mkdir "new dir" & rd /s /q build""#,
+            r#"cmd /c "cd "my dir" && git reset --hard""#,
+            r#"cmd /c '"rd /s /q build"'"#,
+            r#"cmd /c "echo it's done & rd /s /q build""#,
+            r#"cmd /c"mkdir "new dir" & rd /s /q build""#,
+            // cmd 가 시작한 프로그램은 작은따옴표와 `^&` 를 제 규칙대로 읽는다.
+            r#"cmd /c "bash -c 'git reset --hard'""#,
+            r#"cmd /c "cmd /c echo one ^& rd /s /q build""#,
+            r#"cmd /c "start /b cmd /c timeout 2 ^& rd /s /q build""#,
+            r#"cmd /c "echo one ^& rd /s /q build | more""#,
+            r#"cmd /c "powershell -NoProfile -Command Get-Date; Remove-Item a.txt""#,
+            r#"cmd /c 'python -c "import os; os.system(''rd /s /q build'')"'"#,
+            r#"cmd /c "C:\Program Files\Git\bin\git.exe" reset --hard"#,
+            r#"cmd /c schtasks /create /tn clean /sc once /st 23:59 /tr "cmd /c rd /s /q build""#,
+        ] {
+            assert!(is_delete_command(command), "must be a delete: {command}");
+        }
+        // PowerShell 만 `""` 를 따옴표 글자로 읽는다.
+        if cfg!(windows) {
+            for command in [
+                r#"cmd /c "if exist ""my dir"" rd /s /q ""my dir""""#,
+                r#"cmd /c "forfiles /p logs /m *.log /d -30 /c ""cmd /c del @path""""#,
+            ] {
+                assert!(is_delete_command(command), "must be a delete: {command}");
+            }
+        }
+        for command in [
+            r#"for f in *.rs; do wc -l "$f"; done"#,
+            "if [ -f rm ]; then echo rm; fi",
+            r#"cmd /c "if exist build echo del""#,
+            r#"cmd /c "if not exist rd mkdir rd""#,
+            r#"cmd /c if exist "del me" type "del me""#,
+            r#"cmd /c echo "a & rd /s /q b""#,
+            r#"cmd /c "echo a ^& rd /s /q b""#,
+            r#"forfiles /p logs /c "cmd /c echo @path""#,
+            r#"cmd /c "if %A%==del echo x""#,
+            r#"cmd /c "if exist .git git status""#,
+            r#"cmd /c "git commit -m 'tidy; del old files'""#,
+            r#"cmd /c 'powershell -Command "Select-String ''cp|del'' a.txt"'"#,
+            "while read -r f; do git -C $f status; done",
+            "do { Get-Date } while ($false)",
+            "if ($a) { Get-Item x } else { Get-Item y }",
+        ] {
+            assert!(!is_delete_command(command), "must not be a delete: {command}");
+        }
+    }
+
+    #[test]
+    fn tool04_look_alikes_do_not_ask() {
+        for command in [
+            "find . -name '*.rs'",
+            "find . -name delete",
+            "find . -name '-delete'",
+            r"find . -type f -exec grep -l foo {} \;",
+            "find . -print0 | xargs -0 grep rm",
+            "cat names | xargs -n 1 echo rm",
+            "git branch | xargs -n 1 git log -1",
+            r"find . -name '*.rs' -exec git log -1 {} \;",
+            "ls | xargs -I{} cp {} backup/",
+            "docker ps -aq | xargs -I{} docker rm {}",
+            "docker ps -aq | xargs -I {} docker rm {}",
+            "Get-ChildItem | ForEach-Object Name",
+            "Get-ChildItem | ForEach-Object { $_.Name }",
+            "npx tsc --noEmit",
+            "npm install rimraf",
+            "Write-Output \"find . -delete\"",
+            "git commit -m 'xargs -0 rm'",
+            r#"grep -E "cp|rm" a.txt"#,
+            r#"bash -c "grep -E 'cp|rm' a.txt""#,
+            r#"powershell -NoProfile -Command "Select-String 'cp|del' a.txt""#,
+            "bash -c 'CI=1 npm test'",
+            "bash -c 'A=rm; echo $A'",
+            "make CC=gcc rm",
+            r#"bash -c "eval 'echo rm'""#,
+            r#"Write-Output "found $($a.Count) del $($b.Count)""#,
+            r#"Get-ChildItem | ForEach-Object { "$($_.Name) (rm) $(Get-Date)" }"#,
+            "git commit -m 'docs: describe $(RM) in the Makefile'",
+            r#"bash -c 'grep -rn "rmtree" src'"#,
+            r#"powershell -NoProfile -Command 'Get-ChildItem -Filter "*.ps1" | Select-String "Remove-Item"'"#,
+        ] {
+            assert!(!is_delete_command(command), "must not be a delete: {command}");
+        }
+        // 찾을 글이나 파일에 적을 글 속의 낱말로는 묻지 않는다.
+        for command in [
+            r#"bash -lc 'docker logs app 2>&1 | grep "shutdown"'"#,
+            r#"powershell -NoProfile -Command 'git log --oneline --grep="reboot"'"#,
+            r#"bash -c 'grep -rn "iex" .'"#,
+        ] {
+            assert!(!classify_command(command).critical && !obfuscated_within(command, 0), "{command}");
+        }
+        if cfg!(windows) {
+            for command in [
+                "@'\nclean:\n\t$(RM) *.o\n'@ | Set-Content Makefile",
+                "@'\nname=$(echo \"$1\" | cut -d'(' -f1)\nrm -f \"$name.tmp\"\n'@ | Set-Content run.sh",
+                "@'\n# don't push\nif ! git diff --quiet; then git reset --hard HEAD; fi\n'@ | Set-Content run.sh",
+            ] {
+                assert!(!is_delete_command(command), "must not be a delete: {command}");
+            }
+        }
+    }
+
+    /// `cmd /c` 줄의 경로는 cmd 가 읽는 대로 본다 — 안쪽 따옴표 뒤의 명령이 가리키는 밖의 경로를 놓치지 않고, 이름에
+    /// 공백이 있는 작업 폴더는 쪼개진 조각 때문에 밖으로 보지 않는다.
+    #[test]
+    fn paths_in_cmd_scripts_are_seen_the_way_cmd_sees_them() {
+        let dir = std::env::temp_dir().join(format!("connect perm space {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("my dir")).unwrap();
+        let file = dir.join("my dir").join("a.txt");
+        for command in [
+            format!(r#"cmd /c "cd "{}" && npm run build""#, dir.display()),
+            format!(r#"cmd /c "type "{}" & echo done""#, file.display()),
+            format!(r#"cmd /c type "{}""#, file.display()),
+            format!(r#"cmd /c 'powershell -Command "Get-Content ''{}''"'"#, file.display()),
+            // 안쪽 따옴표가 사라져 경로가 쪼개지는 줄도 밖으로 보지 않는다(실행하면 실패할 뿐이다).
+            format!(r#"bash -c 'cd "{}" && npm test'"#, dir.display()),
+            format!(r#"powershell -Command '$p = "{}"; Set-Content $p ok'"#, file.display()),
+        ] {
+            assert!(!shell_reads_outside(&command, &dir, &[]), "{command}");
+            assert!(!bash_touches_outside(&command, &dir), "{command}");
+        }
+        assert!(shell_reads_outside(r#"cmd /c "cd "my dir" & type ../../outside.txt""#, &dir, &[]));
+        if cfg!(windows) {
+            assert!(bash_touches_outside(r#"robocopy src """C:\Users\Public\my dir""" /e"#, &dir));
+            assert!(shell_reads_outside(r#"git clone """C:\Users\Public\my dir""" copy"#, &dir, &[]));
+            assert!(shell_reads_outside(r#"npm --prefix="""C:\Users\Public\my dir""" ls"#, &dir, &[]));
+            assert!(is_delete_command(r#"git push """--force""""#));
+            assert!(is_delete_command(r#"robocopy emptydir . """/MIR""""#));
+        }
+        // 따옴표로 감싼 프로그램으로 시작하는 줄은 경로가 아니다.
+        let tools = r#"cmd /c '"C:\Program Files\Microsoft Visual Studio\vcvars64.bat" && cl /c a.c'"#;
+        assert!(!shell_reads_outside(tools, &dir, &[]) && !bash_touches_outside(tools, &dir));
+        assert!(bash_touches_outside(r#"cmd /c "mkdir "new dir" & copy a.txt ../outside.txt""#, &dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// N-02 — 따옴표 · 플래그 사이에 숨은 중첩 셸의 삭제도 AUTO 에서 묻는다.
     #[test]
     fn n02_nested_shell_deletes_require_confirmation() {
@@ -1507,6 +1838,69 @@ mod tests {
             assert_eq!(confirmation_reason("execute", &input, &dir), None, "must not ask: {command}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 셸은 주석과 여러 줄 글 속의 `'` 를 따옴표로 읽지 않는다. 따옴표로 읽으면 그 뒤의 삭제가 글자로 보여 RUN 모드가 묻지 않고 실행한다.
+    #[cfg(windows)]
+    #[test]
+    fn an_apostrophe_in_a_comment_or_multi_line_text_does_not_hide_a_delete() {
+        for command in [
+            "# Let's clean the build folder\nRemove-Item -Recurse -Force build",
+            "Get-ChildItem # what's here\r\nRemove-Item a.txt",
+            "<# don't keep it #>\nRemove-Item a.txt",
+            "if ($true) { # it's old\n  Remove-Item a.txt\n}",
+            "bash -lc \"# don't stop\nrm -rf dist\"",
+            "bash -c @'\necho don\\'t\nrm a.txt\n'@",
+            "@'\n# it's old\nrm a.txt\n'@ | bash",
+            "@'\nimport os\n# don't\nos.system('del a.txt')\n'@ | python -",
+            "powershell -NoProfile -Command @'\nWrite-Output it`'s\nRemove-Item a.txt\n'@",
+            "$note = @'\nit's a note\n'@\nRemove-Item a.txt",
+            "cmd /c --% echo it's\nRemove-Item a.txt",
+            "cmd /c --% rd /s /q build",
+            "Write-Output “it's”\nRemove-Item a.txt",
+            "\"x $(Write-Output \"it's\")\"; Remove-Item a.txt",
+            "@\"\nbuilt: $(Remove-Item -Recurse dist)\n\"@ | Set-Content log.txt",
+            "$x = [xml]@'\n<a>it's</a>\n'@\nRemove-Item a.txt",
+            "bash -euo pipefail -c 'rm -rf dist'",
+            "@'\nrm -rf dist\n'@ | bash -s -- a",
+            "bash -login -c 'rm -rf dist'",
+            "git commit -m @'\nfix: don’t crash\n'@\n[IO.File]::Delete('x')",
+            "\"x $(Write-Output @\"\nsay “hi\n\"@; rm x) y\"",
+            // 둥근 따옴표는 글을 받는 bash·node 에게는 글자다.
+            "bash -c @'\necho don’t\nrm -rf dist\n'@",
+            "bash -lc @\"\necho “done\nrm -rf dist\n\"@",
+            "@'\necho don’t\nrm -rf dist\n'@ | wsl bash",
+            "node -e @\"\n// “a\nrequire('child_process').execSync('rm -rf dist')\n\"@",
+            "bash -c 'echo don’’t; rm -rf dist'",
+        ] {
+            assert!(is_delete_command(command), "must ask: {command}");
+        }
+        for command in ["shutdown /s", "rm -rf dist"] {
+            for command in [format!("git commit -m @'\nfix: don’t crash\n'@\n{command}"), format!("bash -c @'\necho don’t\n{command}\n'@")] {
+                assert!(classify_command(&command).critical, "critical: {command}");
+            }
+        }
+        let cwd = std::env::temp_dir();
+        for command in [
+            "# Remove-Item a.txt\nGet-ChildItem",
+            "Get-ChildItem # then rm -rf build",
+            "@'\nrm -rf build\ndon't\n'@ | Set-Content run.sh",
+            "@'\n#!/bin/sh\ncommand -v node >/dev/null || cat ../a.txt\n'@ | Set-Content run.sh",
+            "bash -lc 'echo \\\"cp|rm a.txt\\\"'",
+            "bash -lc 'cargo test \\\"graceful_shutdown\\\"'",
+            "powershell -NoProfile -Command \"Get-Content a.log | Select-String `\"shutdown`\"\"",
+            "& $env:ComSpec /c echo hi",
+            "PIN_FILE=\"../ci/a.toml\"",
+            "Get-Content app.log | Select-String \"shutdown\" | findstr node",
+            "rg -n \"rmtree\" . | Select-String python",
+            "git commit -m @'\nDon’t run shutdown /s\n'@",
+            "git commit -m 'Don’’t run shutdown /s'",
+            "bash -c @'\necho “don’t” run rm\n'@",
+        ] {
+            let input = serde_json::json!({ "command": command });
+            assert_eq!(confirmation_reason("execute", &input, &cwd), None, "must not ask: {command}");
+            assert!(!classify_command(command).critical, "not critical: {command}");
+        }
     }
 
     #[test]

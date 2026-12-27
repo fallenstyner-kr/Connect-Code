@@ -4748,7 +4748,7 @@ fn acquire_pooled_mcp(
     let extra = if crate::mcp_host::hosted() { format!("host:{}", crate::mcp_host::revision()) } else { String::new() };
     // 지문은 `${VAR}` 를 푼 뒤의 설정으로 만든다 — 원문으로 만들면 환경 변수가 바뀐 뒤에도 옛 값으로 연 연결을 다시 쓴다(plan/43 R-16).
     let key = crate::mcp_pool::McpPoolKey::for_config(&crate::mcp::expand_server_placeholders(&cfg, cwd), cwd, &extra);
-    pool.acquire(&key, || {
+    pool.acquire_within(&key, crate::mcp_pool::connect_wait_limit(cfg.request_timeout_ms), stop, || {
         mgr.connect_abortable(srv_name, cwd, stop)?;
         let lc = mgr.lifecycles.get_mut(srv_name).ok_or(crate::mcp::McpError::NotReady)?;
         let tools = lc.tools.clone();
@@ -4843,17 +4843,18 @@ async fn call_agent_server_once(
         }
         "anthropic" => {
             let url = format!("{base}/messages");
-            let body = json!({
+            let mut body = json!({
                 "model": server.model_id,
                 "max_tokens": server.max_tokens.max(256),
-                "temperature": server.temperature,
                 "system": system_prompt,
                 "messages": [
                     { "role": "user", "content": user_content_with_images(user_content, images, true) }
                 ]
             });
-            let mut body = body;
-            add_top_k(&mut body, server);
+            // T4: 4.7 이후 모델은 샘플링 인자를 거절한다 — 메인 에이전트와 같은 규칙. `top_p` 는 넘기지 않는다: 하위 에이전트의
+            // 기본값이 0.9 라, 둘 중 하나만 받는 모델에서 에이전트마다 다르게 정한 온도를 늘 밀어낸다.
+            let top_k = (server.top_k > 0).then_some(u64::from(server.top_k));
+            crate::provider::apply_anthropic_sampling(&mut body, &server.model_id, server.temperature, None, top_k);
             let mut req = client
                 .post(&url)
                 .timeout(whole_request_timeout)
@@ -6755,6 +6756,39 @@ required_tools:
             assert!(res.is_ok(), "{provider}: {res:?}");
             assert!(started.elapsed() >= Duration::from_millis(1400), "{provider} 가 느린 응답을 기다렸다");
         }
+    }
+
+    /// T4: Anthropic 하위 에이전트도 메인과 같은 샘플링 규칙을 따른다 — 4.7 이후는 temperature·top_p·top_k 를 거절한다.
+    /// 그 앞 모델에는 에이전트의 온도가 간다(기본 `top_p` 0.9 가 밀어내지 않는다).
+    #[tokio::test]
+    async fn t4_anthropic_sub_agent_sampling_follows_the_model() {
+        let ws = temp_ws("t4");
+        let reply = || (200u16, "application/json", vec![br#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#.to_vec()]);
+        let (base, seen) = scripted_server(vec![reply(), reply(), reply()]).await;
+        for (model_id, temperature) in [("claude-opus-4-8", 0.1), ("claude-sonnet-4-5", 1.5), ("claude-haiku-4-5", 0.1)] {
+            let server = AgentServerConfig {
+                base_url: base.clone(),
+                model_id: model_id.into(),
+                provider_type: "anthropic".into(),
+                temperature,
+                top_p: 0.9,
+                top_k: 40,
+                ..Default::default()
+            };
+            call_agent_server_once(&server, "sys", "hi", &[], 30, &ws, None).await.unwrap();
+        }
+        let sampling: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                (body.get("temperature").cloned(), body.get("top_p").cloned(), body.get("top_k").cloned())
+            })
+            .collect();
+        assert_eq!(sampling[0], (None, None, None), "4.7+ rejects sampling parameters");
+        assert_eq!(sampling[1], (Some(json!(1.0)), None, Some(json!(40))), "temperature is kept in 0..1");
+        assert_eq!(sampling[2], (Some(json!(0.1)), None, Some(json!(40))), "the agent's own temperature is sent");
     }
 
     #[tokio::test]
