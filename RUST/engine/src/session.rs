@@ -1753,10 +1753,20 @@ fn lowercase_match_char_index(text: &str, query_lower: &str) -> Option<usize> {
     })
 }
 
+/// 한 턴의 화면 표지·`[Context: …]` 와 사용자가 카드에 적은 메모는 한 메시지에 모인다. 그 메시지에서 메모 부분 — 메모는 늘 뒤에 붙는다.
+fn card_note_after_engine_text(text: &str) -> Option<&str> {
+    let start = text.trim_start();
+    if !crate::desktop::image_store::starts_with_marker(start) && !start.starts_with("[Context: ") {
+        return None;
+    }
+    text.rfind(&format!("\n\n{PERMISSION_NOTE_PREFIX}\n")).map(|at| &text[at + 2..])
+}
+
 /// 압축 요약 머리말 · 동적 `<system-reminder>` · `PRE_PROCESS` 서브 에이전트 주입 블록을 걷어낸
 /// 순수 사용자 입력 글 — 화면 복원(`restoreMessages`) · 자동 제목 · 대화 검색 · Markdown 내보내기용.
 /// 모델 컨텍스트(`conv["messages"]` · `load_history`)는 원본 그대로 유지한다. 보일 글이 없으면 `None`.
 fn without_compaction_preamble(text: &str) -> Option<&str> {
+    let text = card_note_after_engine_text(text).unwrap_or(text);
     let mut rest = if let Some(original) = text.strip_prefix(crate::p9_runtime::LATEST_ANCHOR_PREFIX) {
         original
     } else if text.starts_with(crate::p9_runtime::ANCHOR_PREFIX.trim_end()) {
@@ -2320,6 +2330,7 @@ pub fn export_markdown(record: &Value) -> String {
             continue;
         }
         let shown = if role == "user" {
+            let raw = card_note_after_engine_text(raw).unwrap_or(raw);
             if is_internal_synthetic_prompt(raw.trim()) {
                 continuing |= raw.trim_start().starts_with("[Incomplete Response Recovery]");
                 continue;
@@ -3672,6 +3683,21 @@ mod qa35_archive_tests {
         assert!(all.contains("보입니다."), "답은 그대로 보인다: {all}");
         assert!(search_conversations(&file, "Desktop Screenshot").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 화면과 한 메시지에 모인 승인 메모는 사용자의 말이라 보이고, 표지는 숨는다.
+    #[test]
+    fn a_card_note_sent_with_a_screen_is_still_shown() {
+        for engine_text in [crate::desktop::image_store::marker("abc123", 1440, 810), crate::desktop::image_store::RETIRED.to_string(), "[Context: a.rs]\nrules".to_string()] {
+            let (dir, file) = screenshot_session(&format!("{engine_text}\n\n{PERMISSION_NOTE_PREFIX}\n- desktop_act: 왼쪽 창만"));
+            let all = serde_json::to_string(&active_display_messages(&file)).unwrap();
+            let md = export_markdown(&export_record(&file).unwrap());
+            for text in [&all, &md] {
+                assert!(text.contains("왼쪽 창만"), "{text}");
+                assert!(!text.contains("Desktop Screenshot") && !text.contains("[Context: "), "{text}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

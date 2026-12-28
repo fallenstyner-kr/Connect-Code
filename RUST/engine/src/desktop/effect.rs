@@ -72,11 +72,11 @@ const LATIN_AGREE: &[&str] = &[
     "merge", "i agree",
 ];
 
-const UNSPACED_PAY: &str = "支付|付款|购买|購買|下单|下單|订购|訂購|結帳|结账|結賬|購入|注文|支払|予約する|결제|구매|주문|지불|ادفع|شراء|دفع|भुगतान|खरीद";
-const UNSPACED_DELETE: &str = "删除|刪除|移除|清空|卸载|解除安裝|削除|消去|ゴミ箱|삭제|제거|비우기|حذف|हटाएं|मिटाएं";
-const UNSPACED_SEND: &str = "发送|發送|傳送|发布|發佈|發布|分享|提交|送信|投稿|共有|公開|보내기|전송|게시|공유|제출|إرسال|نشر|مشاركة|भेजें|साझा";
-const UNSPACED_MOVE: &str = "移动|移動|重命名|重新命名|名前を変更|이동|이름 변경";
-const UNSPACED_AGREE: &str = "授权|授權|允许|允許|批准|安装|安裝|許可|承認|インストール|허용|승인|설치";
+const UNSPACED_PAY: &str = "支付|付款|购买|購買|下单|下單|订购|訂購|結帳|结账|結賬|購入|注文|支払|予約する|결제|구매|주문|지불|이체|송금|출금(?:[^액]|$)|구독|예약|기부(?:[^터]|$)|ادفع|شراء|دفع|भुगतान|खरीद";
+const UNSPACED_DELETE: &str = "删除|刪除|移除|清空|卸载|解除安裝|削除|消去|ゴミ箱|삭제|제거|비우기|저장 ?안 ?함|저장하지 ?않|초기화|포맷|حذف|हटाएं|मिटाएं";
+const UNSPACED_SEND: &str = "发送|發送|傳送|发布|發佈|發布|分享|提交|送信|投稿|共有|公開|보내기|전송|게시|공유|제출|초대|إرسال|نشر|مشاركة|भेजें|साझा";
+const UNSPACED_MOVE: &str = "移动|移動|重命名|重新命名|名前を変更|이동|이름 변경|바꾸기|덮어쓰기";
+const UNSPACED_AGREE: &str = "授权|授權|允许|允許|批准|安装|安裝|許可|承認|インストール|허용|승인|설치|동의|서명|배포|병합";
 
 /// 띄어쓰는 언어는 단어 경계를 요구하고(경계 문자를 소비하는 패턴 — Rust `regex` 에는 전후방 탐색이 없다),
 /// 띄어쓰지 않는 언어는 어디서든 일치한다.
@@ -94,7 +94,7 @@ static NAME_SEND: Lazy<Regex> = Lazy::new(|| word_pattern(LATIN_SEND, UNSPACED_S
 static NAME_MOVE: Lazy<Regex> = Lazy::new(|| word_pattern(LATIN_MOVE, UNSPACED_MOVE));
 static NAME_AGREE: Lazy<Regex> = Lazy::new(|| word_pattern(LATIN_AGREE, UNSPACED_AGREE));
 static HARMLESS: Lazy<Regex> =
-    Lazy::new(|| compile(r"(?i)^(?:orders|order (?:by|history)|posts$|bookings$|payments?$|shared|move (?:up|down))"));
+    Lazy::new(|| compile(r"(?i)^(?:orders|order (?:by|history)|posts$|bookings$|payments?$|shared|move (?:up|down)|구독자|(?:이체|송금|출금|구독|예약|기부) ?(?:내역|목록|현황))"));
 
 // ───────────────────── 앱 식별 · 키 판정 ─────────────────────
 
@@ -152,7 +152,7 @@ pub fn names_come_from_content(app_id: &str) -> bool {
 
 static WEB_CONTENT: Lazy<Regex> = Lazy::new(|| {
     compile(
-        r"(?i)^(?:chrome|msedge|firefox|brave|opera|vivaldi|iexplore|arc|thorium|chromium|msedgewebview2|electron|code|code - insiders|vscodium|cursor|windsurf|slack|discord|teams|ms-teams|whatsapp|signal|notion|obsidian|figma|postman|spotify|zoom|kakaotalk|line)(?:\.exe)?$",
+        r"(?i)^(?:chrome|msedge|firefox|brave|opera|vivaldi|iexplore|arc|thorium|chromium|msedgewebview2|electron|code|code - insiders|vscodium|cursor|windsurf|slack|discord|teams|ms-teams|whatsapp|signal|notion|obsidian|figma|postman|spotify|zoom|kakaotalk|line|whale|olk)(?:\.exe)?$",
     )
 });
 
@@ -348,6 +348,39 @@ mod tests {
     fn korean_payment_is_pay() {
         assert_eq!(named("결제하기"), Some(Kind::Pay));
         assert_eq!(named("주문 내역"), Some(Kind::Pay), "opensky 와 같이 묻는 쪽으로 틀린다");
+    }
+
+    #[test]
+    fn more_korean_buttons_are_asked_about() {
+        for (kind, names) in [
+            (Kind::Pay, &["이체", "송금하기", "출금", "구독", "예약하기", "기부하기", "구독 취소"][..]),
+            (Kind::Delete, &["저장 안 함", "저장 안함", "저장하지 않음", "저장하지 않고 닫기", "초기화", "디스크 포맷"]),
+            (Kind::Send, &["초대", "초대하기"]),
+            (Kind::Move, &["바꾸기", "모두 바꾸기", "이름 바꾸기", "덮어쓰기"]),
+            (Kind::Agree, &["동의", "동의하고 계속", "서명", "배포", "병합"]),
+        ] {
+            for name in names {
+                assert_eq!(named(name), Some(kind), "{name}");
+            }
+        }
+        assert_eq!(named("예약 내역 삭제"), Some(Kind::Delete), "해가 없는 앞부분이 뒤의 위험 단어를 가리지 않는다");
+    }
+
+    #[test]
+    fn ordinary_korean_buttons_are_not_asked_about() {
+        for name in [
+            "확인", "취소", "닫기", "다음", "이전", "저장", "다른 이름으로 저장", "열기", "검색", "새로 고침", "설정", "도움말", "여기부터 시작",
+            "거기부터 읽기", "지출금액", "출금액", "구독자", "예약 내역", "이체 내역", "구독 목록", "복사", "붙여넣기", "실행 취소",
+        ] {
+            assert_eq!(named(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn more_apps_show_web_content() {
+        for exe in ["whale.exe", "olk.exe"] {
+            assert!(names_come_from_content(exe), "{exe}");
+        }
     }
 
     #[test]

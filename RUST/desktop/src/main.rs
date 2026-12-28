@@ -586,6 +586,14 @@ fn release_desktop_control(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cm
     let _ = proxy.send_event(Cmd::DesktopMarks(None));
 }
 
+/// 엔진이 끝났다 — 그 엔진의 화면 제어를 풀고, 답을 받을 곳이 없어진 승인·질문 카드를 닫는다. 끝나기 직전의 출력이 창을 다시
+/// 접었을 수 있으므로 엔진이 **끝난 뒤에** 부른다.
+fn clear_after_engine_exit(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
+    release_desktop_control(ctx, proxy);
+    const CLOSE: &str = "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.closeLeftCards()";
+    let _ = proxy.send_event(Cmd::EvalFireAndForget(CLOSE.into()));
+}
+
 const BRAIN_NOTES_LIST: &str = "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onBrainNotesList";
 
 /// DT-04: 노트 목록을 뒤에서 만들어 `function` 에 보낸다 — 큰 볼트를 훑는 동안 IPC 워커(중지 · 승인 응답)를 붙잡지 않는다.
@@ -696,7 +704,7 @@ fn stop_run_before_leaving(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cm
     let pid = ctx.engine.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(std::process::Child::id);
     shutdown_warm_engine(&ctx.workspace, &ctx.engine, &ctx.engine_busy);
     // 끊긴 엔진의 읽기 스레드는 세대가 달라 화면 제어를 풀지 않는다 — 여기서 푼다(DT-03).
-    release_desktop_control(ctx, proxy);
+    clear_after_engine_exit(ctx, proxy);
     if was_running {
         // DT-02: 사용자가 알고 끊은 실행이다 — 다음 시작이 "비정상 종료" 로 적기 전에 중지로 남긴다.
         record_interrupted_turn(ctx, true);
@@ -4205,6 +4213,13 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
                             thread::sleep(lifetime);
                             let _ = proxy.send_event(Cmd::DesktopMarksExpired(generation));
                         });
+                    } else if mark_overlay::has_marks(&payload) {
+                        // 모델은 보였다고 알고 있다 — 사용자에게는 안 보인다고 알린다. 답을 기다리는 호출이라 창 스레드 밖에서 보낸다.
+                        let proxy = proxy_for_marks.clone();
+                        thread::spawn(move || {
+                            let text = tr!("AI 가 화면에 그린 표시를 띄우지 못했습니다.", "The marks the AI drew on the screen could not be shown.");
+                            let _ = eval_message(&proxy, &notice(&text, &tr!("화면 표시", "Screen marks"), "warning"));
+                        });
                     }
                 }
             }
@@ -4603,7 +4618,7 @@ fn interrupt_and_run_now(
         }
     }
     // DT-03: 끊긴 실행의 화면 제어(Esc 감시 · 캡처 제외)를 남기지 않는다 — 옛 읽기 스레드는 세대가 달라 풀지 않는다.
-    release_desktop_control(ctx, proxy);
+    clear_after_engine_exit(ctx, proxy);
     // 이전 턴 스트림을 깨끗이 닫고 새 실행이 dropStreamAfterStop 에 걸리지 않게 해제한다.
     let _ = eval_call(
         proxy,
@@ -4826,6 +4841,7 @@ fn stop_current_and_return_queue(ctx: &Ctx, proxy: &tao::event_loop::EventLoopPr
             let _ = c.wait();
         }
     }
+    clear_after_engine_exit(ctx, proxy);
     if still_busy {
         record_interrupted_turn(ctx, true);
         if let Some(pid) = killed_engine {
@@ -5142,10 +5158,8 @@ fn start_engine(
             // plan/43 R-07: 중지·전환으로 세대가 바뀐 낡은 읽기 스레드는 건드리지 않는다 — 그 사이 시작한 새 턴의
             // Esc 감시·캡처 제외를 풀어 버리기 때문이다(중지 경로가 이미 `end_session` 을 불렀다).
             if ctx_for_tree.stop_epoch.load(Ordering::SeqCst) == my_epoch {
-                ctx_for_tree.desktop_ctl.end_session();
-                let _ = proxy.send_event(Cmd::DesktopFold(false));
-                // 번호·표시는 끝난 엔진의 것이라 더는 고를 수 없다.
-                let _ = proxy.send_event(Cmd::DesktopMarks(None));
+                // 번호·표시·카드는 끝난 엔진의 것이라 더는 고를 수 없다.
+                clear_after_engine_exit(&ctx_for_tree, &proxy);
             }
             // SH-01(코드감사 2026-12-01): 예전엔 `saw_stream_end` 가 "이 자식 프로세스가 사는 동안
             // 한 번이라도 streamEnd 를 봤는가" 였다 — 상주 데몬이라 1번째 턴만 성공하면 그 뒤로
@@ -13126,7 +13140,20 @@ mod tests {
         let at = src.find("plan/43 R-07").expect("marker");
         let tail: String = src[at..].chars().take(500).collect();
         assert!(tail.contains("stop_epoch.load(Ordering::SeqCst) == my_epoch"));
-        assert!(tail.contains("desktop_ctl.end_session()"));
+        assert!(tail.contains("clear_after_engine_exit("));
+    }
+
+    /// 중지는 엔진을 끝낸 **뒤에** 화면 제어를 다시 풀고 남은 카드를 닫는다 — 기다리는 동안 온 `permissionResolved` 가 창을 다시 접는다.
+    #[test]
+    fn stopping_clears_the_screen_state_again_after_the_engine_is_gone() {
+        let src = &include_str!("main.rs").replace("\r\n", "\n");
+        let start = src.find("fn stop_current_and_return_queue(").unwrap();
+        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        let killed = body.rfind("c.wait()").expect("kill");
+        assert!(body[killed..].contains("clear_after_engine_exit(ctx, proxy)"));
+        let enh = include_str!("overlay_enhancements.js");
+        assert!(enh.contains("closeLeftCards: closeLeftCards"));
+        assert!(enh.contains("if (!obj.continues) setDesktopSession(false);"), "이어지는 실행은 표시를 유지한다");
     }
 
     /// plan/43 R-29: MCP 연결 수 배지는 28px 단추 안에서 흐름을 차지하지 않는다(좁은 창에서 단추 밖으로 넘치던 것).

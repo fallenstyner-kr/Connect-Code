@@ -1,6 +1,6 @@
 //! 플랫폼 경계. 위쪽 모듈(contract·effect·guard·runner·review)은 이 트레이트만 안다.
 
-use super::background::{BgMsg, Candidate, Invoked};
+use super::background::{BgMsg, Candidate, Invoked, OpenMenus};
 use super::contract::KnownApp;
 use serde::Serialize;
 
@@ -329,6 +329,11 @@ pub trait DesktopDriver: Send + Sync {
     fn key_up(&self, key: Key) -> Result<(), DesktopError>;
     fn type_char(&self, unit: &TypeUnit) -> Result<(), DesktopError>;
     fn open(&self, app: KnownApp) -> Result<OpenResult, DesktopError>;
+    /// `open` 과 같되 여는 동안 `cancel` 이 참이 되면 기다리지 않고 돌아온다.
+    fn open_until(&self, app: KnownApp, cancel: &dyn Fn() -> bool) -> Result<OpenResult, DesktopError> {
+        let _ = cancel;
+        self.open(app)
+    }
     // ── P4-4: 긴급 중단 감시
     /// 사용자 입력 감시를 시작한다. 돌려준 값을 드롭하면 끝난다. 시작할 수 없으면 오류 — 비상 정지 없이는 입력을 보내지 않는다(결정 E-4).
     fn start_input_monitor(&self, bus: std::sync::Arc<super::interrupt::InterruptBus>) -> Result<Box<dyn std::any::Any + Send>, DesktopError> {
@@ -364,6 +369,10 @@ pub trait DesktopDriver: Send + Sync {
         let _ = (pid, start);
         Vec::new()
     }
+    /// 대상 프로세스가 아직 살아 있는가 — 창이 최소화됐어도 참이다.
+    fn bg_alive(&self, pid: u32, start: u64) -> bool {
+        !self.bg_windows(pid, start).is_empty()
+    }
     /// 대상 창만 그린 화면과 그 영역.
     fn bg_capture(&self, pid: u32, start: u64) -> Result<(Frame, Rect), DesktopError> {
         let _ = (pid, start);
@@ -377,10 +386,19 @@ pub trait DesktopDriver: Send + Sync {
         let _ = (window, p);
         Invoked::Unsupported
     }
+    /// `bg_invoke` 와 같되 기다리는 동안 `cancel` 이 참이 되면 아직 누르지 않은 요청을 거둔다.
+    fn bg_invoke_until(&self, window: &WindowRef, p: Point, cancel: &dyn Fn() -> bool) -> Invoked {
+        let _ = cancel;
+        self.bg_invoke(window, p)
+    }
     /// 대상 앱에 열려 있는 메뉴·펼침 목록의 수. 앞 창을 바꾸면 닫히므로, 늘었으면 원래 창을 바로 되돌리지 않는다.
     fn bg_popups(&self, pid: u32, start: u64) -> usize {
         let _ = (pid, start);
         0
+    }
+    /// `bg_popups` 와 같되 따로 뜬 창과 창 안에 그려진 것을 나눠, 읽지 못한 것을 "없음" 과 가른다.
+    fn bg_open_menus(&self, pid: u32, start: u64) -> OpenMenus {
+        OpenMenus { windows: 0, inside: Some(self.bg_popups(pid, start)) }
     }
     fn bg_post(&self, window: &WindowRef, message: &BgMsg) -> Result<(), DesktopError> {
         let _ = (window, message);

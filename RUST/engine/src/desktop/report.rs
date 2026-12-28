@@ -1,7 +1,7 @@
 //! `desktop_act` 결과 조립 — 모델이 읽는 문구와 JSON. 플랫폼과 무관한 순수 함수다.
 //!
 //! 입력한 글자는 결과·로그 어디에도 넣지 않는다 — 길이만 남긴다(plan_skydive 00 §3).
-use super::contract::{Action, Batch};
+use super::contract::{is_chord, is_known_action, is_known_effect, normalize_app, normalize_shortcut, Action, Batch, MAX_LABEL_CHARS};
 use super::runner::RunReport;
 use super::Stop;
 use serde_json::{json, Value};
@@ -35,18 +35,50 @@ pub fn typed_lengths(batch: &Batch, from: usize, upto: usize) -> Vec<Value> {
         .collect()
 }
 
-/// 실행 로그에 넘기는 입력 사본 — `type` 단계의 글을 `"<n chars>"` 로 바꾼다.
+/// 출력 이벤트·실행 로그에 넘기는 입력 사본 — 뜻이 정해진 값(동작 이름·단축키·앱 이름·좌표)만 남기고 나머지는 `"<n chars>"` 로
+/// 바꾼다. 모델이 모양을 틀려도(`"Type"`, 글자로 보낸 `steps`) 입력하려던 글이 남지 않는다.
 pub fn masked_input(input: &Value) -> Value {
-    let mut copy = input.clone();
-    if let Some(steps) = copy.get_mut("steps").and_then(Value::as_array_mut) {
-        for step in steps {
-            if step.get("action").and_then(Value::as_str) == Some("type") {
-                let n = step.get("text").and_then(Value::as_str).map(|t| t.chars().count()).unwrap_or(0);
-                step["text"] = json!(format!("<{n} chars>"));
-            }
-        }
-    }
-    copy
+    let Some(fields) = input.as_object() else { return hidden(input) };
+    let binds = matches!(fields.get("action").and_then(Value::as_str), Some("list" | "bind" | "unbind"));
+    let shown = |key: &str, value: &Value| match (key, value) {
+        ("steps", Value::Array(steps)) => Value::Array(steps.iter().map(masked_step).collect()),
+        ("action" | "app", Value::String(_)) if binds => value.clone(),
+        ("display" | "duration_ms" | "fps" | "max_frames" | "stop_on_stable_ms", Value::Number(_)) => value.clone(),
+        _ => hidden(value),
+    };
+    Value::Object(fields.iter().map(|(key, value)| (key.clone(), shown(key, value))).collect())
+}
+
+fn masked_step(step: &Value) -> Value {
+    let Some(fields) = step.as_object() else { return hidden(step) };
+    let action = fields.get("action").and_then(Value::as_str).unwrap_or("");
+    let known = |key: &str, value: &Value| match value {
+        Value::String(text) => match key {
+            "action" => is_known_action(text),
+            "effect" => is_known_effect(text),
+            "text" => match action {
+                "press" => is_chord(&normalize_shortcut(text)),
+                "open" => normalize_app(text).is_some(),
+                "label" => text.chars().count() <= MAX_LABEL_CHARS,
+                _ => false,
+            },
+            _ => false,
+        },
+        Value::Number(_) => matches!(key, "x" | "y" | "dy" | "seconds"),
+        Value::Array(parts) => key == "size" && parts.iter().all(Value::is_number),
+        _ => false,
+    };
+    Value::Object(fields.iter().map(|(key, value)| (key.clone(), if known(key, value) { value.clone() } else { hidden(value) })).collect())
+}
+
+/// 글의 길이만. `null` 과 참·거짓은 글이 아니다.
+fn hidden(value: &Value) -> Value {
+    let chars = match value {
+        Value::Null | Value::Bool(_) => return value.clone(),
+        Value::String(text) => text.chars().count(),
+        other => other.to_string().chars().count(),
+    };
+    json!(format!("<{chars} chars>"))
 }
 
 /// 멈춘 이유를 모델이 읽는 영어 한 줄로. `ran` 은 끝낸 단계의 끝 위치(0부터).
@@ -57,6 +89,7 @@ pub fn stopped_detail(stop: &Stop, ran: usize) -> String {
         Stop::TargetChanged => format!("The target changed before step {}. Nothing more was sent. Take a new look and ask again. If the pointer or the target is on another display, take a screenshot of that display first (display=N).", ran + 1),
         Stop::OwnWindow => "That point is inside Connect Code itself. Click the target app's window first, or ask the user to move Connect Code.".into(),
         Stop::ElevatedWindow => "That window runs as administrator. Windows blocks input to it. Ask the user to do this step.".into(),
+        Stop::AppNotSeen => "The app opened by an earlier step was not seen coming to the front, so the keys were not sent to the window that is there now. Look at the new image: if the app is open, click it or type into it now; if it is not, open it again.".into(),
         Stop::DisplayChanged => "The display setup changed (a display was added, removed or rearranged). Nothing more was sent. Take a new screenshot.".into(),
         Stop::NeedsApproval { .. } => "The next step needs the user's approval again. Nothing more was sent.".into(),
         Stop::Uncertain => "The control did not change to the expected state. Inspect the new image. Do not click it again.".into(),
@@ -67,6 +100,7 @@ pub fn stopped_detail(stop: &Stop, ran: usize) -> String {
         Stop::OffTargetWindow => "That point is covered by another window or is not part of the bound app, so it was not sent. Ask the user to uncover it.".into(),
         Stop::SecretField => "The text was not sent from this point on: the focused text box could not be identified and the bound window has a password field (or cannot be read). Click the target text box first (a background window may have no keyboard focus), or ask the user to type it.".into(),
         Stop::TargetGone => "The bound app closed or its window changed owner. The binding was released. Nothing more was sent.".into(),
+        Stop::TargetHidden => "The bound app is still running but has no window on screen (minimized, hidden or on another virtual desktop). It stays connected. Nothing more was sent. Ask the user to show the window, then take a screenshot.".into(),
         Stop::Busy => "The app is still processing an earlier action, so this step was not sent. Wait a moment, take a screenshot and try again.".into(),
         Stop::Os(why) => os_detail(why),
     }
@@ -236,6 +270,63 @@ mod tests {
         assert_eq!(masked["steps"][1]["text"], "ctrl+s");
         assert!(!masked.to_string().contains("secret"));
         assert!(input.to_string().contains("secret-token"), "원본은 건드리지 않는다");
+    }
+
+    /// 모델이 모양을 틀려도 입력하려던 글은 남지 않는다.
+    #[test]
+    fn a_malformed_call_never_shows_the_text_it_wanted_to_type() {
+        const SECRET: &str = "hunter2 secret";
+        for input in [
+            json!({ "steps": [{ "action": "Type", "text": SECRET, "effect": "none" }] }),
+            json!({ "steps": [{ "action": "type_text", "value": SECRET }] }),
+            json!({ "steps": [{ "type": SECRET }, SECRET] }),
+            json!({ "steps": [{ "action": SECRET, "effect": SECRET }] }),
+            json!({ "steps": [{ "action": "press", "text": SECRET, "effect": "none" }, { "action": "open", "text": SECRET, "effect": "none" }] }),
+            json!({ "steps": format!("[{{\"action\":\"type\",\"text\":\"{SECRET}\"}}]") }),
+            json!({ "steps": { "action": "type", "text": SECRET } }),
+            json!({ "steps": [], "text": SECRET, "action": SECRET }),
+            json!({ "_raw": format!("{{\"steps\":[{{\"text\":\"{SECRET}") }),
+            json!(SECRET),
+        ] {
+            let masked = masked_input(&input).to_string();
+            assert!(!masked.contains("hunter2"), "{input} -> {masked}");
+            assert!(masked.contains("chars>"), "길이는 남긴다: {masked}");
+        }
+        // 숫자로 보낸 글(PIN 등)도 가린다.
+        let pin = masked_input(&json!({ "steps": [{ "action": "type", "text": 482913, "effect": "none" }] }));
+        assert!(!pin.to_string().contains("482913"), "{pin}");
+    }
+
+    /// 뜻이 정해진 값은 그대로 남아 기록을 읽을 수 있다.
+    #[test]
+    fn a_valid_call_keeps_its_shape_in_the_log() {
+        for input in [
+            json!({ "steps": [
+                { "action": "open", "text": "Google Chrome", "effect": "none" },
+                { "action": "click", "x": 500, "y": 20.5, "effect": "pay" },
+                { "action": "scroll", "dy": -300, "effect": "none" },
+                { "action": "press", "text": "Ctrl+S", "effect": "none" },
+                { "action": "wait", "seconds": 0.5, "effect": "none" },
+                { "action": "label", "x": 1, "y": 2, "text": "여기를 누르세요", "effect": "none" },
+                { "action": "box", "x": 1, "y": 2, "size": [10, 20], "effect": "none" },
+            ], "dry_run": true }),
+            json!({ "display": 2 }),
+            json!({ "duration_ms": 1500, "fps": 2, "max_frames": 4, "stop_on_stable_ms": 300 }),
+            json!({ "action": "bind", "app": "notepad" }),
+            json!({ "action": "list" }),
+            json!({}),
+            Value::Null,
+        ] {
+            assert_eq!(masked_input(&input), input);
+        }
+    }
+
+    #[test]
+    fn contract_errors_do_not_repeat_the_text() {
+        for (action, text) in [("press", "hunter2 secret"), ("open", "hunter2 secret"), ("hunter2 secret", "x")] {
+            let error = parse(&json!({ "steps": [{ "action": action, "text": text, "effect": "none" }] })).unwrap_err().to_string();
+            assert!(!error.contains("hunter2"), "{error}");
+        }
     }
 
     #[test]

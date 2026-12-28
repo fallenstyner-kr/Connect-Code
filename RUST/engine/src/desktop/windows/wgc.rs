@@ -40,9 +40,10 @@ enum Request {
     Close,
 }
 
+static WORKER: OnceLock<Option<Sender<Request>>> = OnceLock::new();
+
 fn worker() -> Option<&'static Sender<Request>> {
-    static TX: OnceLock<Option<Sender<Request>>> = OnceLock::new();
-    TX.get_or_init(|| {
+    WORKER.get_or_init(|| {
         let (tx, rx) = channel();
         std::thread::Builder::new().name("desktop-wgc".into()).spawn(move || serve(rx)).ok()?;
         Some(tx)
@@ -57,9 +58,9 @@ pub fn capture(rect: Rect) -> Option<Frame> {
     answer.recv_timeout(REPLY).ok().flatten()
 }
 
-/// 세션을 바로 닫는다 — 화면 제어가 끝났거나 비상 정지.
+/// 세션을 바로 닫는다 — 화면 제어가 끝났거나 비상 정지. 쓴 적이 없으면 스레드를 만들지 않는다.
 pub fn close() {
-    if let Some(tx) = worker() {
+    if let Some(Some(tx)) = WORKER.get() {
         let _ = tx.send(Request::Close);
     }
 }

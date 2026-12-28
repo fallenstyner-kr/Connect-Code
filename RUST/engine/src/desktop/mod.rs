@@ -79,18 +79,38 @@ pub enum ExecutionMode {
 }
 
 impl ExecutionMode {
-    fn from_setting(value: Option<&str>) -> Self {
-        match value.map(str::trim) {
-            None | Some("") | Some("drive") => ExecutionMode::Drive,
-            Some("background") => ExecutionMode::Background,
-            _ => ExecutionMode::DryRun,
+    /// 적지 않았으면 `drive`. 모르는 글자와 글자가 아닌 값은 실제 입력을 하지 않는 dry-run 이다.
+    fn from_setting(value: Option<&Value>) -> Self {
+        match value {
+            None | Some(Value::Null) => ExecutionMode::Drive,
+            Some(v) => match v.as_str().map(str::trim) {
+                Some("" | "drive") => ExecutionMode::Drive,
+                Some("background") => ExecutionMode::Background,
+                _ => ExecutionMode::DryRun,
+            },
         }
     }
 }
 
+/// `desktop.executionMode` 에 정해지지 않은 값이 적혀 있으면 사용자에게 알릴 말.
+pub fn execution_mode_problem(s: &crate::config::Settings) -> Option<String> {
+    let desk = DesktopSettings::from_settings(s);
+    let value = s.raw_get("desktop.executionMode")?;
+    let wrong = desk.execution_mode == ExecutionMode::DryRun && value.as_str().map(str::trim) != Some("dry-run");
+    (desk.enabled && wrong).then(|| {
+        crate::i18n::tr(
+            "설정 desktop.executionMode 의 값이 올바르지 않아 화면 제어를 dry-run(입력 없음)으로 실행합니다. drive, dry-run, background 중 하나로 고쳐 주세요.",
+            "The setting desktop.executionMode has a value that is not valid, so desktop control runs as a dry-run (no input). Use drive, dry-run or background.",
+        )
+    })
+}
+
 /// `/desktop dry-run <요청>` 이면 `<요청>` — 그 지시 한 번만 Dry-run 이다.
 pub fn dry_run_command(prompt: &str) -> Option<&str> {
-    let rest = prompt.trim_start().strip_prefix("/desktop dry-run")?;
+    const HEAD: &str = "/desktop dry-run";
+    let prompt = prompt.trim_start();
+    // 대소문자가 다르다고 보통 지시로 넘기면 실제로 실행된다.
+    let rest = prompt.get(..HEAD.len()).filter(|h| h.eq_ignore_ascii_case(HEAD)).map(|_| &prompt[HEAD.len()..])?;
     rest.starts_with(char::is_whitespace).then(|| rest.trim()).filter(|r| !r.is_empty())
 }
 
@@ -135,7 +155,7 @@ impl DesktopSettings {
             approval_timeout_ms: s.raw_u64("desktop.approvalTimeoutMs", 24_000).clamp(5_000, 120_000),
             ask_before: review::AskBefore::from_setting(s.raw_str("desktop.askBefore").unwrap_or("matters")),
             share_control_names: s.raw_bool("desktop.shareControlNames", false),
-            execution_mode: ExecutionMode::from_setting(s.raw_str("desktop.executionMode")),
+            execution_mode: ExecutionMode::from_setting(s.raw_get("desktop.executionMode")),
             dry_run_ask_card: s.raw_bool("desktop.dryRunAskCard", false),
             fold_host_window: s.raw_bool("desktop.foldHostWindow", false),
         }
@@ -205,6 +225,15 @@ fn availability_on(s: &crate::config::Settings, effective_window: u32, windows: 
 /// 모델이 목록에 없는 도구 이름을 불러도(`desktop.enabled=false` 인데 `desktop_screenshot` 등) 실행하지 않게 하는 마지막 문이다.
 pub fn execution_allowed(s: &crate::config::Settings) -> Result<(), Unavailable> {
     availability(s, u32::MAX)
+}
+
+/// 설정한 컨텍스트 크기(`contextWindow.maxTokens`). 없으면 기본값 — 서버에서 읽은 크기는 실행 중에만 안다.
+pub fn configured_window(s: &crate::config::Settings) -> u32 {
+    s.raw
+        .pointer("/contextWindow/maxTokens")
+        .and_then(Value::as_u64)
+        .filter(|&n| n >= 2_048)
+        .map_or(crate::compact::DEFAULT_WINDOW_TOKENS, |n| n.min(2_000_000) as u32)
 }
 
 /// `/status`·`doctor` 한 줄 — `데스크톱 제어: 꺼짐 | 사용 가능 | …`.
@@ -304,6 +333,11 @@ fn act_availability_with(
     Ok(())
 }
 
+/// 화면 표시(`label`·`box`·`line`·번호)를 그릴 Connect Code 데스크톱 창이 있는가 — 터미널·비대화형·IDE 브리지에는 없다.
+pub fn can_show_marks(terminal: bool, host_control: bool) -> bool {
+    host_control && !terminal && std::env::var(HOST_ENV).as_deref() == Ok("1") && std::env::var_os(BRIDGE_ENV).is_none()
+}
+
 /// 모델에게 줄 도구 정의. `desktop_screenshot` 은 읽기라 `ReadOnly` 가시성에서도 보이고,
 /// `desktop_act` 는 `ACT_EXPOSED` 이고 `act_availability` 를 통과할 때만 더해진다.
 pub fn definitions(
@@ -375,8 +409,8 @@ fn act_definition(dry_run: bool) -> Value {
                                 "action": { "enum": ["open", "move", "click", "double_click", "right_click", "scroll", "press", "type", "wait", "label", "box", "line"] },
                                 "x": { "type": "number", "minimum": 0, "maximum": 1000 },
                                 "y": { "type": "number", "minimum": 0, "maximum": 1000 },
-                                "text": { "type": "string", "description": "Literal text to type, a key chord such as ctrl+s, or an app name from the allowed list." },
-                                "dy": { "type": "integer", "description": "Scroll amount. Positive is down." },
+                                "text": { "type": "string", "description": format!("type: literal text. press: a key chord such as ctrl+s. label: the words to show. open: one of {}.", contract::APP_NAMES.join(", ")) },
+                                "dy": { "type": "integer", "description": "Scroll amount. Positive is down. 100 is one wheel notch (about three lines)." },
                                 "seconds": { "type": "number", "description": "wait only, 0.1–5." },
                                 "size": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "box and line only: [width, height] on the same 0–1000 grid. label, box and line only draw on the user's screen to point something out; they never click." },
                                 "effect": { "enum": ["none", "pay", "delete", "run", "send", "move", "agree"], "description": "What this step may cause. Say none only if it only changes the view or text." }
@@ -439,6 +473,10 @@ pub enum Stop {
     Cancelled,
     UserTookOver,
     TargetChanged,
+    /// `open` 으로 연 앱이 앞에 오는 것을 보지 못했는데 다음 단계가 키 입력이다 — 그때 앞에 있는 다른 창으로 간다.
+    AppNotSeen,
+    /// 백그라운드: 연결한 앱은 살아 있는데 화면에 창이 없다(최소화·다른 가상 데스크톱) — 연결은 그대로 둔다.
+    TargetHidden,
     DisplayChanged,
     ElevatedWindow,
     OwnWindow,
@@ -473,6 +511,8 @@ impl Stop {
             Stop::Cancelled => "cancelled",
             Stop::UserTookOver => "user-took-over",
             Stop::TargetChanged => "target-changed",
+            Stop::AppNotSeen => "app-not-seen",
+            Stop::TargetHidden => "target-hidden",
             Stop::DisplayChanged => "display-changed",
             Stop::ElevatedWindow => "elevated-window",
             Stop::OwnWindow => "own-window",
@@ -535,7 +575,7 @@ pub struct HeldFront {
     /// 대상 앱.
     pub pid: u32,
     /// 메뉴를 열기 전의 수 — 이보다 많으면 아직 열려 있다.
-    pub popups: usize,
+    pub popups: background::OpenMenus,
     pub driver: std::sync::Arc<dyn driver::DesktopDriver>,
 }
 
@@ -552,20 +592,28 @@ pub struct UserClick {
     pub card_window: Option<driver::WindowRef>,
 }
 
-impl RunState {
-    /// 메뉴 때문에 앞에 둔 앱이 아직 앞이면 사용자의 창으로 되돌린다.
-    pub fn release_front(&mut self) {
-        if let Some(held) = self.bg_held.take() {
-            if held.driver.foreground().is_some_and(|w| w.pid == held.pid) {
-                held.driver.activate(&held.user);
-            }
+impl HeldFront {
+    /// 앞에 둔 앱이 아직 앞이면 사용자의 창으로 되돌린다. 창이 답할 때까지 몇 초 걸릴 수 있다 — 블로킹에서 부른다.
+    pub fn give_back(self) {
+        if self.driver.foreground().is_some_and(|w| w.pid == self.pid) {
+            self.driver.activate(&self.user);
         }
     }
+}
 
+impl RunState {
     /// 새 지시를 시작한다 — 지시 단위 상태를 지운다.
     pub fn start_prompt(&mut self) {
         self.force_dry_run = false;
         self.last_dry_run = None;
+    }
+
+    /// 다른 대화가 됐다 — 앞 대화에서 본 화면과 고른 모니터·앱을 잊는다.
+    pub fn forget_screen(&mut self) {
+        self.bound = None;
+        self.grid = None;
+        self.seen = None;
+        self.numbers = None;
     }
 }
 
@@ -573,6 +621,27 @@ impl RunState {
 pub struct InputMonitor {
     pub bus: std::sync::Arc<interrupt::InterruptBus>,
     pub guard: Box<dyn std::any::Any + Send>,
+    /// 이 PC 의 화면을 제어하는 중이라는 표시([`claim_screen`]).
+    pub claim: Option<std::fs::File>,
+}
+
+/// 이 PC 의 화면 제어를 이 실행이 맡는다. 파일을 닫으면(프로세스가 죽어도) 풀린다. 다른 창이 제어하는 중이면 `Err`.
+/// 잠글 수 없는 파일 시스템이면 표시 없이 쓴다 — 잠금 때문에 기능이 막히지 않게.
+pub fn claim_screen() -> Result<Option<std::fs::File>, ()> {
+    claim_at(&crate::session::data_root().join("desktop-control.lock"))
+}
+
+fn claim_at(path: &std::path::Path) -> Result<Option<std::fs::File>, ()> {
+    let open = || {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::File::options().create(true).truncate(false).read(true).write(true).open(path).ok()
+    };
+    let Some(file) = open() else { return Ok(None) };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(()),
+        Err(std::fs::TryLockError::Error(_)) => Ok(None),
+    }
 }
 
 impl std::fmt::Debug for InputMonitor {
@@ -586,11 +655,55 @@ mod dry_run_tests {
     use super::*;
 
     #[test]
+    fn only_one_run_controls_the_screen_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("connect-claim-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("desktop-control.lock");
+        let first = claim_at(&path).unwrap();
+        assert!(first.is_some());
+        assert!(claim_at(&path).is_err(), "다른 창이 제어하는 중");
+        drop(first);
+        assert!(claim_at(&path).unwrap().is_some(), "끝나면 다시 맡을 수 있다");
+        // 잠글 파일을 만들 수 없으면 막지 않는다.
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        assert!(claim_at(&dir.join("folder")).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_chat_forgets_the_screen_of_the_last_one() {
+        let grid = driver::GridSel { layout: 1, rect: driver::Rect { x: 64, y: 0, width: 32, height: 32 } };
+        let mut state = RunState { grid: Some(grid), ..Default::default() };
+        state.forget_screen();
+        assert!(state.grid.is_none() && state.seen.is_none() && state.bound.is_none() && state.numbers.is_none());
+    }
+
+    #[test]
     fn unknown_execution_mode_falls_back_to_dry_run() {
+        let mode = |v: Value| ExecutionMode::from_setting(Some(&v));
         assert_eq!(ExecutionMode::from_setting(None), ExecutionMode::Drive);
-        assert_eq!(ExecutionMode::from_setting(Some("drive")), ExecutionMode::Drive);
-        assert_eq!(ExecutionMode::from_setting(Some("dry-run")), ExecutionMode::DryRun);
-        assert_eq!(ExecutionMode::from_setting(Some("Drvie")), ExecutionMode::DryRun);
+        assert_eq!(mode(json!(null)), ExecutionMode::Drive);
+        assert_eq!(mode(json!("")), ExecutionMode::Drive);
+        assert_eq!(mode(json!("drive")), ExecutionMode::Drive);
+        assert_eq!(mode(json!("background")), ExecutionMode::Background);
+        for wrong in [json!("dry-run"), json!("Drvie"), json!(true), json!(1), json!(["dry-run"]), json!({ "mode": "drive" })] {
+            assert_eq!(mode(wrong.clone()), ExecutionMode::DryRun, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn only_a_wrong_execution_mode_is_reported() {
+        let problem = |desktop: Value| {
+            let mut s = crate::config::Settings::default();
+            s.raw["desktop"] = desktop;
+            execution_mode_problem(&s).is_some()
+        };
+        assert!(problem(json!({ "enabled": true, "executionMode": true })));
+        assert!(problem(json!({ "enabled": true, "executionMode": "dryrun" })));
+        assert!(!problem(json!({ "enabled": false, "executionMode": true })), "꺼져 있으면 알릴 일이 없다");
+        for ok in [json!("drive"), json!("dry-run"), json!("background"), json!(null)] {
+            assert!(!problem(json!({ "enabled": true, "executionMode": ok.clone() })), "{ok}");
+        }
+        assert!(!problem(json!({ "enabled": true })));
     }
 
     #[test]
@@ -599,6 +712,8 @@ mod dry_run_tests {
         assert_eq!(dry_run_command("/desktop dry-run"), None);
         assert_eq!(dry_run_command("/desktop dry-runs x"), None);
         assert_eq!(dry_run_command("dry-run x"), None);
+        assert_eq!(dry_run_command("/Desktop Dry-Run x"), Some("x"));
+        assert_eq!(dry_run_command("/desktop 화면을 정리해"), None);
     }
 }
 

@@ -1167,6 +1167,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut goal_token_start: u64 = 0;
     let mut goal_prev_text = String::new();
     let mut next_is_goal_continuation = false;
+    let mut execution_mode_notice_shown = false;
     // 이미 있었거나 알린 위임 작업 — 실행이 끝날 때 작업 폴더에 들어오지 않은 새 작업만 알린다.
     let mut known_agent_tasks: Option<std::collections::HashSet<String>> = None;
     let mut active_plan_id: Option<(String, Vec<String>)> = None;
@@ -1274,14 +1275,30 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             Some(t) if !t.trim().is_empty() => format!("{t}\n{prompt}"),
             _ => prompt,
         };
-        // `/desktop dry-run <요청>` — 이번 지시만 입력 없이 계획만 만든다(P4-9).
-        desktop_state.start_prompt();
+        let is_goal_cont = std::mem::take(&mut next_is_goal_continuation);
+        // `/desktop dry-run <요청>` — 이번 지시만 입력 없이 계획만 만든다(P4-9). `/goal` 이 이어 가는 회차도 이번 지시다.
+        if !is_goal_cont {
+            desktop_state.start_prompt();
+        }
         if let Some(rest) = crate::desktop::dry_run_command(&prompt).map(str::to_string) {
+            // 화면 제어를 쓸 수 없는데 머리말만 떼어 넘기면 요청이 실제로 실행된다 — 이유를 답하고 끝낸다.
+            let why = desktop_unavailable(&settings, args.terminal, has_host_control(args)).or_else(|| {
+                runs_without_the_model(&rest).then(|| crate::i18n::tr("이 명령은 AI 를 거치지 않고 바로 실행됩니다. dry-run 은 AI 에게 시키는 요청에만 쓸 수 있습니다.", "This command runs directly, not through the AI. A dry-run only works for requests to the AI."))
+            });
+            if let Some(why) = why {
+                run_history.start(&run_id, crate::memory_commands::for_run_log(&rest));
+                undo.drop_last_checkpoint();
+                renderer.ensure_started();
+                let reply = format!("{why}\n{}", crate::i18n::tr("/desktop dry-run 요청을 실행하지 않았습니다.", "The /desktop dry-run request was not run."));
+                renderer.command_reply(&reply, false);
+                final_text = reply;
+                continue;
+            }
             desktop_state.force_dry_run = true;
             prompt = rest;
         }
+        let dry_run_request = desktop_state.force_dry_run;
         run_history.start(&run_id, crate::memory_commands::for_run_log(&prompt));
-        let is_goal_cont = std::mem::take(&mut next_is_goal_continuation);
         // `/goal` 이 이어 가는 회차는 같은 요청이다 — 앞 회차의 위임 결과를 "지난 요청 것" 으로 빼지 않는다.
         if !is_goal_cont {
             tools::note_prompt_start(&cwd);
@@ -1332,6 +1349,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }));
         }
 
+        if let Some(msg) = (!execution_mode_notice_shown).then(|| crate::desktop::execution_mode_problem(&settings)).flatten() {
+            execution_mode_notice_shown = true;
+            renderer.ensure_started();
+            renderer.event(&json!({ "type": "userMessage", "event": { "message": msg, "level": "warning" } }));
+        }
+
         // 켜 두면 동작할 것처럼 보이지만 이 빌드에는 없는 연동 — 말없이 무시하지 않는다(35차 BUG-045). 실행마다 한 번.
         if !unsupported_integration_notice_shown {
             unsupported_integration_notice_shown = true;
@@ -1360,6 +1383,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         if let Some(command) = crate::desktop::numbers::command(&prompt) {
             undo.drop_last_checkpoint();
             renderer.ensure_started();
+            let mut card_notes = Vec::new();
             let ctx = DesktopCallCtx {
                 renderer: &mut renderer,
                 control_file: &control_file,
@@ -1370,6 +1394,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 queue: &mut queue,
                 cancel_tx: &cancel_tx,
                 cancel_rx: cancel_rx.clone(),
+                card_notes: &mut card_notes,
             };
             let reply = desktop_numbers(ctx, &mut desktop_state, command).await;
             renderer.command_reply(&reply, false);
@@ -1480,10 +1505,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 final_text = msg;
                 continue;
             }
-            if matches!(
-                workflow,
-                "plan-execute" | "goal" | "autopilot" | "ultrawork" | "multi-edit" | "ponytail"
-            ) {
+            if MODEL_WORKFLOWS.contains(&workflow) {
                 let obj = objective.trim();
                 if obj.is_empty() {
                     undo.drop_last_checkpoint();
@@ -1755,7 +1777,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 // B-2: `/new` 는 디스크의 활성 대화만 바꿨다 — `--daemon` 의 메모리 이력·저장 커서가 그대로면
                 // 다음 지시가 이전 대화를 이어받고, 새 대화에는 일부만 저장된다. 시스템 프롬프트만 남기고 비운다.
                 if workflow == "new" && ok {
-                    desktop_state.bound = None;
+                    desktop_state.forget_screen();
+                    // 아래에서 표지가 든 기록을 비운다 — 이미지를 가리키는 것이 없다.
+                    crate::desktop::image_store::release_all();
                     let keep = leading_system_count(&history).max(1).min(history.len());
                     history.truncate(keep);
                     saved_cursor = 0;
@@ -2144,7 +2168,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         // `apply_runtime_settings` 가 연결 칸을 앱 서버로 바꾸므로 그 전에 본다.
         let main_params_set = existing_am_cfg.as_ref().is_some_and(|c| c.main_agent.server.is_base_url_configured());
         let am_cfg = existing_am_cfg.filter(|c| c.has_active_sub_agents()).map(|mut c| {
-            c.apply_runtime_settings(&settings_for_delegate(&settings, args.yes), &cwd);
+            let mut with = settings_for_delegate(&settings, args.yes);
+            if dry_run_request {
+                // 하위 에이전트의 MCP 도구 · 검사 명령 · 문서 쓰기를 읽기 전용 실행처럼 닫는다.
+                with.permission_mode = crate::config::PermissionMode::ReadOnly;
+            }
+            c.apply_runtime_settings(&with, &cwd);
             c
         });
         // plan/03 §3.2(2026-12-05): `am_cfg`는 이 턴 루프가 끝날 때까지 바뀌지 않으므로(위에서
@@ -2362,6 +2391,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             } else {
                 dynamic_reminders.extend(submodule_reminder(&cwd));
             }
+        }
+        if dry_run_request {
+            dynamic_reminders.push(DRY_RUN_REQUEST_REMINDER.to_string());
         }
         // 맨 뒤에 둔다 — 다시 읽을 때 여기서 끝까지 걷어낸다(`drop_system_updates`).
         dynamic_reminders.extend(system_delta.take());
@@ -3065,7 +3097,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             let mut retry_after_silence = false;
             // plan/01 §3.4 (M-6): 응답 스트림 도중 인자가 확정된 로컬 읽기 전용 도구를 미리 실행한다.
             // 시도가 실패·시간 초과·중단되면 그 시도에서 시작한 작업은 `StreamPrefetch` 와 함께 버려진다.
-            let stream_prefetch_on = settings.raw_bool("runtime.streamingToolPrefetch", true);
+            let stream_prefetch_on = !dry_run_request && settings.raw_bool("runtime.streamingToolPrefetch", true);
             let stream_prefetch_concurrency =
                 settings.raw_u64("runtime.maxToolConcurrency", 8).clamp(1, 32) as usize;
             let ((mut turn, turn_ttft, turn_elapsed), mut stream_prefetched) = loop {
@@ -3559,7 +3591,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     && turn.text.trim() == last_auto_text.trim();
 
                 // PLAN 은 실행하지 않는다 — 실행을 재촉하는 이어 가기와 검증 명령도 하지 않는다 (49차 BUG-025).
-                let plan_mode = settings.mode == crate::config::RunMode::Plan;
+                // `/desktop dry-run` 지시도 계획만 보여 준다.
+                let plan_mode = settings.mode == crate::config::RunMode::Plan || dry_run_request;
                 if todo_cont_on && !plan_mode && can_continue && todo_attempts < 3 {
                     if let Some(todo_msg) = crate::hooks::todo_continuation(&latest_todos) {
                         match drain_control(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await {
@@ -3850,7 +3883,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             // 실행 로그에 적은 호출의 순번 — 실행 전에 막힌 나머지는 턴 끝에 한 번에 적는다.
             let mut logged_calls: std::collections::HashSet<usize> = std::collections::HashSet::new();
             delegated_ahead.clear();
-            if multi_edit && !read_only_run && !hooks.has_event(crate::hooks::PRE_TOOL_USE) && !*cancel_rx.borrow() {
+            if multi_edit && !read_only_run && !dry_run_request && !hooks.has_event(crate::hooks::PRE_TOOL_USE) && !*cancel_rx.borrow() {
                 let group = delegates_to_run_together(&turn.tool_calls);
                 let used = tool_call_counts.get("delegate_task").copied().unwrap_or(0) as usize;
                 if group.len() >= 2 && used + group.len() <= tool_cap_for_name(&settings, "delegate_task") as usize {
@@ -3898,7 +3931,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                     counts
                 });
-                let mut prefetched_outcomes = if rest_indices.len() >= 2 && !*cancel_rx.borrow() {
+                let mut prefetched_outcomes = if rest_indices.len() >= 2 && !dry_run_request && !*cancel_rx.borrow() {
                     let (map, batch_aborted) = prefetch_readonly_batch(
                         &turn.tool_calls,
                         &rest_indices,
@@ -3944,7 +3977,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
                 // 병렬 미리 실행은 아래 훅 지점보다 앞이므로, 설정한 에이전트 호출의 preToolUse 를 먼저 돌린다.
                 let mut sub_agent_hooks: std::collections::HashMap<usize, crate::exec_gate::HookRun> = std::collections::HashMap::new();
-                let parallel: Vec<usize> = batch_indices.iter().copied().filter(|&i| turn.tool_calls[i].name == "call_sub_agent").collect();
+                // dry-run 지시에서는 아래 순차 경로가 하나씩 거절한다.
+                let parallel: Vec<usize> = batch_indices.iter().copied().filter(|&i| !dry_run_request && turn.tool_calls[i].name == "call_sub_agent").collect();
                 if parallel.len() >= 2 && am_cfg.is_some() && !*cancel_rx.borrow() {
                     let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
                     for idx in parallel {
@@ -3956,7 +3990,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }
                     }
                 }
-                let mut prefetched_sub_agents = if batch_indices.len() >= 2 && !*cancel_rx.borrow() && !sub_agent_hooks.values().any(|r| r.aborted) {
+                let mut prefetched_sub_agents = if batch_indices.len() >= 2 && !dry_run_request && !*cancel_rx.borrow() && !sub_agent_hooks.values().any(|r| r.aborted) {
                     if let Some(cfg) = &am_cfg {
                         let sub_targets: Vec<(usize, &crate::agent_manager::SubAgentConfig, crate::agent_manager::TaskPayload)> =
                             batch_indices
@@ -4069,6 +4103,19 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 } else {
                     &input
                 };
+                if dry_run_request && blocked_in_dry_run(&executor, &tc.name, &input) {
+                    let (msg, for_user) = policy_denied_text("dryRun");
+                    history.push(json!({ "role": "tool", "tool_call_id": tc.id, "content": msg }));
+                    renderer.event(&json!({
+                        "type": "tool-error",
+                        "toolCallId": tc.id,
+                        "name": tc.name,
+                        "input": event_input,
+                        "message": for_user,
+                        "policyDenied": "dryRun",
+                    }));
+                    continue;
+                }
                 // 멀티에이전트 AUTO 2단계 로딩: 선택된 하위 에이전트를 독립 컨텍스트·전용 Skill 본문으로 실행.
                 if tc.name == "call_sub_agent" {
                     let prefetched_sub = prefetched_sub_agents.remove(&tc_idx);
@@ -5284,6 +5331,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                 } else if crate::desktop::is_desktop_tool(&tc.name) {
                     // plan_skydive P1: 화면 읽기(`desktop_screenshot`). 입력 도구는 P2c 전까지 항상 거부한다.
+                    let mut card_notes = Vec::new();
                     let desktop_ctx = DesktopCallCtx {
                         renderer: &mut renderer,
                         control_file: &control_file,
@@ -5295,8 +5343,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         queue: &mut queue,
                         cancel_tx: &cancel_tx,
                         cancel_rx: cancel_rx.clone(),
+                        card_notes: &mut card_notes,
                     };
-                    match run_desktop_tool(desktop_ctx, &mut desktop_state, tc, &input).await {
+                    let ran = run_desktop_tool(desktop_ctx, &mut desktop_state, tc, &input).await;
+                    permission_notes.extend(card_notes.into_iter().map(|note| (tc.name.clone(), note)));
+                    match ran {
                         DesktopRun::Done(outcome) => outcome,
                         DesktopRun::Aborted => {
                             // 승인 대기·캡처 중 중지 — 위 느린 읽기 도구의 중지 처리와 같다.
@@ -5623,7 +5674,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             // plan2 P2-2: 하나씩은 작아도 한 턴의 도구 결과 합이 창을 크게 차지하면 큰 것부터 줄인다.
             if gate_enabled && turn_tools_start < history.len() {
                 let repo = crate::gate::ArtifactRepository::open(&cwd);
-                let budget = crate::gate::turn_budget_chars(effective_window, gate.threshold_chars);
+                let budget = crate::gate::turn_budget_chars(effective_window, gate.threshold_chars)
+                    .saturating_sub(extra_image_chars(&deferred_context))
+                    .max(gate.threshold_chars);
                 let call_of = |id: &str| turn.tool_calls.iter().find(|tc| tc.id == id);
                 let turn_messages = &mut history[turn_tools_start..];
                 let shrunk = gate.fit_turn_results(
@@ -6110,7 +6163,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     }
     crate::desktop::close_capture();
     // 메뉴 때문에 앞에 둔 앱이 있으면 사용자의 창을 돌려준다(P4-8).
-    desktop_state.release_front();
+    release_front(&mut desktop_state).await;
     // 화면 제어 표시를 끈다(실행이 어떻게 끝났든 한 번).
     if desktop_state.session_started {
         desktop_state.session_started = false;
@@ -6249,7 +6302,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     }
     let mut success = stop_reason == "completed";
     // 완료 검증 — 원본 `CompletionVerifier`. 설정된 검증 명령이 있으면 실행 (루프 내부에서 이미 검증하지 않은 경우).
-    if success && !verifier.is_empty() && !verified_in_loop && settings.mode != crate::config::RunMode::Plan {
+    if success && !verifier.is_empty() && !verified_in_loop && settings.mode != crate::config::RunMode::Plan && !desktop_state.force_dry_run {
         let v = verify_listening(&verifier, &cwd, &control_file, &cancel_tx).await;
         if *cancel_tx.borrow() {
             // 검증 중에 중지했다 — 신호를 꺼내 두지 않으면 다음 실행이 곧바로 멈춘다.
@@ -6728,8 +6781,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     || save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await.is_ok())
                 && crate::session::flush_unsaved_turn(&session_file)
             {
-                if desktop_state.bound.is_some() && crate::session::active_id(&session_file) != own_session {
-                    desktop_state.bound = None;
+                if crate::session::active_id(&session_file) != own_session {
+                    desktop_state.forget_screen();
                 }
                 last_assistant_at = crate::session::active_updated_at(&session_file);
                 crate::session::repair_unanswered_tool_calls(&session_file);
@@ -8286,6 +8339,14 @@ fn stage_tool_images(images: Vec<tools::ToolImage>, deferred: &mut Vec<String>) 
     }
 }
 
+/// 한 턴에 이미지가 여러 장이면 가장 큰 것을 뺀 나머지의 크기(문자로 환산) — 글 결과의 몫에서 뺀다. 한 장뿐이면 0 이다.
+fn extra_image_chars(deferred: &[String]) -> usize {
+    use crate::desktop::image_store::{live_tokens, starts_with_marker};
+    let tokens = deferred.iter().filter(|d| starts_with_marker(d)).map(|d| live_tokens(d, crate::compact::IMAGE_BLOCK_TOKENS) as usize);
+    let (sum, most) = tokens.fold((0, 0), |(sum, most), t| (sum + t, most.max(t)));
+    (sum - most) * 4
+}
+
 /// 대상 파일을 미리 알 수 없는 쓰기 도구 — 셸처럼 작업 폴더 상태를 찍어 두고 실행 뒤 달라진 파일을 기록한다(Q-17).
 /// `ast_grep_replace` 는 `paths` 를 생략하면 작업 폴더 전체를, 폴더를 주면 그 아래 모든 파일을 바꾼다.
 /// 입력의 경로를 파일 하나씩의 스냅샷으로 쓰면 빈 목록이거나 폴더를 읽다 `unreadable` 로 남아 `/undo` 가 막혔다.
@@ -8848,6 +8909,7 @@ fn policy_denied_text(why: &str) -> (&'static str, String) {
     let for_model = match why {
         "readOnly" => "Permission denied by readOnly mode.",
         "plan" => "Not run: PLAN mode only reads. Do not retry. Tell the user to switch the mode to EDIT or RUN and send the request again.",
+        "dryRun" => "Not run: this request is a desktop dry-run, so only reading and desktop_act planning work. Do not retry; describe what this step would do.",
         "outsideRead" => "Permission denied: reading outside the workspace needs approval.",
         "sensitiveRead" => "Permission denied: this file may hold keys or passwords, so reading it needs the user's approval and nobody can answer in this run. Do not try to read it another way; tell the user which file you need and why.",
         "confirmSend" => "Permission denied: the setting run.confirmCritical asks before web requests and MCP calls, and nobody can answer in this run. Do not retry; continue without it or ask the user.",
@@ -8859,6 +8921,7 @@ fn policy_denied_text(why: &str) -> (&'static str, String) {
     let for_user = match why {
         "readOnly" => crate::i18n::tr("읽기 전용 모드라 실행하지 않았습니다.", "Not run: read-only mode blocks this."),
         "plan" => crate::i18n::tr("PLAN 모드라 실행하지 않았습니다.", "Not run: plan mode blocks this."),
+        "dryRun" => crate::i18n::tr("/desktop dry-run 지시라 실행하지 않았습니다.", "Not run: this is a /desktop dry-run request."),
         "outsideRead" => crate::i18n::tr(
             "작업 폴더 밖을 읽으려면 승인이 필요해 실행하지 않았습니다.",
             "Not run: reading outside the workspace needs approval.",
@@ -9347,6 +9410,8 @@ struct DesktopCallCtx<'a> {
     queue: &'a mut crate::p16_admission::PromptQueue,
     cancel_tx: &'a tokio::sync::watch::Sender<bool>,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
+    /// 사용자가 카드에 적은 메모 — 호출한 쪽이 일반 도구의 메모와 같은 길로 모델에 전한다.
+    card_notes: &'a mut Vec<String>,
 }
 
 enum DesktopRun {
@@ -9379,6 +9444,46 @@ async fn run_desktop_tool(
     }
 }
 
+fn desktop_unavailable_text(why: String) -> String {
+    crate::i18n::tr(&format!("화면 제어를 쓸 수 없습니다: {why}"), &format!("Desktop control is not available: {why}"))
+}
+
+/// 사용자가 직접 친 화면 제어 명령(`/numbers` · `/click` · `/desktop dry-run`)을 지금 쓸 수 없으면 그 이유.
+fn desktop_unavailable(settings: &Settings, terminal: bool, host_control: bool) -> Option<String> {
+    if let Err(why) = crate::desktop::execution_allowed(settings) {
+        // 꺼져 있을 때는 어디서 켜는지 함께 알린다.
+        return Some(match why {
+            crate::desktop::Unavailable::Disabled => crate::i18n::tr("화면 제어가 설정에서 꺼져 있습니다(desktop.enabled).", "Desktop control is turned off in settings (desktop.enabled)."),
+            other => desktop_unavailable_text(other.label()),
+        });
+    }
+    crate::desktop::act_availability(settings, terminal, host_control).err().map(|why| desktop_unavailable_text(why.label()))
+}
+
+/// 모델에게 시키는 슬래시 명령. 나머지(`/undo` · `/new` 등)는 바로 실행된다.
+const MODEL_WORKFLOWS: [&str; 6] = ["plan-execute", "goal", "autopilot", "ultrawork", "multi-edit", "ponytail"];
+
+fn runs_without_the_model(prompt: &str) -> bool {
+    crate::slash::SlashCommandRegistry::new().parse_with_objective(prompt).is_some_and(|(workflow, _)| !MODEL_WORKFLOWS.contains(&workflow))
+}
+
+/// `/desktop dry-run` 지시에서 실행하지 않는 도구인가 — 읽기 · 질문 · 할 일 목록 · 화면 도구만 남긴다.
+/// 셸은 읽기 명령도, 하위 에이전트와 MCP 는 모두 막는다.
+fn blocked_in_dry_run(executor: &tools::ToolExecutor, name: &str, input: &Value) -> bool {
+    let name = tools::normalize_tool_name(name);
+    if crate::desktop::is_desktop_tool(&name) || matches!(name.as_str(), "todo_write" | "tool_search") {
+        return false;
+    }
+    match executor.registry().get(&name).map(|s| s.permission.as_str()) {
+        Some("read" | "interactive") => false,
+        Some("write-light") => changes_state_through_light_tool(executor, &name, input),
+        _ => true,
+    }
+}
+
+/// `/desktop dry-run` 지시에서 모델에게 함께 보내는 안내.
+const DRY_RUN_REQUEST_REMINDER: &str = "This request is a desktop dry-run: the user wants to see the plan, not the effect. desktop_act checks the steps without sending any input. Shell commands, file changes, sub-agents and MCP tools are blocked for this request. Look at the screen, dry-run the steps, then tell the user what would happen. The request is complete once the plan is described.";
+
 /// `/numbers` · `/click N` (P4-2) — 모델을 거치지 않는다. 사용자에게 답할 글을 돌려준다.
 async fn desktop_numbers(
     mut ctx: DesktopCallCtx<'_>,
@@ -9390,20 +9495,12 @@ async fn desktop_numbers(
     if command == Command::Usage {
         return tr("사용법: /numbers · /numbers off · /click <번호>", "Usage: /numbers · /numbers off · /click <number>");
     }
-    let unavailable = |why: String| tr(&format!("화면 제어를 쓸 수 없습니다: {why}"), &format!("Desktop control is not available: {why}"));
-    if let Err(why) = crate::desktop::execution_allowed(ctx.settings) {
-        // 꺼져 있을 때는 어디서 켜는지 함께 알린다.
-        return match why {
-            crate::desktop::Unavailable::Disabled => tr("화면 제어가 설정에서 꺼져 있습니다(desktop.enabled).", "Desktop control is turned off in settings (desktop.enabled)."),
-            other => unavailable(other.label()),
-        };
-    }
-    if let Err(why) = crate::desktop::act_availability(ctx.settings, ctx.terminal, ctx.host_control) {
-        return unavailable(why.label());
+    if let Some(why) = desktop_unavailable(ctx.settings, ctx.terminal, ctx.host_control) {
+        return why;
     }
     // 번호는 화면에 그려야 고를 수 있다 — 그릴 곳이 없으면 표시했다고 말하지 않는다(dry-run 도 마찬가지, plan/46 K-25).
-    if !ctx.host_control || ctx.terminal {
-        return unavailable(crate::desktop::ActUnavailable::NoDesktopHost.label());
+    if !crate::desktop::can_show_marks(ctx.terminal, ctx.host_control) {
+        return desktop_unavailable_text(crate::desktop::ActUnavailable::NoDesktopHost.label());
     }
     match command {
         Command::Usage => unreachable!("위에서 처리했다"),
@@ -9494,6 +9591,7 @@ fn number_click_failure(number: impl std::fmt::Display, outcome: &tools::ToolOut
         Some("uncertain") => tr(&format!("{number}번을 눌렀지만 바뀐 것을 확인하지 못했습니다. 화면을 확인하세요."), &format!("Number {number} was clicked, but no change was confirmed. Check the screen.")),
         Some("target-changed" | "display-changed") => tr("화면이 바뀌어 누르지 않았습니다. /numbers 를 다시 입력하세요.", "The screen changed, so nothing was clicked. Type /numbers again."),
         Some("elevated-window") => tr("이 창은 조작할 수 없습니다(관리자 권한으로 실행 중).", "This window cannot be controlled (it runs as administrator)."),
+        Some("controlled-elsewhere") => tr("다른 Connect Code 창이 화면을 제어하는 중이라 누르지 않았습니다.", "Another Connect Code window is controlling the screen, so nothing was clicked."),
         Some("cancelled" | "emergency-stop") => tr("중지했습니다.", "Stopped."),
         Some(code) => tr(&format!("{number}번 누르기를 끝내지 못했습니다({code}). 화면을 확인하세요."), &format!("Clicking number {number} did not finish ({code}). Check the screen.")),
         None => tr(&format!("{number}번을 누르지 못했습니다: {}", outcome.message), &format!("Number {number} was not clicked: {}", outcome.message)),
@@ -9591,6 +9689,13 @@ fn watch_stop(ctx: &DesktopCallCtx<'_>) -> (std::sync::Arc<std::sync::atomic::At
     (stop, poller)
 }
 
+fn controlled_elsewhere() -> tools::ToolOutcome {
+    desktop_act_failure(
+        "controlled-elsewhere",
+        "Another Connect Code window is controlling this PC's screen right now, so nothing was sent. Tell the user, and try again after that run ends.",
+    )
+}
+
 /// 긴급 중단 감시 — 볼 수 없으면 아무것도 보내지 않는다(결정 E-4). 실행이 끝날 때까지 하나를 쓴다.
 fn input_monitor(
     ctx: &DesktopCallCtx<'_>,
@@ -9600,13 +9705,14 @@ fn input_monitor(
     if let Some(monitor) = &state.monitor {
         return Ok(monitor.bus.clone());
     }
+    let Ok(claim) = crate::desktop::claim_screen() else { return Err(controlled_elsewhere()) };
     let control_file = ctx.control_file.to_path_buf();
     let bus = crate::desktop::interrupt::InterruptBus::new(move || {
         let _ = control::write_abort(&control_file);
     });
     match driver.start_input_monitor(bus.clone()) {
         Ok(guard) => {
-            state.monitor = Some(crate::desktop::InputMonitor { bus: bus.clone(), guard });
+            state.monitor = Some(crate::desktop::InputMonitor { bus: bus.clone(), guard, claim });
             Ok(bus)
         }
         Err(e) => Err(desktop_act_failure(
@@ -9625,7 +9731,7 @@ async fn desktop_bind(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::R
     }
     let action = input["action"].as_str().unwrap_or_default();
     if action == "unbind" {
-        state.release_front();
+        release_front(state).await;
         state.bound = None;
         return done(tools::ToolOutcome::ok("Released the bound app.", json!({ "bound": Value::Null })));
     }
@@ -9710,7 +9816,7 @@ async fn desktop_bind(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::R
         }
     }
     state.screen_consented = true;
-    state.release_front();
+    release_front(state).await;
     state.bound = Some(background::Bound { window: target.window, start: target.start, region: None });
     done(tools::ToolOutcome::ok(format!("Connected to {app}. Take a screenshot to see it."), json!({ "bound": app })))
 }
@@ -9772,17 +9878,26 @@ async fn desktop_watch(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::
                 (d.grid.x, d.grid.y)
             }
         };
-        let capture = || match bound_target {
-            // 백그라운드는 연결한 앱의 창만. 창이 바뀌어 크기가 달라지면 그대로 변화로 잡힌다.
-            Some((pid, start)) => driver.bg_capture(pid, start).map(|(frame, _)| frame),
-            None => {
-                let mut frame = driver.capture(None)?;
-                crate::desktop::scale::mask_rects(&mut frame, origin, &driver.own_window_rects());
-                Ok(frame)
+        let (region, masked, failed) = (std::cell::Cell::new(None), std::cell::Cell::new(false), std::cell::Cell::new(None));
+        let capture = || {
+            let frame = match bound_target {
+                // 백그라운드는 연결한 앱의 창만. 창이 바뀌어 크기가 달라지면 그대로 변화로 잡힌다.
+                Some((pid, start)) => driver.bg_capture(pid, start).map(|(frame, at)| {
+                    region.set(Some(at));
+                    frame
+                }),
+                None => driver.capture(None).map(|mut frame| {
+                    let own = crate::desktop::scale::mask_rects(&mut frame, origin, &driver.own_window_rects());
+                    masked.set(masked.get() || own);
+                    frame
+                }),
+            };
+            if let Err(why) = &frame {
+                failed.set(Some(why.to_string()));
             }
+            frame
         };
         let shots = watch::collect(params, capture, |ms| driver.pause(ms), || driver.now_ms(), || job_stop.load(Ordering::SeqCst))?;
-        let display = driver.display()?;
         // 여러 장이라 전체 화면도 1280px 를 넘기지 않는다.
         let edge = desk.max_image_edge.min(1280);
         let mut images = Vec::new();
@@ -9810,15 +9925,22 @@ async fn desktop_watch(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::
             images.push(image);
             frames.push(info);
         }
-        let last = shots.into_iter().next_back().map(|s| (display.grid, s.frame));
-        Ok::<_, crate::desktop::driver::DesktopError>((images, frames, last))
+        let last = shots.into_iter().next_back().zip(driver.display().ok()).map(|(shot, display)| (display.grid, shot.frame));
+        let mut notes = Vec::new();
+        if let Some(why) = failed.take() {
+            notes.push(format!("The screen could not be read partway, so watching ended early: {why}"));
+        }
+        if masked.get() {
+            notes.push(crate::desktop::report::MASKED_NOTE.to_string());
+        }
+        Ok::<_, crate::desktop::driver::DesktopError>((images, frames, last, region.get(), masked.get(), notes))
     })
     .await;
     let Some(watched) = watched else { return DesktopRun::Aborted };
     if *ctx.cancel_rx.borrow() {
         return DesktopRun::Aborted;
     }
-    let (images, frames, last) = match watched {
+    let (images, frames, last, region, masked, notes) = match watched {
         Ok(Ok(done)) if !done.0.is_empty() => done,
         Ok(Ok(_)) => return DesktopRun::Done(screenshot_failure("no image could be made".into())),
         Ok(Err(e)) => return DesktopRun::Done(screenshot_failure(e.to_string())),
@@ -9826,16 +9948,23 @@ async fn desktop_watch(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::
     };
     if !background {
         state.seen = last;
+    } else if let Some(bound) = state.bound.as_mut() {
+        // 마지막 장은 늘 전체 화면이다 — 이어지는 `desktop_act` 의 좌표가 이 영역 기준이다.
+        bound.region = region;
     }
     let count = images.len();
-    let mut outcome = tools::ToolOutcome::ok(
-        format!("Watched for up to {} ms: {count} image(s), in order.", params.duration_ms),
-        json!({
-            "frames": frames,
-            "changed": count > 1,
-            "coordinates": "Positions in desktop actions use 0-1000 on each axis of a full image, not of a crop."
-        }),
-    );
+    let mut result = json!({
+        "frames": frames,
+        "changed": count > 1,
+        "coordinates": "Positions in desktop actions use 0-1000 on each axis of a full image, not of a crop."
+    });
+    if masked {
+        result["maskedOwnWindow"] = json!(true);
+    }
+    if !notes.is_empty() {
+        result["note"] = json!(notes.join(" "));
+    }
+    let mut outcome = tools::ToolOutcome::ok(format!("Watched for up to {} ms: {count} image(s), in order.", params.duration_ms), result);
     for image in images {
         outcome = outcome.with_image(image);
     }
@@ -9897,6 +10026,23 @@ struct BgPlan {
     frame: crate::desktop::driver::Frame,
 }
 
+/// 연결한 앱의 창이 화면에 없는 이유 — 앱이 끝났으면 연결을 풀고, 최소화 같은 것이면 연결을 둔다.
+fn no_bound_window(driver: &dyn crate::desktop::driver::DesktopDriver, pid: u32, start: u64) -> crate::desktop::Stop {
+    match driver.bg_alive(pid, start) {
+        true => crate::desktop::Stop::TargetHidden,
+        false => crate::desktop::Stop::TargetGone,
+    }
+}
+
+/// 연결한 앱의 지금 화면. 창이 없어서 못 읽었으면 그 이유로 알린다.
+fn bound_screen(
+    driver: &dyn crate::desktop::driver::DesktopDriver,
+    pid: u32,
+    start: u64,
+) -> Result<(crate::desktop::driver::Frame, crate::desktop::driver::Rect), crate::desktop::Stop> {
+    driver.bg_capture(pid, start).map_err(|e| if driver.bg_windows(pid, start).is_empty() { no_bound_window(driver, pid, start) } else { e.into() })
+}
+
 /// 포인터 단계마다 화면 좌표·대상 창·컨트롤·주변 화면을 기록한다(블로킹). 아무것도 보내지 않는다.
 fn plan_background(
     driver: &dyn crate::desktop::driver::DesktopDriver,
@@ -9907,8 +10053,8 @@ fn plan_background(
     use crate::desktop::driver::{Display, Point};
     use crate::desktop::{background, geometry, guard, Stop};
     let windows = driver.bg_windows(bound.window.pid, bound.start);
-    let Some((top, _)) = windows.first().cloned() else { return Err(Stop::TargetGone) };
-    let (frame, region) = driver.bg_capture(bound.window.pid, bound.start)?;
+    let Some((top, _)) = windows.first().cloned() else { return Err(no_bound_window(driver, bound.window.pid, bound.start)) };
+    let (frame, region) = bound_screen(driver, bound.window.pid, bound.start)?;
     // 좌표는 마지막 스크린샷 기준이다 — 창이 움직였으면 다시 봐야 한다.
     if bound.region != Some(region) {
         return Err(Stop::TargetChanged);
@@ -9943,6 +10089,9 @@ fn plan_background(
     Ok(BgPlan { binding, frame })
 }
 
+/// 백그라운드 대상이 승인 때의 화면으로 돌아오길 기다리는 상한 — 캐럿 깜박임 한 주기보다 길게.
+const BG_SAME_WAIT_MS: u64 = 1_200;
+
 /// 승인한 묶음을 대상 창에만 보낸다(블로킹). 매 메시지 직전에 중지를 확인하고, 실패해도 다른 방법으로 다시 누르지 않는다.
 fn run_background(
     driver: &dyn crate::desktop::driver::DesktopDriver,
@@ -9950,7 +10099,7 @@ fn run_background(
     bound: &crate::desktop::background::Bound,
     binding: &crate::desktop::guard::Binding,
     cancel: &dyn Fn() -> bool,
-    held: &mut Option<(crate::desktop::driver::WindowRef, usize)>,
+    held: &mut Option<(crate::desktop::driver::WindowRef, crate::desktop::background::OpenMenus)>,
 ) -> crate::desktop::runner::RunReport {
     use crate::desktop::background::{self, BgMsg, Invoked};
     use crate::desktop::contract::Action;
@@ -9964,15 +10113,17 @@ fn run_background(
         *held = None;
     }
     let (user_front, open_before) = match held.clone() {
-        Some((user, popups)) => (Some(user), popups),
+        Some((user, menus)) => (Some(user), menus),
         None => {
             let user = front.filter(|w| w.pid != pid);
-            let popups = if user.is_some() { driver.bg_popups(pid, start) } else { 0 };
-            (user, popups)
+            let menus = if user.is_some() { driver.bg_open_menus(pid, start) } else { Default::default() };
+            (user, menus)
         }
     };
     let restored = std::cell::Cell::new(false);
     let kept = std::cell::Cell::new(false);
+    // 메뉴가 열렸는지 읽지 못한 채 원래 창을 되돌렸다.
+    let unsure = std::cell::Cell::new(false);
     let mut give_back = || {
         // 앱이 처리할 틈.
         driver.pause(120);
@@ -9981,12 +10132,12 @@ fn run_background(
         if driver.foreground().is_some_and(|w| w.pid == pid) {
             // 메뉴는 조금 늦게 나타나고, 닫히는 데도 조금 걸린다.
             driver.pause(250);
-            if driver.bg_popups(pid, start) > open_before {
-                kept.set(true);
-                restored.set(false);
-            } else if driver.activate(user) {
-                restored.set(true);
+            match driver.bg_open_menus(pid, start).opened_since(open_before) {
+                Some(opened) => kept.set(opened),
+                // 모르면 사용자의 창이 먼저다 — 사용자가 치는 글이 이 앱으로 가지 않게.
+                None => unsure.set(true),
             }
+            restored.set(!kept.get() && driver.activate(user));
         }
         *held = kept.get().then(|| (user.clone(), open_before));
     };
@@ -9998,6 +10149,9 @@ fn run_background(
         let mut notes = Vec::new();
         if restored.get() {
             notes.push("The app brought itself to the front; the window the user was in was put back.".to_string());
+            if unsure.get() {
+                notes.push("Whether a menu or list was open could not be read. If one was, switching back has closed it.".to_string());
+            }
         }
         if kept.get() {
             notes.push("A menu or list is open, so the app was left in front (switching back would close it). The user's window is put back when it closes or this run ends.".to_string());
@@ -10005,22 +10159,37 @@ fn run_background(
         let partial = if stopped.is_some() { typed.get() } else { None };
         crate::desktop::runner::RunReport { ran, of, stopped, notes, partial }
     };
-    // 승인하는 동안 바뀌었으면 보내지 않는다.
-    match driver.bg_capture(pid, start) {
-        Ok((frame, region)) => {
-            let same = region == binding.display.grid && binding.targets.iter().all(|t| background::crop(&frame, region, t.patch) == t.pixels);
-            if !same {
-                return report(0, Some(Stop::TargetChanged));
+    // 승인하는 동안 바뀌었으면 보내지 않는다. 캐럿처럼 깜박이는 것은 한 주기 안에 같은 화면으로 돌아온다 — 그동안 다시 본다.
+    let began = driver.now_ms();
+    let mut unmatched: Vec<_> = binding.targets.iter().collect();
+    loop {
+        let same = match bound_screen(driver, pid, start) {
+            Ok((frame, region)) if region == binding.display.grid => {
+                unmatched.retain(|t| background::crop(&frame, region, t.patch) != t.pixels);
+                unmatched.is_empty()
             }
+            Ok(_) => false,
+            Err(stop) => return report(0, Some(stop)),
+        };
+        if same {
+            break;
         }
-        Err(e) => return report(0, Some(e.into())),
+        if cancel() {
+            return report(0, Some(Stop::Cancelled));
+        }
+        if driver.now_ms().saturating_sub(began) >= BG_SAME_WAIT_MS {
+            return report(0, Some(Stop::TargetChanged));
+        }
+        // 자리마다 다른 때에 같았던 것일 수 있다 — 누르기 직전에 그 자리를 다시 본다.
+        may_have_changed = true;
+        driver.pause(60);
     }
     for (i, step) in batch.steps.iter().enumerate() {
         if cancel() {
             return report(i, Some(Stop::Cancelled));
         }
         let windows = driver.bg_windows(pid, start);
-        let Some((top, _)) = windows.first() else { return report(i, Some(Stop::TargetGone)) };
+        let Some((top, _)) = windows.first() else { return report(i, Some(no_bound_window(driver, pid, start))) };
         if step.action == Action::Wait {
             let mut left = (step.seconds.unwrap_or(0.0) * 1000.0) as u64;
             while left > 0 {
@@ -10056,7 +10225,7 @@ fn run_background(
             }
         }
         if step.action == Action::Click {
-            match driver.bg_invoke(window, at) {
+            match driver.bg_invoke_until(window, at, cancel) {
                 Invoked::Done => {
                     may_have_changed = true;
                     give_back();
@@ -10067,7 +10236,7 @@ fn run_background(
                     return report(i, Some(Stop::Uncertain));
                 }
                 // 창 메시지로 대신 누르지 않는다 — 앞 요청이 뒤늦게 눌리면 두 번이 된다(plan/45 F-08).
-                Invoked::NotSent => return report(i, Some(Stop::Busy)),
+                Invoked::NotSent => return report(i, Some(if cancel() { Stop::Cancelled } else { Stop::Busy })),
                 Invoked::Unsupported => {}
             }
         }
@@ -10119,7 +10288,7 @@ fn run_background(
 
 /// 앞 단계가 입력을 보냈거나 기다린 뒤의 클릭·scroll — 카드를 낼지의 판정은 승인 때의 화면에 대한 것이라 다시 본다.
 /// UI Automation 컨트롤이 있던 자리는 같은 컨트롤이고 그 사각형의 픽셀이 같으면 된다(둘레의 계산기 표시 줄은 바뀌어도 된다).
-/// 그 밖의 자리는 주변 화면 전체가 같아야 한다. 눌림 효과가 가실 때까지 1.2초 기다린다.
+/// 그 밖의 자리는 주변 화면 전체가 같아야 한다. 눌림 효과가 가실 때까지 [`BG_SAME_WAIT_MS`] 기다린다.
 fn bg_target_unchanged(
     driver: &dyn crate::desktop::driver::DesktopDriver,
     (pid, start): (u32, u64),
@@ -10141,7 +10310,7 @@ fn bg_target_unchanged(
     let expected = background::crop(&approved, patch, area);
     let began = driver.now_ms();
     loop {
-        let (frame, region) = driver.bg_capture(pid, start)?;
+        let (frame, region) = bound_screen(driver, pid, start)?;
         let same_control = target.control.as_ref().is_none_or(|c| {
             driver.bg_control(window, target.point).is_some_and(|now| now.id == c.id && now.role == c.role && now.name == c.name && now.rect == c.rect)
         });
@@ -10151,7 +10320,7 @@ fn bg_target_unchanged(
         if cancel() {
             return Err(Stop::Cancelled);
         }
-        if driver.now_ms().saturating_sub(began) >= 1_200 {
+        if driver.now_ms().saturating_sub(began) >= BG_SAME_WAIT_MS {
             return Err(Stop::TargetChanged);
         }
         driver.pause(60);
@@ -10239,17 +10408,19 @@ async fn desktop_bg_act(
         })
         .collect();
     if !ctx.settings.mode.grants_all_permissions() && review::batch_needs_review(&pairs, desk.ask_before) {
+        // 허용을 받고 나서 거절하지 않는다.
+        if state.monitor.is_none() && crate::desktop::claim_screen().is_err() {
+            return DesktopRun::Done(controlled_elsewhere());
+        }
         let mut card = review::build_card(&batch, &kinds, &binding, 0, lang, desk.approval_timeout_ms);
         // 허용해도 대상 창을 앞으로 가져오지 않는다.
         card.target_hwnd = None;
         match ask_input_approval(ctx, card, lang).await {
             CardWait::Aborted => return DesktopRun::Aborted,
             CardWait::Answered(answer) if review::decide(&answer) => {}
-            CardWait::Answered(_) => {
-                return DesktopRun::Done(tools::ToolOutcome::err(
-                    "The user declined. Nothing was sent.",
-                    report::not_sent_result(&batch, "denied", "The user declined. Nothing was sent.".into()),
-                ))
+            CardWait::Answered(answer) => {
+                let detail = declined_text("The user declined. Nothing was sent.", &answer);
+                return DesktopRun::Done(tools::ToolOutcome::err(detail.clone(), report::not_sent_result(&batch, "denied", detail)));
             }
             CardWait::TimedOut => {
                 return DesktopRun::Done(tools::ToolOutcome::err(
@@ -10280,12 +10451,19 @@ async fn desktop_bg_act(
             // 백그라운드에서는 사용자의 키·마우스는 개입이 아니다 — Esc 두 번과 중지만 본다(`busy` 를 켜지 않는다).
             let cancel = || stop.load(Ordering::SeqCst) || bus.killed();
             let report = run_background(&*d, &b, &t, &binding, &cancel, &mut held);
-            let after = d.bg_capture(t.window.pid, t.start).ok();
-            (report, after, held)
+            let region = std::cell::Cell::new(None);
+            let look = || {
+                let (frame, at) = d.bg_capture(t.window.pid, t.start).ok()?;
+                region.set(Some(at));
+                Some(frame)
+            };
+            let after = crate::desktop::watch::settled(Some(&before), look, |ms| d.pause(ms), &cancel).zip(region.get());
+            let changed = after.as_ref().map(|(frame, _)| report.changed_screen(&b, 0, &before, frame, &[]));
+            (report, after, changed, held)
         })
         .await
     };
-    let (mut run, after, held) = match worker {
+    let (mut run, after, changed, held) = match worker {
         Ok(done) => done,
         Err(why) => return DesktopRun::Done(desktop_act_failure("os-error", why)),
     };
@@ -10296,9 +10474,8 @@ async fn desktop_bg_act(
     if run.stopped == Some(Stop::TargetGone) {
         state.bound = None;
     }
-    let changed = after.as_ref().map(|(frame, _)| crate::desktop::runner::screen_changed(&before, frame));
     if changed == Some(false) && run.ran > 0 {
-        run.notes.push("No clear change was detected in the bound app (a few characters may not register). Check the image; some apps ignore background input, and typing needs the text box to be clicked first.".into());
+        run.notes.push("No clear change was detected in the bound app. Check the image; some apps ignore background input, and typing needs the text box to be clicked first.".into());
     }
     let image = after.and_then(|(frame, region)| {
         if let Some(bound) = state.bound.as_mut() {
@@ -10431,6 +10608,7 @@ async fn ask_screen_card_with(
         CardWait::Answered(answer) => {
             let approved = answer.approved.unwrap_or(false);
             result(ctx.renderer, approved);
+            ctx.card_notes.extend(permission_note_of(&answer));
             if approved {
                 state.screen_consented = true;
                 PermissionDecision::Allowed
@@ -10565,6 +10743,13 @@ async fn desktop_blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 's
     tokio::task::spawn_blocking(job).await.map_err(|e| format!("desktop worker panicked: {e}"))
 }
 
+/// 메뉴 때문에 앞에 둔 앱(P4-8)이 있으면 사용자의 창을 돌려준다.
+async fn release_front(state: &mut crate::desktop::RunState) {
+    if let Some(held) = state.bg_held.take() {
+        let _ = desktop_blocking(move || held.give_back()).await;
+    }
+}
+
 /// `desktop_blocking` 이되 기다리는 동안에도 중지를 듣는다 — `None` 이면 중지(작업은 버린다). 읽기 작업에만 쓴다.
 async fn desktop_blocking_or_stop<T: Send + 'static>(
     cancel_rx: &tokio::sync::watch::Receiver<bool>,
@@ -10613,9 +10798,9 @@ fn desktop_image(
     Some((image, masked))
 }
 
-/// 화면 표시를 호스트의 덧씌움 창으로 보낸다. 터미널·비대화형에는 그릴 곳이 없어 내지 않는다.
-fn emit_desktop_marks(ctx: &mut DesktopCallCtx<'_>, marks: Vec<Value>, display: crate::desktop::driver::Rect) {
-    emit_desktop_marks_for(ctx, marks, display, None);
+/// 화면 표시를 호스트의 덧씌움 창으로 보낸다. 그릴 곳이 없으면 내지 않고 `false`.
+fn emit_desktop_marks(ctx: &mut DesktopCallCtx<'_>, marks: Vec<Value>, display: crate::desktop::driver::Rect) -> bool {
+    emit_desktop_marks_for(ctx, marks, display, None)
 }
 
 /// `lifetime` 이 있으면 그만큼만 띄운다(없으면 호스트 기본값).
@@ -10624,8 +10809,9 @@ fn emit_desktop_marks_for(
     marks: Vec<Value>,
     display: crate::desktop::driver::Rect,
     lifetime: Option<Duration>,
-) {
-    if ctx.host_control && !ctx.terminal {
+) -> bool {
+    let shown = crate::desktop::can_show_marks(ctx.terminal, ctx.host_control);
+    if shown {
         ctx.renderer.event(&json!({
             "type": "desktop-mark",
             "marks": marks,
@@ -10633,6 +10819,7 @@ fn emit_desktop_marks_for(
             "ttlMs": lifetime.map(|d| d.as_millis() as u64),
         }));
     }
+    shown
 }
 
 /// 입력 승인 카드를 띄우고 답을 기다린다. 카드의 결과 표시까지 낸다.
@@ -10651,7 +10838,19 @@ async fn ask_input_approval(
     let answer = await_card_answer(ctx.control_file, &card.request_id, wait, ctx.queue, ctx.cancel_tx).await;
     let approved = matches!(&answer, CardWait::Answered(a) if crate::desktop::review::decide(a));
     ctx.renderer.event(&json!({ "type": "permission-result", "requestId": card.request_id, "approved": approved }));
+    // 거부한 메모는 호출한 쪽이 결과 문구에 싣는다([`declined_text`]).
+    if let CardWait::Answered(answer) = &answer {
+        ctx.card_notes.extend(permission_note_of(answer).filter(|_| approved));
+    }
     answer
+}
+
+/// 거부한 카드의 결과 문구 — 메모가 있으면 붙인다.
+fn declined_text(base: &str, answer: &crate::p16_admission::InteractionAnswer) -> String {
+    match permission_note_of(answer) {
+        Some(note) => format!("{base} User note: {}", note.chars().take(500).collect::<String>()),
+        None => base.to_string(),
+    }
 }
 
 /// Dry-run(P4-9) — 대상 고정과 위험 판정까지는 실제와 같고, 입력 대신 계획을 돌려준다. `driver` 는 `DryRunDriver` 다.
@@ -10748,7 +10947,14 @@ async fn finish_dry_run(
         match ask_input_approval(ctx, card, lang).await {
             CardWait::Aborted => return DesktopRun::Aborted,
             CardWait::Answered(answer) if review::decide(&answer) => {}
-            _ => return dry_run_failure(of, "denied", "Dry-run: the user did not approve the preview card. Nothing was sent.".into()),
+            answered => {
+                const DECLINED: &str = "Dry-run: the user did not approve the preview card. Nothing was sent.";
+                let detail = match &answered {
+                    CardWait::Answered(answer) => declined_text(DECLINED, answer),
+                    _ => DECLINED.to_string(),
+                };
+                return dry_run_failure(of, "denied", detail);
+            }
         }
     } else if ctx.host_control && !ctx.terminal {
         if let Some((marks, grid)) = overlay.filter(|(marks, _)| !marks.is_empty()) {
@@ -10843,11 +11049,17 @@ async fn desktop_act_inner(
         return DesktopRun::Done(match shown {
             Ok(Ok((marks, rect))) => {
                 let count = marks.len();
-                emit_desktop_marks(ctx, marks, rect);
-                tools::ToolOutcome::ok(
-                    format!("Showed {count} mark(s) on the user's screen. Nothing was clicked."),
-                    json!({ "ok": true, "ran": 0, "shown": count, "screenChanged": false }),
-                )
+                if emit_desktop_marks(ctx, marks, rect) {
+                    tools::ToolOutcome::ok(
+                        format!("Showed {count} mark(s) on the user's screen. Nothing was clicked."),
+                        json!({ "ok": true, "ran": 0, "shown": count, "screenChanged": false }),
+                    )
+                } else {
+                    desktop_act_failure(
+                        "marks-unavailable",
+                        "The marks were not shown: they are drawn only by the Connect Code desktop app. Describe the place in words instead.",
+                    )
+                }
             }
             Ok(Err(e)) => desktop_act_failure("os-error", format!("Could not read the display: {e}")),
             Err(why) => desktop_act_failure("os-error", why),
@@ -10865,11 +11077,6 @@ async fn desktop_act_inner(
     let dry_run = desk.execution_mode == crate::desktop::ExecutionMode::DryRun
         || state.force_dry_run
         || input["dry_run"].as_bool() == Some(true);
-    if !dry_run && !state.session_started {
-        state.session_started = true;
-        ctx.renderer.event(&json!({ "type": "desktop-session", "active": true, "fold": desk.fold_host_window }));
-    }
-
     // 중지 감시 — 블로킹 작업은 이 플래그를 취소 함수로 받아 다음 입력 직전에 스스로 멈춘다 (STOP-1).
     let (stop, _poller) = watch_stop(ctx);
 
@@ -10893,6 +11100,10 @@ async fn desktop_act_inner(
     driver.attach_interrupts(&bus);
     if bus.killed() {
         return DesktopRun::Aborted;
+    }
+    if !state.session_started {
+        state.session_started = true;
+        ctx.renderer.event(&json!({ "type": "desktop-session", "active": true, "fold": desk.fold_host_window }));
     }
     let lang = crate::i18n::ui_language();
     let of = batch.steps.len();
@@ -10979,25 +11190,17 @@ async fn desktop_act_inner(
                 CardWait::Aborted => return DesktopRun::Aborted,
                 CardWait::TimedOut => {
                     let secs = desk.approval_timeout_ms / 1000;
+                    let detail = format!("No answer within {secs} seconds, so nothing {}was sent.", if from == 0 { "" } else { "more " });
                     return DesktopRun::Done(tools::ToolOutcome::err(
-                        format!("No answer within {secs} seconds, so nothing was sent."),
-                        report::not_sent_result_after(
-                            &batch,
-                            from,
-                            "unanswered",
-                            format!("No answer within {secs} seconds, so nothing {}was sent.", if from == 0 { "" } else { "more " }),
-                            changed_any,
-                            &notes,
-                        ),
+                        detail.clone(),
+                        report::not_sent_result_after(&batch, from, "unanswered", detail, changed_any, &notes),
                     ));
                 }
                 CardWait::Answered(answer) => {
                     if !review::decide(&answer) {
-                        let mut detail = "The user declined. Nothing was sent.".to_string();
-                        if let Some(note) = answer.reason.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-                            let note: String = note.chars().take(500).collect();
-                            detail.push_str(&format!(" User note: {note}"));
-                        }
+                        // 앞 단계를 이미 보냈으면 "아무것도 보내지 않았다"고 말하지 않는다.
+                        let base = if from == 0 { "The user declined. Nothing was sent." } else { "The user declined the remaining steps." };
+                        let detail = declined_text(base, &answer);
                         return DesktopRun::Done(tools::ToolOutcome::err(
                             detail.clone(),
                             report::not_sent_result_after(&batch, from, "denied", detail, changed_any, &notes),
@@ -11029,15 +11232,17 @@ async fn desktop_act_inner(
             let cancel = || s.load(Ordering::SeqCst);
             let after = crate::desktop::watch::settled(before.as_ref(), || d.capture(None).ok(), |ms| d.pause(ms), cancel);
             let masks = d.own_window_rects();
-            (report, before, after, masks)
+            let own: Vec<_> = masks.iter().map(|r| crate::desktop::driver::Rect { x: r.x - origin.0, y: r.y - origin.1, ..*r }).collect();
+            let changed = before.as_ref().zip(after.as_ref()).map(|(b4, now)| report.changed_screen(&b, from_now, b4, now, &own));
+            (report, changed, after, masks)
         };
-        let (round, before, after, masks) = match desktop_blocking(job).await {
+        let (round, changed, after, masks) = match desktop_blocking(job).await {
             Ok(done) => done,
             Err(why) => return DesktopRun::Done(desktop_act_failure("os-error", why)),
         };
-        match (&before, &after) {
-            (Some(b), Some(a)) => changed_any |= runner::screen_changed(b, a),
-            _ => compare_failed = true,
+        match changed {
+            Some(changed) => changed_any |= changed,
+            None => compare_failed = true,
         }
         notes.extend(round.notes.iter().cloned());
         last_round_after_ok = after.is_some();
@@ -13671,16 +13876,8 @@ fn status_text_in(lang: crate::config::Language, cwd: &Path, settings: &Settings
     let mut tools_line = tools::tool_availability_line(lang, &settings.raw, cwd);
     // plan_skydive: 데스크톱 제어는 켠 사람에게만 상태를 보인다(꺼져 있으면 기존 출력과 같다).
     if crate::desktop::DesktopSettings::from_settings(settings).enabled {
-        let window = settings
-            .raw
-            .get("contextWindow")
-            .and_then(|c| c.get("maxTokens"))
-            .and_then(|v| v.as_u64())
-            .filter(|&n| n >= 2_048)
-            .map(|n| n.clamp(2_048, 2_000_000) as u32)
-            .unwrap_or(crate::compact::DEFAULT_WINDOW_TOKENS);
         tools_line.push_str("\n- ");
-        tools_line.push_str(&crate::desktop::status_line(settings, window));
+        tools_line.push_str(&crate::desktop::status_line(settings, crate::desktop::configured_window(settings)));
     }
     // 데스크톱 사용자는 CLI 를 쓰지 않으므로 앱 안의 경로를 함께 안내한다 (39차 F-3).
     match lang {
@@ -20117,6 +20314,21 @@ mod qa35_history_tests {
 
 /// 39차 QA BUG-001 — 승인 카드 메모가 모델에게 전달된다.
 #[cfg(test)]
+mod extra_image_tests {
+    use crate::desktop::image_store::{marker, put, tool_marker};
+
+    #[test]
+    fn only_the_pictures_beyond_the_largest_one_take_from_the_text_budget() {
+        let chars = |deferred: &[String]| super::extra_image_chars(deferred);
+        let id = put("image/png", "AAAA".into(), 1280, 720);
+        assert_eq!(chars(&[]), 0);
+        assert_eq!(chars(&[marker(&id, 1280, 720)]), 0, "한 장이면 예전 그대로다");
+        assert_eq!(chars(&["note".into(), marker(&id, 1280, 720)]), 0);
+        assert!(chars(&[marker(&id, 1280, 720), tool_marker(&id, 1280, 720)]) > 0);
+    }
+}
+
+#[cfg(test)]
 mod permission_note_tests {
     use super::*;
     use crate::p16_admission::{InteractionAnswer, InteractionKind};
@@ -20648,6 +20860,7 @@ mod desktop_tool_tests {
         queue: crate::p16_admission::PromptQueue,
         cancel_tx: tokio::sync::watch::Sender<bool>,
         cancel_rx: tokio::sync::watch::Receiver<bool>,
+        card_notes: Vec<String>,
     }
 
     impl Fixture {
@@ -20667,6 +20880,7 @@ mod desktop_tool_tests {
                 queue: crate::p16_admission::PromptQueue::new(),
                 cancel_tx,
                 cancel_rx,
+                card_notes: Vec::new(),
             }
         }
 
@@ -20681,6 +20895,7 @@ mod desktop_tool_tests {
                 queue: &mut self.queue,
                 cancel_tx: &self.cancel_tx,
                 cancel_rx: self.cancel_rx.clone(),
+                card_notes: &mut self.card_notes,
             }
         }
 
@@ -21121,6 +21336,29 @@ mod desktop_tool_tests {
         assert_eq!(outcome.result["stopped"], "hooks-unavailable", "{}", outcome.result);
         assert!(env.input_ops().is_empty());
         assert!(state.monitor.is_none());
+        assert!(!state.session_started && count(&fx.events(), "desktopSession") == 0, "제어하지 않으므로 표시도 켜지 않는다");
+    }
+
+    /// 두 창이 같은 마우스·키보드를 함께 쓰지 않는다. 화면 보기는 막지 않고, 앞 실행이 끝나면 다시 쓸 수 있다.
+    #[tokio::test]
+    async fn a_second_window_cannot_control_the_screen_at_the_same_time() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = hook_env(&mut fx, r#""hook":[]"#);
+        let input: Value = serde_json::from_str(CLICK_TYPE).unwrap();
+        let other = crate::desktop::claim_screen().unwrap();
+        assert!(other.is_some());
+        let mut state = crate::desktop::RunState::default();
+        let refused = done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await);
+        assert_eq!(refused.result["stopped"], "controlled-elsewhere", "{}", refused.result);
+        assert!(env.input_ops().is_empty() && !state.session_started);
+        assert!(tool(&mut fx, &mut state, "desktop_screenshot", json!({})).await.ok);
+        drop(other);
+        assert!(done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await).ok);
+        // 같은 실행의 다음 묶음은 이미 맡은 채 이어진다.
+        assert!(crate::desktop::claim_screen().is_err());
+        state.monitor = None;
+        assert!(crate::desktop::claim_screen().is_ok());
     }
 
     #[tokio::test]
@@ -22038,20 +22276,243 @@ mod desktop_tool_tests {
         // 메뉴(40,15)를 연다 — 앱이 앞에 남는다.
         let (opened, kept, front) = click(62.0, 47.0);
         assert!(opened.stopped.is_none() && opened.notes.join(" ").contains("left in front"), "{:?}", opened.notes);
-        assert_eq!((kept.map(|(w, n)| (w.hwnd, n)), front), (Some((9, 0)), Some(2)));
+        assert_eq!((kept.map(|(w, n)| (w.hwnd, n.windows)), front), (Some((9, 0)), Some(2)));
         // 항목(140,55)을 눌러 닫는다 — 처음 사용자의 창으로 되돌린다.
         let (closed, kept, front) = click(219.0, 172.0);
         assert!(closed.notes.join(" ").contains("put back"), "{:?}", closed.notes);
         assert_eq!((kept, front), (None, Some(9)));
     }
 
+    /// 메뉴가 열렸는지 읽지 못하면 "없다"로 치지 않는다 — 사용자의 창은 되돌리고, 닫혔을 수 있다고 알린다.
+    #[test]
+    fn unreadable_menus_are_reported_as_unknown() {
+        use crate::desktop::driver::DesktopDriver;
+        let window = r#"{"hwnd":2,"pid":4242,"exe":"notepad.exe","title":"Untitled","rect":[0,0,640,320],"start":1},{"hwnd":9,"pid":1,"exe":"other.exe","title":"Other"}"#;
+        let (driver, bound) = bg_driver(window, r#""invoke_takes_focus":true,"popups_unknown":true,"#);
+        let batch = crate::desktop::contract::parse(&button_click("click")).unwrap();
+        let plan = plan_background(&driver, &batch, &bound).unwrap();
+        let mut held = None;
+        let report = run_background(&driver, &batch, &bound, &plan.binding, &|| false, &mut held);
+        assert!(report.stopped.is_none() && held.is_none(), "{:?}", report.stopped);
+        assert_eq!(driver.foreground().map(|w| w.hwnd), Some(9));
+        assert!(report.notes.join(" ").contains("could not be read"), "{:?}", report.notes);
+    }
+
+    /// 창 안의 메뉴를 읽지 못하는 앱이라도 따로 뜬 메뉴 창은 보인다 — 원래 창을 되돌려 방금 연 메뉴를 닫지 않는다.
+    #[test]
+    fn a_menu_window_is_kept_open_even_when_the_app_itself_cannot_be_read() {
+        use crate::desktop::driver::DesktopDriver;
+        let window = r#"{"hwnd":2,"pid":4242,"exe":"notepad.exe","title":"Untitled","rect":[0,0,640,320],"start":1},{"hwnd":9,"pid":1,"exe":"other.exe","title":"Other"}"#;
+        let extra = r#""invoke_takes_focus":true,"invoke_opens_menu":true,"popups_unknown":true,"#;
+        let (driver, bound) = bg_driver_with(window, extra, r#"{"id":"file","rect":[100,40,80,30],"role":"menu","name":"File"}"#);
+        let batch = crate::desktop::contract::parse(&button_click("click")).unwrap();
+        let plan = plan_background(&driver, &batch, &bound).unwrap();
+        let mut held = None;
+        let report = run_background(&driver, &batch, &bound, &plan.binding, &|| false, &mut held);
+        assert!(report.notes.join(" ").contains("left in front"), "{:?}", report.notes);
+        assert_eq!((driver.foreground().map(|w| w.hwnd), held.map(|(user, _)| user.hwnd)), (Some(2), Some(9)));
+    }
+
+    /// 앱이 느려 누르기를 기다리는 동안 중지하면 거두고 "중지됨"으로 끝낸다 — 뒤늦게 눌리지 않는다.
+    #[test]
+    fn a_stop_while_a_press_is_waiting_withdraws_it() {
+        use crate::desktop::driver::DesktopDriver;
+        let window = r#"{"hwnd":2,"pid":4242,"exe":"notepad.exe","title":"Untitled","rect":[0,0,640,320],"start":1},{"hwnd":9,"pid":1,"exe":"other.exe","title":"Other"}"#;
+        let (driver, bound) = bg_driver(window, r#""invoke_waits":true,"#);
+        let batch = crate::desktop::contract::parse(&button_click("click")).unwrap();
+        let plan = plan_background(&driver, &batch, &bound).unwrap();
+        let until = driver.now_ms() + 500;
+        let report = run_background(&driver, &batch, &bound, &plan.binding, &|| driver.now_ms() >= until, &mut None);
+        assert_eq!((report.ran, report.stopped), (0, Some(crate::desktop::Stop::Cancelled)));
+        assert_eq!(driver.input_calls(), 0);
+    }
+
+    /// 연결한 앱을 최소화하면 멈추되 연결은 남고, 앱이 끝났으면 연결이 풀린다.
+    #[tokio::test]
+    async fn a_minimized_bound_app_stays_connected_but_a_closed_one_does_not() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = background_env(&mut fx, crate::config::RunMode::Auto);
+        let mut state = crate::desktop::RunState::default();
+        bound_and_seen(&mut fx, &mut state).await;
+        let shown = std::fs::read_to_string(&env.script).unwrap();
+        std::fs::write(&env.script, shown.replace(r#""start":1"#, r#""start":1,"minimized":true"#)).unwrap();
+        let hidden = tool(&mut fx, &mut state, "desktop_act", button_click("click")).await;
+        assert_eq!(hidden.result["stopped"], "target-hidden", "{}", hidden.result);
+        assert!(hidden.message.contains("still running") && state.bound.is_some(), "{}", hidden.message);
+        assert!(env.input_ops().is_empty());
+        // 창을 다시 띄우면 연결부터 다시 하지 않고 이어진다.
+        std::fs::write(&env.script, &shown).unwrap();
+        let again = tool(&mut fx, &mut state, "desktop_act", button_click("click")).await;
+        assert!(again.ok, "{} {}", again.message, again.result);
+        background_screen(&env, 2, false, false);
+        let gone = tool(&mut fx, &mut state, "desktop_act", button_click("click")).await;
+        assert_eq!(gone.result["stopped"], "target-gone", "{}", gone.result);
+        assert!(state.bound.is_none());
+    }
+
+    #[test]
+    fn a_bound_app_minimized_while_the_card_was_open_is_not_reported_as_closed() {
+        let enter = json!([{ "action": "press", "text": "enter", "effect": "none" }]);
+        let (planned_on, bound) = bg_driver(BG_APP, "");
+        let batch = crate::desktop::contract::parse(&json!({ "steps": enter })).unwrap();
+        let plan = plan_background(&planned_on, &batch, &bound).unwrap();
+        let hidden = BG_APP.replace(r#""start":1"#, r#""start":1,"minimized":true"#);
+        let script = format!(r#"{{"display":{{"primary":[0,0,640,320]}},"frames":[{{"color":[10,10,10]}}],"windows":[{hidden}]}}"#);
+        let now = crate::desktop::driver::fake::FakeDriver::new(serde_json::from_str(&script).unwrap());
+        let report = run_bg(&now, &bound, Some(&plan.binding), enter);
+        assert_eq!((report.stopped, now.input_calls()), (Some(crate::desktop::Stop::TargetHidden), 0));
+    }
+
+    /// 승인 직후 한순간 달라 보인 화면(캐럿 깜박임)은 돌아오길 기다린다. 계속 다르면 보내지 않는다.
+    #[test]
+    fn a_blink_right_after_approval_does_not_cancel_the_batch() {
+        let click = json!([{ "action": "click", "x": 219, "y": 172, "effect": "none" }]);
+        let batch = crate::desktop::contract::parse(&json!({ "steps": click })).unwrap();
+        let (planned_on, bound) = bg_driver(BG_APP, "");
+        let plan = plan_background(&planned_on, &batch, &bound).unwrap();
+        let blink = r#""bg_frames_at":[{"at_ms":0,"color":[200,10,10]},{"at_ms":500,"color":[10,10,10]}],"#;
+        let (now, _) = bg_driver(BG_APP, blink);
+        let report = run_bg(&now, &bound, Some(&plan.binding), click.clone());
+        assert_eq!((report.stopped, now.input_calls()), (None, 1));
+        let (now, _) = bg_driver(BG_APP, r#""bg_frames_at":[{"at_ms":0,"color":[200,10,10]}],"#);
+        let report = run_bg(&now, &bound, Some(&plan.binding), click);
+        assert_eq!((report.stopped, now.input_calls()), (Some(crate::desktop::Stop::TargetChanged), 0));
+    }
+
+    /// 자리마다 다른 때에 승인 때와 같았으면, 누르기 직전에 그 자리를 다시 본다.
+    #[test]
+    fn targets_that_matched_at_different_times_are_checked_again_before_the_click() {
+        let clicks = json!([{ "action": "click", "x": 219, "y": 172, "effect": "none" }, { "action": "click", "x": 700, "y": 700, "effect": "none" }]);
+        let batch = crate::desktop::contract::parse(&json!({ "steps": clicks })).unwrap();
+        let (planned_on, bound) = bg_driver(BG_APP, "");
+        let mut binding = plan_background(&planned_on, &batch, &bound).unwrap().binding;
+        assert_eq!(binding.targets.len(), 2);
+        // 첫 자리는 처음 화면과, 둘째 자리는 500ms 뒤의 화면과 같다.
+        for pixel in binding.targets[1].pixels.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[10, 10, 200, 255]);
+        }
+        let (now, _) = bg_driver(BG_APP, r#""bg_frames_at":[{"at_ms":0,"color":[10,10,10]},{"at_ms":500,"color":[200,10,10]}],"#);
+        let report = run_bg(&now, &bound, Some(&binding), clicks);
+        assert_eq!((report.stopped, now.input_calls()), (Some(crate::desktop::Stop::TargetChanged), 0));
+    }
+
+    /// 다른 창이 화면을 제어하는 중이면 승인을 받아 놓고 거절하지 않는다 — 카드를 내기 전에 알린다.
+    #[tokio::test]
+    async fn a_background_card_is_not_shown_while_another_window_is_in_control() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = background_env(&mut fx, crate::config::RunMode::Auto);
+        let mut state = crate::desktop::RunState::default();
+        bound_and_seen(&mut fx, &mut state).await;
+        fx.settings.mode = crate::config::RunMode::Run;
+        let cards = count(&fx.events(), "permissionRequest");
+        let other = crate::desktop::claim_screen().unwrap();
+        let refused = tool(&mut fx, &mut state, "desktop_act", json!({ "steps": [{ "action": "press", "text": "enter", "effect": "none" }] })).await;
+        assert_eq!(refused.result["stopped"], "controlled-elsewhere", "{}", refused.result);
+        assert_eq!(count(&fx.events(), "permissionRequest"), cards, "카드를 내지 않는다");
+        assert!(env.input_ops().is_empty());
+        drop(other);
+    }
+
+    /// 백그라운드 연속 화면을 본 뒤에는 스크린샷을 또 찍지 않아도 그 화면의 좌표로 누를 수 있다.
+    #[tokio::test]
+    async fn watching_the_bound_app_is_enough_to_act_on_it() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = background_env(&mut fx, crate::config::RunMode::Auto);
+        let mut state = crate::desktop::RunState::default();
+        assert!(tool(&mut fx, &mut state, "desktop_bind", json!({ "action": "bind", "app": "notepad" })).await.ok);
+        let watched = tool(&mut fx, &mut state, "desktop_watch", json!({ "duration_ms": 1000, "fps": 2 })).await;
+        assert!(watched.ok, "{}", watched.message);
+        let clicked = tool(&mut fx, &mut state, "desktop_act", button_click("click")).await;
+        assert!(clicked.ok, "{} {}", clicked.message, clicked.result);
+        assert_eq!(env.input_ops(), ["invoke"]);
+    }
+
+    /// 지켜보다가 화면을 읽지 못하게 되면 그때까지 찍은 것을 돌려주고 사유를 알린다. 가린 자기 창도 알린다.
+    #[tokio::test]
+    async fn watching_keeps_what_it_saw_when_the_screen_becomes_unreadable() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = ActEnv::new(&mut fx);
+        fx.settings.mode = crate::config::RunMode::Auto;
+        let screen = r#"{"display":{"primary":[0,0,64,32]},"frames":[{"color":[10,10,10]},{"color":[200,10,10]}],
+            "capture_fails_from":FROM,"own_rects":[[0,0,8,8]]}"#;
+        std::fs::write(&env.script, screen.replace("FROM", "900")).unwrap();
+        let mut state = crate::desktop::RunState::default();
+        let input = json!({ "duration_ms": 2000, "fps": 2 });
+        let kept = tool(&mut fx, &mut state, "desktop_watch", input.clone()).await;
+        assert!(kept.ok && kept.images.len() == 2, "{} {}", kept.message, kept.result);
+        let note = kept.result["note"].as_str().unwrap_or("");
+        assert!(note.contains("ended early") && note.contains("locked"), "{}", kept.result);
+        assert_eq!(kept.result["maskedOwnWindow"], true, "{}", kept.result);
+        // 첫 장부터 못 찍으면 실패다.
+        std::fs::write(&env.script, screen.replace("FROM", "0")).unwrap();
+        assert!(!tool(&mut fx, &mut state, "desktop_watch", input).await.ok);
+    }
+
+    /// 연습 모드(Dry-run)는 IDE 브리지·비대화형에서도 돈다 — 표시를 그릴 화면이 없으면 "표시했다"고 하지 않는다.
+    #[tokio::test]
+    async fn marks_without_a_place_to_draw_them_are_not_reported_as_shown() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let _env = ActEnv::new(&mut fx);
+        fx.settings.raw["desktop"]["executionMode"] = json!("dry-run");
+        let input = json!({ "steps": [{ "action": "label", "x": 500, "y": 500, "text": "여기", "effect": "none" }] });
+        let mut state = crate::desktop::RunState::default();
+        for bridge in [false, true] {
+            if bridge {
+                std::env::set_var(crate::desktop::BRIDGE_ENV, "vscode");
+            }
+            let outcome = done(desktop_act(fx.ctx(false, bridge), &mut state, &input, true).await);
+            let numbers = desktop_numbers(fx.ctx(false, bridge), &mut state, crate::desktop::numbers::Command::Show).await;
+            std::env::remove_var(crate::desktop::BRIDGE_ENV);
+            assert_eq!(outcome.result["stopped"], "marks-unavailable", "{}", outcome.result);
+            assert!(!outcome.ok && outcome.message.contains("in words"), "{}", outcome.message);
+            assert!(state.numbers.is_none(), "{numbers}");
+        }
+        assert_eq!(count(&fx.events(), "desktopMark"), 0);
+    }
+
+    /// 허용·거부하며 적은 메모가 모델까지 간다 — 허용은 일반 도구와 같은 길로, 거부는 결과 문구로.
+    #[tokio::test]
+    async fn notes_written_on_desktop_cards_reach_the_model() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let _env = ActEnv::new(&mut fx);
+        fx.settings.mode = crate::config::RunMode::Run;
+        fx.settings.interactive_control_timeout_ms = 5_000;
+        let input = json!({ "steps": [{ "action": "click", "x": 500, "y": 500, "effect": "none" }] });
+        for (id, allow) in [("note-yes", true), ("note-no", false)] {
+            fx.card_notes.clear();
+            let mut state = crate::desktop::RunState { screen_consented: true, ..Default::default() };
+            force_card_id(id);
+            crate::control::write_permission_decision(&fx.control_file, id, allow, "왼쪽 창만", false, false).unwrap();
+            let outcome = done(desktop_act(fx.ctx(false, true), &mut state, &input, true).await);
+            assert_eq!(outcome.ok, allow, "{}", outcome.result);
+            assert_eq!(fx.card_notes, if allow { vec!["왼쪽 창만".to_string()] } else { vec![] });
+            assert_eq!(outcome.message.contains("User note: 왼쪽 창만"), !allow, "{}", outcome.message);
+        }
+        // 화면을 보여 줄지 묻는 카드.
+        fx.card_notes.clear();
+        let mut state = crate::desktop::RunState::default();
+        crate::control::write_permission_decision(&fx.control_file, "note-screen", true, "메모장만 봐", false, false).unwrap();
+        ask_screen_consent_card(&mut fx.ctx(false, true), &mut state, "note-screen", Duration::from_secs(5)).await;
+        assert!(state.screen_consented);
+        assert_eq!(fx.card_notes, ["메모장만 봐"]);
+    }
+
     /// 백그라운드 실행기를 직접 돌리는 시험의 대본과 연결한 창(메모장 hwnd 2).
     fn bg_driver(windows: &str, extra: &str) -> (crate::desktop::driver::fake::FakeDriver, crate::desktop::background::Bound) {
+        bg_driver_with(windows, extra, r#"{"id":"b","rect":[100,40,80,30],"role":"button","name":"OK"}"#)
+    }
+
+    fn bg_driver_with(windows: &str, extra: &str, controls: &str) -> (crate::desktop::driver::fake::FakeDriver, crate::desktop::background::Bound) {
         use crate::desktop::driver::{DesktopDriver, WindowRef};
         let script = serde_json::from_str(&format!(
             r#"{{"display":{{"primary":[0,0,640,320]}},"frames":[{{"color":[10,10,10]}}],{extra}
-                "windows":[{windows}],"foreground":[{{"at":0,"value":9}}],
-                "controls":[{{"id":"b","rect":[100,40,80,30],"role":"button","name":"OK"}}]}}"#
+                "windows":[{windows}],"foreground":[{{"at":0,"value":9}}],"controls":[{controls}]}}"#
         ))
         .unwrap();
         let driver = crate::desktop::driver::fake::FakeDriver::new(script);

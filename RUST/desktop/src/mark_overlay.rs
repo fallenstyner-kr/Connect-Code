@@ -75,6 +75,11 @@ impl MarkOverlay {
     }
 }
 
+/// 그릴 표시가 있는가.
+pub fn has_marks(payload: &Value) -> bool {
+    display_rect(payload).is_some()
+}
+
 /// `display` 사각형 — 그릴 것이 없거나 크기가 없으면 `None`.
 fn display_rect(payload: &Value) -> Option<(i32, i32, i32, i32)> {
     if payload["marks"].as_array().is_none_or(|m| m.is_empty()) {

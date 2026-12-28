@@ -170,7 +170,14 @@ fn is_invisible(c: char) -> bool {
 /// 글자 판정(`effect::named`)을 빗겨 가게 하거나 카드 문구를 속이는 데 쓰인다. NBSP 는 보통 공백이라 여기에 넣지 않는다.
 pub fn is_hidden_format(c: char) -> bool {
     matches!(c as u32,
-        0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 | 0x2066..=0x2069 | 0xFEFF)
+        0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
+        | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFEFF | 0xFFA0
+        | 0xFFF9..=0xFFFB | 0xE0000..=0xE0FFF)
+}
+
+/// 컨트롤 이름에서 못 믿을 글자 — 위의 것에 이체자 선택자를 더한다. 카드에 보일 글에서는 그림 글자의 일부라 따로 표시하지 않는다.
+pub fn hides_in_a_name(c: char) -> bool {
+    is_hidden_format(c) || matches!(c as u32, 0xFE00..=0xFE0F)
 }
 
 fn kind_label(lang: Language, kind: Kind) -> String {
@@ -452,6 +459,8 @@ mod tests {
     fn window_titles_cannot_reorder_or_hide_the_card_line() {
         assert_eq!(visible_title("Inbox\n(notepad.exe)\tmail"), "Inbox (notepad.exe) mail", "줄바꿈·탭은 공백 하나");
         assert_eq!(visible_title("A\u{202E}evil\u{200B}B"), "A⟨U+202E⟩evil⟨U+200B⟩B", "방향 제어·폭 없는 문자는 눈에 보이게");
+        assert_eq!(visible_title("A\u{00AD}B\u{3164}C"), "A⟨U+00AD⟩B⟨U+3164⟩C");
+        assert_eq!(visible_title("\u{2714}\u{FE0F} Done"), "\u{2714}\u{FE0F} Done", "그림 글자는 그대로 보인다");
         assert_eq!(visible_title("   padded   "), "padded");
         let long = "x".repeat(300);
         let shown = visible_title(&long);

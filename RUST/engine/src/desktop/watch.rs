@@ -145,6 +145,7 @@ pub struct Shot {
 }
 
 /// 정해진 시간 동안 **바뀐** 화면을 시간순으로 모은다. 첫 장은 항상, 마지막 장은 마지막으로 바뀐 화면이다.
+/// 첫 장을 찍은 뒤에 읽지 못하면 거기서 끝내고 모은 것을 돌려준다.
 pub fn collect<E>(
     params: Params,
     mut capture: impl FnMut() -> Result<Frame, E>,
@@ -164,7 +165,7 @@ pub fn collect<E>(
         if cancel() {
             break;
         }
-        let frame = capture()?;
+        let Ok(frame) = capture() else { break };
         let at_ms = now_ms().saturating_sub(start);
         let Some(change) = shots.last().and_then(|last| changed_region(&last.frame, &frame)) else { continue };
         changed_at = at_ms;

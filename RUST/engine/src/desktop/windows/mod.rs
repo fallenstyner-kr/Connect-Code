@@ -10,7 +10,7 @@ mod input;
 mod input_watch;
 mod uia;
 
-use super::background::{BgMsg, Candidate, Invoked};
+use super::background::{BgMsg, Candidate, Invoked, OpenMenus};
 use super::contract::KnownApp;
 use super::driver::{
     Button, Control, DesktopDriver, DesktopError, Display, FieldRef, FocusRef, Frame, GridSel, InputState, Integrity, Key, MonitorInfo,
@@ -134,11 +134,20 @@ impl DesktopDriver for WindowsDriver {
         bg::windows_of(pid, start)
     }
 
+    fn bg_alive(&self, pid: u32, start: u64) -> bool {
+        ffi::process_start(pid) == Some(start)
+    }
+
     fn bg_capture(&self, pid: u32, start: u64) -> Result<(Frame, Rect), DesktopError> {
         bg::capture(pid, start)
     }
 
     fn bg_popups(&self, pid: u32, start: u64) -> usize {
+        let open = self.bg_open_menus(pid, start);
+        open.windows + open.inside.unwrap_or(0)
+    }
+
+    fn bg_open_menus(&self, pid: u32, start: u64) -> OpenMenus {
         bg::popups(pid, start)
     }
 
@@ -147,7 +156,11 @@ impl DesktopDriver for WindowsDriver {
     }
 
     fn bg_invoke(&self, window: &WindowRef, p: Point) -> Invoked {
-        uia::invoke_in(window.hwnd, p, ffi::current_pid())
+        self.bg_invoke_until(window, p, &|| false)
+    }
+
+    fn bg_invoke_until(&self, window: &WindowRef, p: Point, cancel: &dyn Fn() -> bool) -> Invoked {
+        uia::invoke_in(window.hwnd, p, ffi::current_pid(), cancel)
     }
 
     fn bg_post(&self, window: &WindowRef, message: &BgMsg) -> Result<(), DesktopError> {
@@ -207,7 +220,11 @@ impl DesktopDriver for WindowsDriver {
     }
 
     fn open(&self, app: KnownApp) -> Result<OpenResult, DesktopError> {
-        apps::open(app)
+        apps::open(app, &|| false)
+    }
+
+    fn open_until(&self, app: KnownApp, cancel: &dyn Fn() -> bool) -> Result<OpenResult, DesktopError> {
+        apps::open(app, cancel)
     }
 
     fn start_input_monitor(

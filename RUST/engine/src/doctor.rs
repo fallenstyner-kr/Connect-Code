@@ -74,7 +74,7 @@ pub fn doctor_report(settings: &Settings, probe: &ProbeResult) -> Value {
     // plan_skydive: 데스크톱 제어는 켠 사람에게만 상태를 보인다 — 꺼져 있으면 출력이 그대로다.
     let desktop = crate::desktop::DesktopSettings::from_settings(settings)
         .enabled
-        .then(|| crate::desktop::status_line(settings, crate::compact::DEFAULT_WINDOW_TOKENS));
+        .then(|| crate::desktop::status_line(settings, crate::desktop::configured_window(settings)));
     let mut report = json!({
         // 서버가 응답해도 설정한 모델이 목록에 없으면 정상이 아니다 — `--strict` 가 놓치던 경우(35차 BUG-040).
         "reachable": probe.reachable,
@@ -190,6 +190,17 @@ pub fn managed_gitignore_lines() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_judges_desktop_control_by_the_configured_window() {
+        let line = |tokens: u64| {
+            let mut settings = Settings::default();
+            settings.base_url = "http://127.0.0.1:8000/v1".into();
+            settings.raw = json!({ "desktop": { "enabled": true }, "contextWindow": { "maxTokens": tokens } });
+            doctor_report(&settings, &net_unreachable())["desktop"].as_str().unwrap().to_string()
+        };
+        assert_ne!(line(8_192), line(128_000), "작은 창이면 쓸 수 없다고 말한다");
+    }
     use crate::config::{EngineId, Settings};
 
     fn reachable_probe() -> ProbeResult {

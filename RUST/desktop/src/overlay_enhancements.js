@@ -4639,6 +4639,23 @@
     }
   });
 
+  // 답을 기다리는 승인 · 질문 카드 — 요청 id → 공용 화면이 그 카드를 "취소됨" 으로 닫는 메시지.
+  function trackOpenCard(msg) {
+    var open = state.openCards || (state.openCards = {});
+    if (msg.type === "permissionRequest" && msg.request) open[msg.request.requestId] = "permissionCanceled";
+    else if (msg.type === "userQuestion" && msg.event && msg.event.status !== "answered" && msg.event.status !== "canceled") open[msg.event.requestId] = "userQuestionCanceled";
+    else if (msg.type === "userQuestion" && msg.event) delete open[msg.event.requestId];
+    else if (msg.type === "permissionResolved" || msg.type === "permissionCanceled" || msg.type === "userQuestionCanceled") delete open[msg.requestId];
+    else if (msg.type === "clearChat" || msg.type === "restoreMessages") state.openCards = {};
+  }
+
+  // 엔진이 끝나 답을 받을 곳이 없어진 카드를 닫는다 — 눌러도 아무 일도 없는 단추를 남기지 않는다.
+  function closeLeftCards() {
+    var open = state.openCards || {};
+    state.openCards = {};
+    Object.keys(open).forEach(function (id) { window.__onMessage({ type: open[id], requestId: id }); });
+  }
+
   function wrapOnMessageOnce() {
     if (typeof window.__onMessage !== "function" || window.__onMessage.__connectEnhWrapped) return;
     var orig = window.__onMessage;
@@ -4646,6 +4663,7 @@
       var peek = null;
       try { peek = typeof raw === "string" ? JSON.parse(raw) : raw; } catch (_p) { peek = null; }
       if (peek && peek.type) {
+        trackOpenCard(peek);
         if (peek.type === "i18n:update") {
           var loc = peek.locale || (peek.bundle && peek.bundle.locale) || window.__connectLocale;
           if (loc) applyEnhancementLanguage(loc);
@@ -4723,7 +4741,7 @@
           setTimeout(function () { attachSpeedBadgeToLastAssistant(state.lastUsageMetrics); }, 60);
         } else if (obj && obj.type === "streamEnd") {
           // 실행이 끝났으면 화면을 제어하는 쪽은 없다 — Esc·중지로 끝나 `desktopSession:false` 를 못 받았어도 표시를 끈다(plan/41 Q-34).
-          setDesktopSession(false);
+          if (!obj.continues) setDesktopSession(false);
           setRunningIndicator((state.pendingQueue || []).length > 0);
           setTimeout(enhanceRegenButtons, 0);
           if (state.lastUsageMetrics) {
@@ -4859,7 +4877,9 @@
     if (obj && obj.wouldNeedApproval) {
       card.appendChild(el("div", { class: "cc-desktop-dryrun-note" }, ko ? "실제 모드였다면 승인이 필요합니다." : "A real run would ask for approval."));
     }
-    chat.appendChild(card);
+    // 지금 그리는 답 묶음 안에 넣는다 — 바깥에 붙이면 뒤이은 답이 미리보기 위에 쌓인다. 내용이 없는 묶음은 다음 지시의 자리다.
+    var groups = Array.prototype.filter.call(chat.querySelectorAll(".output-sequence"), function (g) { return g.childElementCount > 0; });
+    (groups[groups.length - 1] || chat).appendChild(card);
     chat.scrollTop = chat.scrollHeight;
   }
 
@@ -5486,6 +5506,7 @@
     },
     setRunningIndicator: setRunningIndicator,
     removeQueuedBubbles: removeQueuedBubblesFromDom,
+    closeLeftCards: closeLeftCards,
     resetStopDrop: function () {
       state.dropStreamAfterStop = false;
     },

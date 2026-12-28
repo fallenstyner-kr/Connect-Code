@@ -145,6 +145,8 @@ pub fn fold_after(line: &str, folding: &mut bool) -> Option<bool> {
         return None;
     }
     match kind {
+        // 같은 실행이 이어진다("지금 반영" 등) — 화면 제어도 이어진다.
+        "streamEnd" if value["continues"] == true => None,
         "permissionRequest" | "userQuestion" => Some(false),
         "permissionResolved" | "userQuestionCanceled" => Some(true),
         "desktopEmergencyStop" | "streamEnd" => {
@@ -350,14 +352,6 @@ mod platform {
 
     #[link(name = "user32")]
     extern "system" {
-        fn IsWindow(hwnd: Hwnd) -> i32;
-        fn IsIconic(hwnd: Hwnd) -> i32;
-        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
-        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
-        fn GetForegroundWindow() -> Hwnd;
-        fn BringWindowToTop(hwnd: Hwnd) -> i32;
-        fn AttachThreadInput(from: u32, to: u32, attach: i32) -> i32;
-        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
         fn SetWindowDisplayAffinity(hwnd: Hwnd, affinity: u32) -> i32;
         fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
@@ -372,12 +366,10 @@ mod platform {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetCurrentProcessId() -> u32;
         fn GetCurrentThreadId() -> u32;
         fn GetModuleHandleW(name: *const u16) -> isize;
     }
 
-    const SW_RESTORE: i32 = 9;
     const WM_QUIT: u32 = 0x0012;
     const WH_KEYBOARD_LL: i32 = 13;
     const WM_KEYDOWN: usize = 0x0100;
@@ -392,34 +384,7 @@ mod platform {
     static ESC_SINK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 
     pub fn restore_foreground(hwnd: Hwnd) {
-        // SAFETY: 창 핸들은 검사만 하고(`IsWindow`), 나머지 호출은 값 인자뿐이다. 읽기 전용 지역 변수를 쓴다.
-        unsafe {
-            if hwnd == 0 || IsWindow(hwnd) == 0 {
-                return;
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == GetCurrentProcessId() {
-                return;
-            }
-            if IsIconic(hwnd) != 0 {
-                ShowWindow(hwnd, SW_RESTORE);
-            }
-            if SetForegroundWindow(hwnd) != 0 && GetForegroundWindow() == hwnd {
-                return;
-            }
-            // 윈도우가 전경 전환을 거절했다(눈에 보이는 입력 없이 응답이 들어온 경우 등) —
-            // 지금 전경 창의 입력 큐에 잠깐 붙어서 다시 시도한다. 키 입력은 보내지 않는다(메뉴 줄이 열리는 부작용).
-            let fg = GetForegroundWindow();
-            let fg_thread = if fg == 0 { 0 } else { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
-            let me = GetCurrentThreadId();
-            let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, 1) != 0;
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
-            if attached {
-                AttachThreadInput(me, fg_thread, 0);
-            }
-        }
+        connect_engine::desktop::windows::ffi::bring_back(hwnd);
     }
 
     const GWL_EXSTYLE: i32 = -20;
@@ -638,6 +603,7 @@ mod tests {
         assert_eq!(fold_after(r#"{"type":"permissionRequest"}"#, &mut folding), Some(false));
         assert_eq!(fold_after(r#"{"type":"permissionResolved"}"#, &mut folding), Some(true));
         assert_eq!(fold_after(r#"{"type":"userQuestion"}"#, &mut folding), Some(false));
+        assert_eq!(fold_after(r#"{"type":"streamEnd","continues":true}"#, &mut folding), None, "이어지는 실행은 접은 채 둔다");
         assert_eq!(fold_after(r#"{"type":"streamEnd"}"#, &mut folding), Some(false));
         assert_eq!(fold_after(r#"{"type":"permissionResolved"}"#, &mut folding), None, "끝난 뒤에는 다시 접지 않는다");
     }

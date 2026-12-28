@@ -6,9 +6,10 @@
 //! 읽지 않는 것: `ValuePattern`·`TextPattern`(입력 칸의 내용), 비밀번호 칸·입력 칸·콤보·스피너·창 컨트롤 자체.
 use crate::desktop::background::Invoked;
 use crate::desktop::driver::{Control, FieldRead, FieldRef, Point, Rect, Role};
-use std::sync::mpsc::{channel, Sender};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
@@ -39,8 +40,10 @@ const TAB_ITEM: i32 = 50019;
 const TEXT: i32 = 50020;
 const LIST_ITEM: i32 = 50007;
 const MENU: i32 = 50009;
-/// 메뉴를 셀 때 훑는 요소 상한.
-const MENU_SCAN: i32 = 20000;
+/// 메뉴를 세거나 비밀번호 칸·점 아래 컨트롤을 찾을 때 훑는 요소 상한. 넘치면 "모름"이다.
+const DEEP_SCAN: i32 = 20000;
+/// 답을 기다리는 동안 중지를 확인하는 간격.
+const STOP_POLL: Duration = Duration::from_millis(20);
 
 // ─────────────────────────── 순수 규칙 (시험 대상) ───────────────────────────
 
@@ -93,7 +96,7 @@ pub fn presses_item(control_type: i32, framework: &str, invoke: bool, selection:
 /// 카드 문구를 속이는 데 쓰일 수 있다. 읽지 않은 컨트롤은 카드로 묻는 쪽이라 안전한 방향이다.
 pub fn name_ok(raw: &str) -> Option<String> {
     let name = raw.trim();
-    let clean = !name.chars().any(|c| c.is_control() || crate::desktop::review::is_hidden_format(c));
+    let clean = !name.chars().any(|c| c.is_control() || crate::desktop::review::hides_in_a_name(c));
     (clean && !name.is_empty() && name.chars().count() <= NAME_MAX_CHARS).then(|| name.to_string())
 }
 
@@ -118,13 +121,24 @@ pub fn state_from_expand(state: i32) -> Option<bool> {
 // ─────────────────────────── COM 스레드 ───────────────────────────
 
 enum Request {
-    /// 창 안(가려져 있어도)에서 점을 덮는 컨트롤을 읽거나(`act == false`) 한 번 실행한다.
-    In { hwnd: isize, p: Point, act: bool, self_pid: u32, reply: Sender<Option<Inside>>, _ticket: Ticket },
-    Password { hwnd: isize, self_pid: u32, reply: Sender<Option<bool>>, _ticket: Ticket },
-    Map { hwnd: isize, self_pid: u32, reply: Sender<Option<Vec<Rect>>>, _ticket: Ticket },
-    Menus { hwnd: isize, reply: Sender<Option<usize>>, _ticket: Ticket },
-    ControlAt { x: i32, y: i32, self_pid: u32, reply: Sender<Option<Control>>, _ticket: Ticket },
-    Focus { hwnd_pid: u32, reply: Sender<Option<FieldRef>>, _ticket: Ticket },
+    /// 창 안(가려져 있어도)에서 점을 덮는 컨트롤을 읽거나, `press` 가 있으면 한 번 실행한다.
+    In { hwnd: isize, p: Point, press: Option<Press>, self_pid: u32, reply: Sender<Option<Inside>>, ticket: Ticket },
+    Password { hwnd: isize, self_pid: u32, reply: Sender<Option<bool>>, ticket: Ticket },
+    Map { hwnd: isize, self_pid: u32, reply: Sender<Option<Vec<Rect>>>, ticket: Ticket },
+    Menus { hwnd: isize, reply: Sender<Option<usize>>, ticket: Ticket },
+    ControlAt { x: i32, y: i32, self_pid: u32, reply: Sender<Option<Control>>, ticket: Ticket },
+    Focus { hwnd_pid: u32, reply: Sender<Option<FieldRef>>, ticket: Ticket },
+}
+
+/// 누르기 요청 하나를 누가 차지했는가 — 누르기 직전의 작업 스레드와 기다리기를 그만두는 쪽 가운데 **먼저 잡은 쪽만** 이긴다.
+/// 제한 시간이 지났거나 중지한 뒤에 뒤늦게 눌리지 않는다.
+#[derive(Clone, Default)]
+struct Press(Arc<AtomicBool>);
+
+impl Press {
+    fn claim(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
 }
 
 /// 읽기 요청의 결과 — "아무것도 없다"와 "제때 못 읽었다"를 가른다.
@@ -172,48 +186,74 @@ impl Drop for Ticket {
 
 static IN_FLIGHT: InFlight = InFlight::new();
 
-fn worker() -> Option<&'static Sender<Request>> {
-    static WORKER: OnceLock<Option<Sender<Request>>> = OnceLock::new();
-    WORKER
-        .get_or_init(|| {
-            let (tx, rx) = channel::<Request>();
-            let spawned = std::thread::Builder::new().name("desktop-uia".into()).spawn(move || {
-                // SAFETY: 이 스레드에서 COM 을 한 번 초기화한다. 스레드가 끝날 때까지 해제하지 않는다.
-                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
-                    return;
+/// 요청을 받는 작업 스레드 하나. 죽었으면(COM 실패·패닉) 다음 요청이 다시 만든다.
+struct Worker<R> {
+    tx: Mutex<Option<Sender<R>>>,
+    start: fn() -> Option<Sender<R>>,
+}
+
+impl<R> Worker<R> {
+    const fn new(start: fn() -> Option<Sender<R>>) -> Self {
+        Worker { tx: Mutex::new(None), start }
+    }
+
+    fn send(&self, mut request: R) -> bool {
+        let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..2 {
+            if tx.is_none() {
+                *tx = (self.start)();
+            }
+            let Some(live) = tx.as_ref() else { return false };
+            match live.send(request) {
+                Ok(()) => return true,
+                Err(back) => {
+                    request = back.0;
+                    *tx = None;
                 }
-                // SAFETY: COM 초기화 뒤 프로세스 안 서버를 만든다.
-                let automation: IUIAutomation = match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
-                    Ok(a) => a,
-                    Err(_) => return,
-                };
-                while let Ok(request) = rx.recv() {
-                    match request {
-                        Request::In { hwnd, p, act, self_pid, reply, _ticket } => {
-                            let _ = reply.send(inside(&automation, hwnd, p, act, self_pid));
-                        }
-                        Request::Menus { hwnd, reply, _ticket } => {
-                            let _ = reply.send(count_menus(&automation, hwnd));
-                        }
-                        Request::Password { hwnd, self_pid, reply, _ticket } => {
-                            let found = scan(&automation, hwnd, self_pid, false).map(|s| s.password);
-                            let _ = reply.send(found);
-                        }
-                        Request::Map { hwnd, self_pid, reply, _ticket } => {
-                            let _ = reply.send(read_map(&automation, hwnd, self_pid));
-                        }
-                        Request::ControlAt { x, y, self_pid, reply, _ticket } => {
-                            let _ = reply.send(read_control(&automation, x, y, self_pid));
-                        }
-                        Request::Focus { hwnd_pid, reply, _ticket } => {
-                            let _ = reply.send(read_field(&automation, hwnd_pid));
-                        }
-                    }
+            }
+        }
+        false
+    }
+}
+
+static WORKER: Worker<Request> = Worker::new(start_worker);
+
+/// 답을 보내기 **전에** 표를 푼다 — 답을 받자마자 온 다음 요청이 거짓으로 `Busy` 를 받지 않게.
+fn answer<T>(ticket: Ticket, reply: &Sender<T>, value: T) {
+    drop(ticket);
+    let _ = reply.send(value);
+}
+
+fn start_worker() -> Option<Sender<Request>> {
+    let (tx, rx) = channel::<Request>();
+    let spawned = std::thread::Builder::new().name("desktop-uia".into()).spawn(move || {
+        // SAFETY: 이 스레드에서 COM 을 한 번 초기화한다. 스레드가 끝날 때까지 해제하지 않는다.
+        if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+            return;
+        }
+        // SAFETY: COM 초기화 뒤 프로세스 안 서버를 만든다.
+        let automation: IUIAutomation = match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+        while let Ok(request) = rx.recv() {
+            match request {
+                Request::In { hwnd, p, press, self_pid, reply, ticket } => {
+                    let found = inside(&automation, hwnd, p, press.as_ref(), self_pid);
+                    answer(ticket, &reply, found);
                 }
-            });
-            spawned.ok().map(|_| tx)
-        })
-        .as_ref()
+                Request::Menus { hwnd, reply, ticket } => answer(ticket, &reply, count_menus(&automation, hwnd)),
+                Request::Password { hwnd, self_pid, reply, ticket } => {
+                    let found = scan(&automation, hwnd, self_pid, Want::Password).and_then(|s| password_answer(s.password, s.complete));
+                    answer(ticket, &reply, found);
+                }
+                Request::Map { hwnd, self_pid, reply, ticket } => answer(ticket, &reply, read_map(&automation, hwnd, self_pid)),
+                Request::ControlAt { x, y, self_pid, reply, ticket } => answer(ticket, &reply, read_control(&automation, x, y, self_pid)),
+                Request::Focus { hwnd_pid, reply, ticket } => answer(ticket, &reply, read_field(&automation, hwnd_pid)),
+            }
+        }
+    });
+    spawned.ok().map(|_| tx)
 }
 
 /// 요청 하나를 보내고 `REPLY_TIMEOUT` 안에 답을 받는다. 앞의 요청이 아직 처리 중이면 보내지 않고 `Busy`.
@@ -223,20 +263,29 @@ fn ask<T>(make: impl FnOnce(Sender<Option<T>>, Ticket) -> Request) -> Read<T> {
 
 fn ask_within<T>(limit: Duration, make: impl FnOnce(Sender<Option<T>>, Ticket) -> Request) -> Read<T> {
     let Some(ticket) = IN_FLIGHT.try_begin() else { return Read::Busy };
-    let Some(tx) = worker() else { return Read::Nothing };
+    ask_with(ticket, limit, &|| false, make)
+}
+
+/// 답을 기다리다 `cancel` 이 참이 되면 그만둔다(`Timeout`).
+fn ask_with<T>(ticket: Ticket, limit: Duration, cancel: &dyn Fn() -> bool, make: impl FnOnce(Sender<Option<T>>, Ticket) -> Request) -> Read<T> {
     let (reply, answer) = channel();
-    if tx.send(make(reply, ticket)).is_err() {
+    if !WORKER.send(make(reply, ticket)) {
         return Read::Nothing;
     }
-    match answer.recv_timeout(limit) {
-        Ok(Some(value)) => Read::Got(value),
-        Ok(None) => Read::Nothing,
-        Err(_) => Read::Timeout,
+    let until = Instant::now() + limit;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match answer.recv_timeout(left.min(STOP_POLL)) {
+            Ok(Some(value)) => return Read::Got(value),
+            Ok(None) => return Read::Nothing,
+            Err(RecvTimeoutError::Timeout) if !left.is_zero() && !cancel() => {}
+            Err(_) => return Read::Timeout,
+        }
     }
 }
 
 fn read_control_at(p: Point, self_pid: u32) -> Read<Control> {
-    ask(|reply, ticket| Request::ControlAt { x: p.x, y: p.y, self_pid, reply, _ticket: ticket })
+    ask(|reply, ticket| Request::ControlAt { x: p.x, y: p.y, self_pid, reply, ticket })
 }
 
 /// 화면 점의 컨트롤. 읽을 수 없으면(권한·앱 미지원·읽지 않는 종류·시간 초과) `None`.
@@ -249,14 +298,14 @@ pub fn control_at(p: Point, self_pid: u32) -> Option<Control> {
 
 /// 창 안의 누를 수 있는 컨트롤 사각형(P4-2). 이름·값은 읽지 않는다.
 pub fn controls_in(hwnd: isize, self_pid: u32) -> Option<Vec<Rect>> {
-    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::Map { hwnd, self_pid, reply, _ticket: ticket }) {
+    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::Map { hwnd, self_pid, reply, ticket }) {
         Read::Got(rects) => Some(rects),
         Read::Nothing | Read::Timeout | Read::Busy => None,
     }
 }
 
 fn read_map(automation: &IUIAutomation, hwnd: isize, self_pid: u32) -> Option<Vec<Rect>> {
-    Some(scan(automation, hwnd, self_pid, false)?.found.into_iter().map(|f| f.rect).collect())
+    Some(scan(automation, hwnd, self_pid, Want::Map)?.found.into_iter().map(|f| f.rect).collect())
 }
 
 /// 창 안의 요소 하나를 읽거나 실행한 결과.
@@ -275,7 +324,8 @@ fn count_menus(automation: &IUIAutomation, hwnd: isize) -> Option<usize> {
         cache.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
         let condition = automation.ControlViewCondition().ok()?;
         let all = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache).ok()?;
-        let menus = (0..all.Length().ok()?.min(MENU_SCAN))
+        let total = all.Length().ok().filter(|n| *n <= DEEP_SCAN)?;
+        let menus = (0..total)
             .filter_map(|i| all.GetElement(i).ok())
             .filter(|e| e.CachedControlType().is_ok_and(|t| t.0 == MENU) && e.CachedIsOffscreen().is_ok_and(|o| !o.as_bool()))
             .count();
@@ -283,15 +333,17 @@ fn count_menus(automation: &IUIAutomation, hwnd: isize) -> Option<usize> {
     }
 }
 
-/// 점을 덮는 컨트롤 가운데 가장 작은 것. `act` 면 패턴을 **한 번만** 부른다(실패해도 다른 방법으로 다시 누르지 않는다).
-fn inside(automation: &IUIAutomation, hwnd: isize, p: Point, act: bool, self_pid: u32) -> Option<Inside> {
-    let found = scan(automation, hwnd, self_pid, act)?.found;
-    let hit = found
+/// 점을 덮는 컨트롤 가운데 가장 작은 것. `press` 가 있으면 패턴을 **한 번만** 부른다(실패해도 다른 방법으로 다시 누르지 않는다).
+/// 다 훑지 못했으면 `None` — 더 안쪽의 컨트롤을 놓치고 그것을 감싼 것을 고를 수 있다.
+fn inside(automation: &IUIAutomation, hwnd: isize, p: Point, press: Option<&Press>, self_pid: u32) -> Option<Inside> {
+    let hit = scan(automation, hwnd, self_pid, Want::At { p, press: press.is_some() })
+        .filter(|s| s.complete)?
+        .found
         .into_iter()
-        .filter(|f| p.x >= f.rect.x && p.y >= f.rect.y && p.x < f.rect.x + f.rect.width && p.y < f.rect.y + f.rect.height)
         .min_by_key(|f| i64::from(f.rect.width) * i64::from(f.rect.height))?;
-    if act {
-        return Some(Inside::Acted(perform(&hit.element, hit.role.is_none())));
+    if let Some(press) = press {
+        // 기다리던 쪽이 이미 그만뒀으면 누르지 않는다.
+        return press.claim().then(|| Inside::Acted(perform(&hit.element, hit.role.is_none())));
     }
     // 목록 항목(`role` 없음)은 누를 때만 들어온다.
     let role = hit.role?;
@@ -353,9 +405,46 @@ struct Scan {
     found: Vec<Found>,
     /// 비밀번호 칸이 하나라도 있었는가.
     password: bool,
+    /// 요소 상한에 걸리지 않고 끝까지 훑었는가.
+    complete: bool,
 }
 
-fn scan(automation: &IUIAutomation, hwnd: isize, self_pid: u32, act: bool) -> Option<Scan> {
+/// 무엇을 찾으려고 창을 훑는가.
+#[derive(Clone, Copy)]
+enum Want {
+    /// 창 전체의 컨트롤(번호 표시) — 개수를 제한한다.
+    Map,
+    /// 비밀번호 칸이 있는지만.
+    Password,
+    /// 이 점을 덮는 컨트롤. `press` 면 누를 때만 후보인 목록 항목도 넣는다.
+    At { p: Point, press: bool },
+}
+
+impl Want {
+    fn scan_limit(self) -> i32 {
+        match self {
+            Want::Map => MAP_SCAN,
+            Want::Password | Want::At { .. } => DEEP_SCAN,
+        }
+    }
+
+    /// 이 사각형의 컨트롤을 담는가. 개수 상한은 번호 표시에만 있다 — 점을 찾을 때 뒤쪽 단추가 빠지면 감싼 컨트롤이 눌린다.
+    fn takes(self, rect: Rect, taken: usize) -> bool {
+        match self {
+            Want::Map => taken < MAP_LIMIT,
+            Want::Password => false,
+            Want::At { p, .. } => p.x >= rect.x && p.y >= rect.y && p.x < rect.x + rect.width && p.y < rect.y + rect.height,
+        }
+    }
+}
+
+/// 비밀번호 칸이 있는가 — 끝까지 훑지 못했는데 없었으면 "모름"이다.
+fn password_answer(seen: bool, complete: bool) -> Option<bool> {
+    (seen || complete).then_some(seen)
+}
+
+fn scan(automation: &IUIAutomation, hwnd: isize, self_pid: u32, want: Want) -> Option<Scan> {
+    let press = matches!(want, Want::At { press: true, .. });
     // SAFETY: 아래는 모두 유효한 COM 포인터의 읽기 전용 호출이다. 값·텍스트·이름은 가져오지 않는다.
     unsafe {
         let root = automation.ElementFromHandle(HWND(hwnd as *mut std::ffi::c_void)).ok()?;
@@ -370,16 +459,15 @@ fn scan(automation: &IUIAutomation, hwnd: isize, self_pid: u32, act: bool) -> Op
         ] {
             cache.AddProperty(property).ok()?;
         }
-        if act {
+        if press {
             cache.AddProperty(UIA_FrameworkIdPropertyId).ok()?;
         }
         let condition = automation.ControlViewCondition().ok()?;
         let all = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache).ok()?;
         let mut found = Vec::new();
         let mut secret = false;
-        // 목록 항목은 따로 센다 — 긴 목록이 뒤에 오는 단추를 상한 밖으로 밀어내지 않게.
-        let (mut controls, mut items) = (0, 0);
-        for i in 0..all.Length().ok()?.min(MAP_SCAN) {
+        let (total, limit) = (all.Length().ok()?, want.scan_limit());
+        for i in 0..total.min(limit) {
             let Ok(element) = all.GetElement(i) else { continue };
             let (Ok(control_type), Ok(pid), Ok(enabled), Ok(password), Ok(offscreen), Ok(r)) = (
                 element.CachedControlType(),
@@ -406,47 +494,61 @@ fn scan(automation: &IUIAutomation, hwnd: isize, self_pid: u32, act: bool) -> Op
                 continue;
             }
             let rect = Rect { x: r.left, y: r.top, width, height };
-            if let Some(role) = accept(&info).filter(|_| controls < MAP_LIMIT) {
-                controls += 1;
+            if !want.takes(rect, found.len()) {
+                continue;
+            }
+            if let Some(role) = accept(&info) {
                 found.push(Found { element, rect, role: Some(role), pid, control_type: control_type.0 });
-            } else if act && control_type.0 == LIST_ITEM && items < MAP_LIMIT && usable(&info) && item_presses(&element) {
-                items += 1;
+            } else if press && control_type.0 == LIST_ITEM && usable(&info) && item_presses(&element) {
                 found.push(Found { element, rect, role: None, pid, control_type: control_type.0 });
             }
         }
-        Some(Scan { found, password: secret })
+        Some(Scan { found, password: secret, complete: total <= limit })
     }
 }
 
 /// 창 `hwnd` 안에서 점을 덮는 컨트롤(P4-8) — 가려져 있어도 읽는다.
 pub fn control_in(hwnd: isize, p: Point, self_pid: u32) -> Option<Control> {
-    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::In { hwnd, p, act: false, self_pid, reply, _ticket: ticket }) {
+    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::In { hwnd, p, press: None, self_pid, reply, ticket }) {
         Read::Got(Inside::Read(control)) => Some(control),
         _ => None,
     }
 }
 
-/// 그 컨트롤을 패턴으로 한 번 누른다. 제때 답이 없으면 눌렸는지 모른다.
-pub fn invoke_in(hwnd: isize, p: Point, self_pid: u32) -> Invoked {
-    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::In { hwnd, p, act: true, self_pid, reply, _ticket: ticket }) {
+/// 그 컨트롤을 패턴으로 한 번 누른다. 제때 답이 없거나 중지했으면 아직 누르지 않은 요청을 거두고, 이미 누르기 시작했으면
+/// 눌렸는지 모른다. 앞의 읽기가 늦어지고 있으면 끝나기를 잠시 기다린다.
+pub fn invoke_in(hwnd: isize, p: Point, self_pid: u32, cancel: &dyn Fn() -> bool) -> Invoked {
+    let until = Instant::now() + MAP_TIMEOUT;
+    let ticket = loop {
+        if let Some(ticket) = IN_FLIGHT.try_begin() {
+            break ticket;
+        }
+        if cancel() || Instant::now() >= until {
+            return Invoked::NotSent;
+        }
+        std::thread::sleep(STOP_POLL);
+    };
+    let press = Press::default();
+    let sent = press.clone();
+    match ask_with(ticket, MAP_TIMEOUT, cancel, |reply, ticket| Request::In { hwnd, p, press: Some(sent), self_pid, reply, ticket }) {
         Read::Got(Inside::Acted(outcome)) => outcome,
-        Read::Timeout => Invoked::Unknown,
-        Read::Busy => Invoked::NotSent,
-        _ => Invoked::Unsupported,
+        Read::Got(Inside::Read(_)) | Read::Nothing => Invoked::Unsupported,
+        Read::Timeout | Read::Busy if press.claim() => Invoked::NotSent,
+        Read::Timeout | Read::Busy => Invoked::Unknown,
     }
 }
 
-/// 창 안에 보이는 메뉴 수. 읽지 못하면 0.
-pub fn menus_in(hwnd: isize) -> usize {
-    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::Menus { hwnd, reply, _ticket: ticket }) {
-        Read::Got(count) => count,
-        _ => 0,
+/// 창 안에 보이는 메뉴 수. 읽지 못하면 `None`.
+pub fn menus_in(hwnd: isize) -> Option<usize> {
+    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::Menus { hwnd, reply, ticket }) {
+        Read::Got(count) => Some(count),
+        _ => None,
     }
 }
 
 /// 창에 비밀번호 칸이 있는가. 읽지 못하면 `None`.
 pub fn has_password(hwnd: isize, self_pid: u32) -> Option<bool> {
-    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::Password { hwnd, self_pid, reply, _ticket: ticket }) {
+    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::Password { hwnd, self_pid, reply, ticket }) {
         Read::Got(found) => Some(found),
         _ => None,
     }
@@ -462,7 +564,7 @@ pub fn focused_field(window_pid: u32) -> Option<FieldRef> {
 
 /// 포커스 칸 — 제때 못 읽은 것(`Unavailable`)은 "칸이 없다"가 아니다.
 pub fn field_read(window_pid: u32) -> FieldRead {
-    match ask(|reply, ticket| Request::Focus { hwnd_pid: window_pid, reply, _ticket: ticket }) {
+    match ask(|reply, ticket| Request::Focus { hwnd_pid: window_pid, reply, ticket }) {
         Read::Got(field) => FieldRead::Field(field),
         Read::Nothing => FieldRead::Absent,
         Read::Timeout | Read::Busy => FieldRead::Unavailable,
@@ -603,6 +705,15 @@ mod tests {
         }
     }
 
+    /// 보이지 않는 글자를 끼운 이름은 읽지 않은 것으로 친다 — 위험 단어 판정을 빗겨 간다.
+    #[test]
+    fn names_with_hidden_characters_are_not_trusted() {
+        for hidden in ['\u{200B}', '\u{00AD}', '\u{034F}', '\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}', '\u{FE0F}', '\u{180E}', '\u{206A}', '\u{E0061}'] {
+            assert_eq!(name_ok(&format!("삭{hidden}제")), None, "U+{:04X}", hidden as u32);
+        }
+        assert_eq!(name_ok("삭제").as_deref(), Some("삭제"));
+    }
+
     #[test]
     fn a_timeout_is_not_reported_as_a_gone_control() {
         assert_eq!(classify_state(Read::Timeout, "a"), StateRead::Unavailable, "시간 초과는 사라짐이 아니다");
@@ -621,6 +732,71 @@ mod tests {
         drop(first);
         assert!(!GATE.busy());
         assert!(GATE.try_begin().is_some(), "끝나면 다시 받는다");
+    }
+
+    /// 제한 시간이 지났거나 중지해 거둔 요청은 작업 스레드가 뒤늦게 누르지 않는다. 먼저 누르기 시작했으면 거둘 수 없다.
+    #[test]
+    fn a_press_is_either_made_or_withdrawn_never_both() {
+        let late = Press::default();
+        assert!(late.claim(), "기다리던 쪽이 거둔다");
+        assert!(!late.clone().claim(), "작업 스레드는 누르지 않는다");
+        let made = Press::default();
+        assert!(made.clone().claim(), "작업 스레드가 먼저 누른다");
+        assert!(!made.claim(), "거두지 못했으니 결과를 모르는 것이다");
+    }
+
+    #[test]
+    fn a_window_that_was_not_read_to_the_end_is_not_called_free_of_password_fields() {
+        assert_eq!(password_answer(false, true), Some(false));
+        assert_eq!(password_answer(true, false), Some(true));
+        assert_eq!(password_answer(false, false), None, "뒤쪽에 있을 수 있다");
+    }
+
+    /// 번호 표시의 200개 상한이 누를 대상을 고르는 데 걸리면 201번째 단추 대신 그것을 감싼 컨트롤이 눌린다.
+    #[test]
+    fn the_control_under_the_point_is_found_however_many_come_before_it() {
+        let button = Rect { x: 10, y: 10, width: 20, height: 20 };
+        let at = |x, y| Want::At { p: Point { x, y }, press: true };
+        assert!(at(10, 29).takes(button, MAP_LIMIT + 5));
+        assert!(!at(30, 10).takes(button, 0) && !at(9, 10).takes(button, 0));
+        assert!(Want::Map.takes(button, MAP_LIMIT - 1) && !Want::Map.takes(button, MAP_LIMIT));
+    }
+
+    #[test]
+    fn the_next_request_is_free_as_soon_as_the_answer_arrives() {
+        static GATE: InFlight = InFlight::new();
+        for _ in 0..200 {
+            let ticket = GATE.try_begin().expect("답을 받았으면 다시 보낼 수 있다");
+            let (reply, got) = channel();
+            std::thread::spawn(move || answer(ticket, &reply, 1));
+            assert_eq!(got.recv(), Ok(1));
+        }
+    }
+
+    #[test]
+    fn a_dead_worker_is_started_again() {
+        use std::sync::atomic::AtomicUsize;
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        /// 요청 하나를 받으면 죽는 스레드.
+        fn dies_after_one() -> Option<Sender<Sender<u8>>> {
+            STARTS.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = channel::<Sender<u8>>();
+            std::thread::spawn(move || {
+                let request = rx.recv();
+                drop(rx);
+                let _ = request.map(|reply| reply.send(7));
+            });
+            Some(tx)
+        }
+        static LINE: Worker<Sender<u8>> = Worker::new(dies_after_one);
+        for _ in 0..3 {
+            let (reply, got) = channel();
+            assert!(LINE.send(reply));
+            assert_eq!(got.recv(), Ok(7));
+        }
+        assert_eq!(STARTS.load(Ordering::SeqCst), 3);
+        static NEVER: Worker<u8> = Worker::new(|| None);
+        assert!(!NEVER.send(1), "만들 수 없으면 보내지 못했다고 답한다");
     }
 
     fn info(control_type: i32) -> Info {

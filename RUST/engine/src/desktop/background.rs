@@ -43,6 +43,25 @@ pub struct Bound {
     pub region: Option<Rect>,
 }
 
+/// 대상 앱에 열려 있는 메뉴·펼침 목록의 수.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenMenus {
+    /// 따로 뜬 팝업 창 — 언제나 셀 수 있다.
+    pub windows: usize,
+    /// 앱 창 안에 그려진 것. 읽지 못했으면 `None`.
+    pub inside: Option<usize>,
+}
+
+impl OpenMenus {
+    /// `before` 보다 늘었는가. 알 수 없으면 `None`.
+    pub fn opened_since(self, before: Self) -> Option<bool> {
+        if self.windows > before.windows {
+            return Some(true);
+        }
+        Some(self.windows + self.inside? > before.windows + before.inside?)
+    }
+}
+
 /// UI Automation 으로 누른 결과.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Invoked {

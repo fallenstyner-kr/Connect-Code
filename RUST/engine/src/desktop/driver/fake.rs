@@ -9,7 +9,7 @@ use super::{
 use crate::desktop::interrupt::{Input, InterruptBus, VK_ESCAPE};
 use crate::desktop::monitors::{self, RawMonitor};
 use crate::desktop::contract::KnownApp;
-use crate::desktop::background::{BgMsg, Candidate, Invoked};
+use crate::desktop::background::{BgMsg, Candidate, Invoked, OpenMenus};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -85,6 +85,9 @@ pub struct FakeWindow {
     /// 프로세스 생성 시각(P4-8) — 바꾸면 PID 가 재사용된 것처럼 보인다.
     #[serde(default = "default_start")]
     pub start: u64,
+    /// 최소화된 창 — 프로세스는 살아 있지만 화면에는 없다.
+    #[serde(default)]
+    pub minimized: bool,
     /// 비밀번호 칸이 있는 창인가.
     #[serde(default)]
     pub password: bool,
@@ -193,6 +196,12 @@ pub struct FakeScript {
     /// UI Automation 스레드가 앞 요청으로 바빠 누르기를 보내지 못한다(plan/45 F-08).
     #[serde(default)]
     pub invoke_busy: bool,
+    /// 앱이 느려 누르기 요청이 중지할 때까지 처리되지 않는다.
+    #[serde(default)]
+    pub invoke_waits: bool,
+    /// 열린 메뉴의 수를 읽지 못한다.
+    #[serde(default)]
+    pub popups_unknown: bool,
     #[serde(default)]
     pub foreground: Vec<FakeTimed>,
     #[serde(default)]
@@ -225,6 +234,12 @@ pub struct FakeScript {
     /// n번째(0부터) `key_down` 에서 실패.
     #[serde(default)]
     pub fail_key_down_at: Option<usize>,
+    /// 이 시각(ms)부터 화면을 읽을 수 없다.
+    #[serde(default)]
+    pub capture_fails_from: Option<u64>,
+    /// 처음 n번의 `key_up` 이 실패한다.
+    #[serde(default)]
+    pub fail_key_ups: usize,
     /// UI Automation 이 읽을 수 있는 컨트롤들(P3). 없으면 어디서나 "읽을 수 없음".
     #[serde(default)]
     pub controls: Vec<FakeControl>,
@@ -283,6 +298,7 @@ struct State {
     now: u64,
     cursor: Option<Point>,
     key_downs: usize,
+    key_ups: usize,
     /// `focused_field` 호출 수.
     field_reads: usize,
     /// open 뒤 앞 창이 바뀌는 시각과 창.
@@ -491,6 +507,9 @@ impl DesktopDriver for FakeDriver {
         if let Some(why) = &self.script.capture_error {
             return Err(DesktopError::CaptureUnavailable(why.clone()));
         }
+        if self.script.capture_fails_from.is_some_and(|from| self.st().now >= from) {
+            return Err(DesktopError::CaptureUnavailable("the session is locked".into()));
+        }
         if let Some(why) = &self.script.capture_error_after_input {
             if self.st().input_seen {
                 return Err(DesktopError::CaptureUnavailable(why.clone()));
@@ -662,7 +681,7 @@ impl DesktopDriver for FakeDriver {
         self.script
             .windows
             .iter()
-            .filter(|w| !w.own)
+            .filter(|w| !w.own && !w.minimized)
             .filter_map(|w| Some(Candidate { window: self.window_ref(w.hwnd)?, start: w.start }))
             .collect()
     }
@@ -671,9 +690,13 @@ impl DesktopDriver for FakeDriver {
         self.script
             .windows
             .iter()
-            .filter(|w| !w.own && w.pid == pid && w.start == start)
+            .filter(|w| !w.own && !w.minimized && w.pid == pid && w.start == start)
             .filter_map(|w| Some((self.window_ref(w.hwnd)?, rect_of(w.rect))))
             .collect()
+    }
+
+    fn bg_alive(&self, pid: u32, start: u64) -> bool {
+        self.script.windows.iter().any(|w| w.pid == pid && w.start == start)
     }
 
     fn bg_capture(&self, pid: u32, start: u64) -> Result<(Frame, Rect), DesktopError> {
@@ -695,6 +718,20 @@ impl DesktopDriver for FakeDriver {
 
     fn bg_popups(&self, _pid: u32, _start: u64) -> usize {
         usize::from(self.st().menu_open)
+    }
+
+    fn bg_open_menus(&self, pid: u32, start: u64) -> OpenMenus {
+        OpenMenus { windows: self.bg_popups(pid, start), inside: (!self.script.popups_unknown).then_some(0) }
+    }
+
+    fn bg_invoke_until(&self, window: &WindowRef, p: Point, cancel: &dyn Fn() -> bool) -> Invoked {
+        if self.script.invoke_waits {
+            while !cancel() {
+                self.pause(20);
+            }
+            return Invoked::NotSent;
+        }
+        self.bg_invoke(window, p)
     }
 
     fn bg_invoke(&self, window: &WindowRef, p: Point) -> Invoked {
@@ -787,6 +824,14 @@ impl DesktopDriver for FakeDriver {
     }
 
     fn key_up(&self, key: Key) -> Result<(), DesktopError> {
+        let n = {
+            let mut st = self.st();
+            st.key_ups += 1;
+            st.key_ups
+        };
+        if n <= self.script.fail_key_ups {
+            return Err(DesktopError::Os("key_up failed".into()));
+        }
         self.record(FakeCall::KeyUp { key });
         Ok(())
     }

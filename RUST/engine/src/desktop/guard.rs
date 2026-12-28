@@ -12,6 +12,8 @@ use std::sync::Arc;
 /// 한글 자판의 한/영·한자 키는 뗌 신호를 보내지 않는 일이 있어, 빠진 키가 있으면 그 PC 에서는 모든 입력이 거절된다.
 const LATCHED_KEYS: [u8; 3] = [0x15, 0x19, 0xB3];
 
+/// 키보드만 쓰거나 기다리는 동안 봐주는 커서 흔들림(px). 클릭·휠은 커서 자리에서 일어나므로 봐주지 않는다.
+pub const KEYBOARD_DRIFT_PX: i32 = 2;
 /// 마우스 버튼 대기 상한 (ACT-5).
 pub const MOUSE_WAIT_MS: u64 = 5_000;
 /// 재일치 상한과 간격 (ASK-10).
@@ -52,6 +54,11 @@ impl Watch {
     ///
     /// `GetAsyncKeyState` 폴링은 두 확인 사이의 아주 짧은 키 입력을 놓칠 수 있다 — `attach` 한 훅 판정이 그것을 잡는다.
     pub fn check(&mut self, driver: &dyn DesktopDriver) -> Result<(), Stop> {
+        self.check_within(driver, 0)
+    }
+
+    /// `check` 와 같되 커서가 기대 위치에서 `drift` 픽셀까지 벗어난 것은 봐준다.
+    pub fn check_within(&mut self, driver: &dyn DesktopDriver, drift: i32) -> Result<(), Stop> {
         if let Some(stop) = self.interrupts.as_ref().and_then(|(bus, since)| bus.stop_reason(*since)) {
             return Err(stop);
         }
@@ -66,10 +73,11 @@ impl Watch {
             return Err(Stop::UserTookOver);
         }
         if let Some(expected) = self.expected_cursor {
-            if driver.cursor()? != expected {
-                // 한 번 다시 읽는다 — 그래도 다르면 사람이 옮긴 것이다. Windows 클릭은 커서 위치에서 일어나므로 1px 도 허용하지 않는다.
+            let moved = |now: Point| (now.x - expected.x).abs() > drift || (now.y - expected.y).abs() > drift;
+            if moved(driver.cursor()?) {
+                // 한 번 다시 읽는다 — 그래도 다르면 사람이 옮긴 것이다.
                 driver.pause(10);
-                if driver.cursor()? != expected {
+                if moved(driver.cursor()?) {
                     return Err(Stop::UserTookOver);
                 }
             }

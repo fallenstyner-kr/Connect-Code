@@ -130,15 +130,16 @@ pub struct Batch {
 pub enum ContractError {
     #[error("Expected 1–8 actions")]
     Count,
-    #[error("Unsupported action: {0}")]
+    // 모델이 보낸 글은 문구에 싣지 않는다 — 오류는 실행 기록에 남고, 그 글이 입력하려던 글일 수 있다.
+    #[error("Unsupported action. Use open, move, click, double_click, right_click, scroll, press, type, wait, label, box or line")]
     Unsupported(String),
     #[error("{0} is not available in this version")]
     Later(String),
     #[error("Invalid text in step {0}")]
     Text(usize),
-    #[error("Unsupported app: {0}")]
+    #[error("Unsupported app. open takes one of: {}", APP_NAMES.join(", "))]
     App(String),
-    #[error("Unsupported shortcut: {0}")]
+    #[error("Unsupported shortcut. press takes one key or chord such as enter, ctrl+s or alt+tab; use type for text")]
     Shortcut(String),
     #[error("Invalid scroll amount in step {0}")]
     Scroll(usize),
@@ -152,6 +153,14 @@ pub enum ContractError {
 
 /// 이 버전에는 없는 opensky 액션 — 모르는 이름과 구분해 알려 준다.
 const LATER_ACTIONS: &[&str] = &["copy_region", "record"];
+
+pub fn is_known_action(name: &str) -> bool {
+    Action::parse(name).is_some() || LATER_ACTIONS.contains(&name)
+}
+
+pub fn is_known_effect(name: &str) -> bool {
+    Declared::parse(name).is_some()
+}
 
 /// 모델 입력 → 검증된 묶음. 첫 실패에서 멈추고 그 오류만 돌려준다. 단계 번호는 1부터.
 pub fn parse(input: &Value) -> Result<Batch, ContractError> {
@@ -308,6 +317,12 @@ pub enum KnownApp {
     WhatsApp,
     Teams,
 }
+
+/// `open` 이 받는 이름 — 모델에게 알려 주는 목록. [`known_app`] 의 이름과 같아야 한다(시험이 확인한다).
+pub const APP_NAMES: &[&str] = &[
+    "calendar", "mail", "calculator", "notepad", "files", "browser", "settings", "music", "camera", "slack", "desktop", "downloads", "documents",
+    "pictures", "videos", "chrome", "edge", "word", "excel", "vscode", "whatsapp", "teams",
+];
 
 /// opensky `commands.js` 의 별칭 표.
 const APP_ALIASES: &[(&str, &str)] = &[
@@ -587,6 +602,16 @@ mod tests {
         assert!(one(json!({ "action": "type", "text": ok, "effect": "none" })).is_ok());
         let long = "가".repeat(5_001);
         assert_eq!(one(json!({ "action": "type", "text": long, "effect": "none" })), Err(ContractError::Text(1)));
+    }
+
+    #[test]
+    fn every_listed_app_name_can_be_opened() {
+        let apps: Vec<KnownApp> = APP_NAMES.iter().map(|name| normalize_app(name).unwrap_or_else(|| panic!("{name}")).1).collect();
+        for (_, target) in APP_ALIASES {
+            let app = known_app(target).unwrap();
+            assert!(apps.contains(&app), "{target}");
+        }
+        assert!(ContractError::App("x".into()).to_string().contains("calculator"));
     }
 
     #[test]

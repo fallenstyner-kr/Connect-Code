@@ -1,14 +1,14 @@
 //! 백그라운드 모드(P4-8) — 대상 프로세스의 창만 읽고, 그 창에만 메시지를 보낸다. 포인터·앞 창은 건드리지 않는다.
 use super::{ffi, focus, uia};
-use crate::desktop::background::{key_lparam, BgMsg, Candidate};
+use crate::desktop::background::{key_lparam, BgMsg, Candidate, OpenMenus};
 use crate::desktop::driver::{DesktopError, Frame, Point, Rect, WindowRef};
 
 const WS_EX_TOOLWINDOW: u32 = 0x80;
 const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 const GWL_STYLE: i32 = -16;
 const ES_PASSWORD: u32 = 0x20;
-/// 합성 화면의 긴 변 상한 — 비정상적으로 큰 창이 메모리를 잡아먹지 않게.
-const MAX_EDGE: i32 = 8192;
+/// 합성 화면의 화소 상한(약 256MiB) — 비정상적으로 큰 창이 메모리를 잡아먹지 않게. 모니터 여러 대에 걸친 창은 담는다.
+const MAX_PIXELS: i64 = 8192 * 8192;
 /// 콤보 상자 펼침 목록·기본 메뉴 — 도구 창이지만 대상 앱 화면의 일부다. 제목이 없어 연결 후보에는 들지 않는다.
 const DROP_CLASSES: [&str; 2] = ["#32768", "ComboLBox"];
 /// 앞 창을 바꾸면 닫히는 창들 — 새로 열렸으면 원래 창을 바로 되돌리지 않는다.
@@ -34,18 +34,12 @@ fn listed(ex_style: u32, class: impl FnOnce() -> String) -> bool {
     ex_style & WS_EX_TOOLWINDOW == 0 || ex_style & WS_EX_APPWINDOW != 0 || DROP_CLASSES.contains(&class().as_str())
 }
 
-/// 대상 앱에 열려 있는 메뉴·펼침 목록의 수 — 팝업 창과, 창 안에 그려지는 메뉴(웹·XAML)를 함께 센다.
-pub fn popups(pid: u32, start: u64) -> usize {
-    windows_of(pid, start)
-        .iter()
-        .map(|(window, _)| {
-            if POPUP_CLASSES.contains(&ffi::class_name(window.hwnd).as_str()) {
-                1
-            } else {
-                uia::menus_in(window.hwnd)
-            }
-        })
-        .sum()
+/// 대상 앱에 열려 있는 메뉴·펼침 목록 — 팝업 창은 창 이름만으로 세고, 창 안에 그려지는 메뉴(웹·XAML)는 UI Automation 으로 읽는다.
+pub fn popups(pid: u32, start: u64) -> OpenMenus {
+    let windows = windows_of(pid, start);
+    let (separate, apps): (Vec<_>, Vec<_>) =
+        windows.iter().map(|(window, _)| window.hwnd).partition(|&hwnd| POPUP_CLASSES.contains(&ffi::class_name(hwnd).as_str()));
+    OpenMenus { windows: separate.len(), inside: apps.into_iter().map(uia::menus_in).sum() }
 }
 
 /// 화면에 보이는 앱 창들(앞에서 뒤 순서) — (창, 실제 앱 창, 사각형).
@@ -78,12 +72,16 @@ pub fn windows_of(pid: u32, start: u64) -> Vec<(WindowRef, Rect)> {
     app_windows().into_iter().filter(|(w, _, _)| w.pid == pid).map(|(w, _, rect)| (w, rect)).collect()
 }
 
+fn too_large(region: Rect) -> bool {
+    i64::from(region.width) * i64::from(region.height) > MAX_PIXELS
+}
+
 /// 대상 창만 그려 검정 바탕에 합친다. 다른 창의 픽셀은 버퍼에 들어오지 않는다. 화면 전체로 물러서지 않는다.
 pub fn capture(pid: u32, start: u64) -> Result<(Frame, Rect), DesktopError> {
     let fail = |why: &str| DesktopError::CaptureUnavailable(why.to_string());
     let windows = windows_of(pid, start);
     let region = crate::desktop::background::union(windows.iter().map(|(_, r)| *r)).ok_or_else(|| fail("the target app has no window on screen"))?;
-    if region.width > MAX_EDGE || region.height > MAX_EDGE {
+    if too_large(region) {
         return Err(fail("the target windows are too large"));
     }
     let mut frame = Frame { width: region.width as u32, height: region.height as u32, bgra: vec![0; region.width as usize * region.height as usize * 4] };
@@ -150,6 +148,13 @@ pub fn typing_safe(root: isize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_across_three_4k_monitors_is_not_too_large() {
+        let region = |width, height| Rect { x: -3840, y: 0, width, height };
+        assert!(!too_large(region(3 * 3840, 2160)) && !too_large(region(8192, 8192)));
+        assert!(too_large(region(20_000, 20_000)));
+    }
 
     #[test]
     fn menus_are_listed_although_they_are_tool_windows() {

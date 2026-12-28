@@ -6,9 +6,9 @@ use super::contract::{chord_keys, normalize_app, type_units, Action, Batch, Step
 use super::effect::Kind;
 use super::review::{self, AskBefore};
 use serde_json::{json, Value};
-use super::driver::{Button, Control, DesktopDriver, DesktopError, FieldRead, FieldRef, FocusRef, Frame, Integrity, Key, Point, Role, WindowRef};
+use super::driver::{Button, Control, DesktopDriver, DesktopError, FieldRead, FieldRef, FocusRef, Frame, Integrity, Key, Point, Rect, Role, WindowRef};
 use super::geometry;
-use super::guard::{check_window, Binding, Watch};
+use super::guard::{check_window, Binding, Watch, KEYBOARD_DRIFT_PX};
 use super::interrupt::InterruptBus;
 use super::Stop;
 use std::sync::Arc;
@@ -23,6 +23,8 @@ const SETTLE_MS: u64 = 120;
 /// `open` 뒤 기대한 앞 창을 기다리는 상한과 간격 (ACT-12).
 const OPEN_WAIT_MS: u64 = 5_000;
 const OPEN_POLL_MS: u64 = 50;
+/// 확인하지 못한 앱이 앞에 오길 다음 키 입력 직전에 더 기다리는 시간.
+const OPEN_SEEN_MS: u64 = 2_000;
 /// 기대하지 않은 프로그램이 이만큼 앞에 머물면 멈춘다.
 const OPEN_OTHER_MS: u64 = 400;
 /// 클릭 직전 패치 비교를 다시 시도하는 상한과 간격 — 캐럿 깜박임 한 주기보다 길게.
@@ -116,6 +118,16 @@ pub struct RunReport {
     pub partial: Option<Partial>,
 }
 
+impl RunReport {
+    /// 이 실행(`from` 단계부터)이 화면을 바꿨는가 — 글자·키를 보냈으면 글자 하나의 변화도 본다.
+    /// `own`(프레임 좌표의 Connect Code 창)은 스스로 바뀌므로 작은 변화를 셀 때 뺀다.
+    pub fn changed_screen(&self, batch: &Batch, from: usize, before: &Frame, after: &Frame, own: &[Rect]) -> bool {
+        let sent = (self.ran + usize::from(self.partial.is_some())).min(batch.steps.len());
+        let typed = batch.steps.get(from..sent).unwrap_or_default().iter().any(|s| matches!(s.action, Action::Type | Action::Press));
+        screen_changed(before, after) || (typed && small_change(before, after, own))
+    }
+}
+
 /// 글자를 치던 중 멈춘 단계 — 단계 번호(1부터)·보낸 글자 수·전체 글자 수.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Partial {
@@ -132,6 +144,26 @@ struct KeyTarget {
     field: Option<FieldRef>,
 }
 
+/// 앞에 온 것을 아직 보지 못한 `open` — 키를 보내기 전에 앞 창을 확인한다.
+struct OpenCheck {
+    /// 열기 직전의 앞 창.
+    before: Option<WindowRef>,
+    /// 앞으로 와야 할 프로그램(소문자). 모르면 비어 있다.
+    expected: Vec<String>,
+    until: u64,
+}
+
+impl OpenCheck {
+    /// `front` 가 새로 열린 앱인가. 제목은 같은 프로그램일 때만 본다(새 탭) — 터미널은 제목이 저절로 바뀐다.
+    fn is_opened(&self, front: &WindowRef) -> bool {
+        let same = self.before.as_ref().filter(|w| w.hwnd == front.hwnd);
+        if self.expected.is_empty() {
+            return same.is_none();
+        }
+        self.expected.contains(&front.exe.to_lowercase()) && same.is_none_or(|w| w.title != front.title)
+    }
+}
+
 struct Runtime<'a> {
     batch: &'a Batch,
     binding: &'a Binding,
@@ -143,6 +175,7 @@ struct Runtime<'a> {
     pointer: Point,
     /// 방금 화면을 바꿀 수 있는 단계(클릭·실행)를 했다 — 키 대상을 정하기 전에 잠시 기다린다.
     settle: bool,
+    open_check: Option<OpenCheck>,
     notes: Vec<String>,
     partial: Option<Partial>,
     /// 칸을 읽을 수 없다는 안내를 이미 남겼는가(묶음당 한 번).
@@ -158,11 +191,11 @@ struct HeldKeys<'a> {
 }
 
 impl HeldKeys<'_> {
-    /// 모두 떼고 실패 안내를 돌려준다. 하나가 실패해도 나머지를 계속 뗀다.
+    /// 모두 떼고 끝내 떼지 못한 것의 안내를 돌려준다. 하나가 실패해도 나머지를 계속 뗀다. 떼기는 한 번 더 해도 해롭지 않다.
     fn release(&mut self) -> Vec<String> {
         let mut failures = Vec::new();
         while let Some(key) = self.keys.pop() {
-            if let Err(error) = self.driver.key_up(key) {
+            if let Err(error) = self.driver.key_up(key).or_else(|_| self.driver.key_up(key)) {
                 failures.push(format!("key release failed: {error}"));
             }
         }
@@ -195,7 +228,8 @@ pub fn simulate(
                 Some(p) => driver.window_at(p),
                 None => binding.foreground.clone(),
             };
-            let blocked = window.as_ref().and_then(|w| check_window(driver, w).err());
+            // 표시는 입력이 아니다 — Connect Code 나 관리자 창 위에도 그린다.
+            let blocked = window.as_ref().filter(|_| !super::marks::is_mark(step.action)).and_then(|w| check_window(driver, w).err());
             let kind = kinds.get(index).copied().flatten();
             let click_safe = review::click_is_safe(step, binding, index);
             let needs_approval = review::batch_needs_review(&[(step.clone(), kind, click_safe)], ask);
@@ -280,6 +314,7 @@ pub fn run_with(
         key_target: binding.foreground.clone().map(|window| KeyTarget { window, focus: binding.focus, field: binding.field.clone() }),
         pointer: binding.cursor,
         settle: false,
+        open_check: None,
         notes: Vec::new(),
         partial: None,
         field_note_added: false,
@@ -319,10 +354,15 @@ impl Runtime<'_> {
 
     /// 모든 입력 직전 — 순서 고정: 중지 → 개입 → 디스플레이 (STOP-1, ACT-7).
     fn preflight(&mut self) -> Result<(), Stop> {
+        self.preflight_within(0)
+    }
+
+    /// `preflight` 와 같되 커서가 `drift` 픽셀까지 흔들린 것은 봐준다 — 커서 자리를 쓰지 않는 입력에만.
+    fn preflight_within(&mut self, drift: i32) -> Result<(), Stop> {
         if (self.cancel)() {
             return Err(Stop::Cancelled);
         }
-        self.watch.check(self.driver)?;
+        self.watch.check_within(self.driver, drift)?;
         if self.driver.display()? != self.binding.display {
             return Err(Stop::DisplayChanged);
         }
@@ -357,7 +397,8 @@ impl Runtime<'_> {
     fn approach(&mut self, p: Point) -> Result<(), Stop> {
         self.watch.wait_mouse_released(self.driver, self.cancel)?;
         self.check_point(p)?;
-        self.preflight()?;
+        // 곧 엔진이 커서를 옮기고, 옮긴 자리는 아래에서 정확히 확인한다.
+        self.preflight_within(KEYBOARD_DRIFT_PX)?;
         self.driver.move_to(p)?;
         self.driver.pause(10);
         if self.driver.cursor()? != p {
@@ -400,6 +441,27 @@ impl Runtime<'_> {
         }
     }
 
+    /// `patch_unchanged` 와 같되, 이 묶음이 앞에서 보낸 글자·키·휠이 화면을 바꾼 것이면 새 화면으로 다시 확인받는다.
+    fn patch_unchanged_or_ask_again(&self, index: usize) -> Result<(), Stop> {
+        let ours = || self.batch.steps[self.binding.from..index].iter().any(|s| matches!(s.action, Action::Type | Action::Press | Action::Scroll));
+        match self.patch_unchanged(index) {
+            Err(Stop::TargetChanged) if ours() => Err(Stop::NeedsApproval { from: index }),
+            other => other,
+        }
+    }
+
+    /// 앞 단계가 화면을 바꿨다 — 새 승인을 요청한다. 뒤에 키 입력이 남았으면 연 앱이 앞에 왔는지부터 본다: 다음 회차는
+    /// 그때 앞에 있는 창에 묶이므로 여기서 놓치면 다른 앱에 글자가 들어간다.
+    fn ask_again(&mut self, index: usize, p: Point) -> Result<(), Stop> {
+        if self.batch.steps[index..].iter().any(|s| matches!(s.action, Action::Type | Action::Press)) {
+            if let Some(check) = self.open_check.take() {
+                self.await_opened(&check)?;
+            }
+        }
+        self.check_point(p)?;
+        Err(Stop::NeedsApproval { from: index })
+    }
+
     /// 이 단계의 대상이 승인 때 기록한 화면에 고정되어 있는가 — 첫 화면 변화 단계까지는 고정, 그 뒤는 다시 승인받는다.
     fn is_pinned(&self, index: usize) -> bool {
         self.binding.first_change.is_some_and(|first| index <= first)
@@ -408,13 +470,12 @@ impl Runtime<'_> {
     fn click(&mut self, index: usize, step: &Step, button: Button, count: u8) -> Result<(), Stop> {
         let p = self.pointer_of(step);
         if !self.is_pinned(index) {
-            // 앞 단계가 화면을 바꿨다 — 커서를 움직이기 전에 새 승인을 요청한다.
-            self.check_point(p)?;
-            return Err(Stop::NeedsApproval { from: index });
+            // 커서를 움직이기 전에 새 승인을 요청한다.
+            return self.ask_again(index, p);
         }
         // 패치는 포인터를 옮기기 **전에** 비교한다 — 포인터가 올라가면 버튼이 강조(hover)되어 같은 자리인데도
         // 픽셀이 달라진다. 승인 때 기록한 것과 포인터가 오기 전의 화면이 같으면 같은 자리다(ACT-2).
-        self.patch_unchanged(index)?;
+        self.patch_unchanged_or_ask_again(index)?;
         self.approach(p)?;
         self.watch.wait_mouse_released(self.driver, self.cancel)?;
         self.preflight()?;
@@ -471,21 +532,16 @@ impl Runtime<'_> {
         if step.at.is_some() {
             let p = self.pointer_of(step);
             if self.is_pinned(index) {
-                self.patch_unchanged(index)?;
+                self.patch_unchanged_or_ask_again(index)?;
             } else if self.binding.first_change.is_some_and(|first| index > first) {
-                // 앞 단계가 화면을 바꿨다 — 자리를 정한 휠은 클릭처럼 새 승인을 받는다(SCR-05).
-                self.check_point(p)?;
-                return Err(Stop::NeedsApproval { from: index });
+                // 자리를 정한 휠은 클릭처럼 새 승인을 받는다(SCR-05).
+                return self.ask_again(index, p);
             }
             self.approach(p)?;
         } else {
-            // 위치 없는 스크롤은 승인 때의 커서 위치(또는 앞 단계가 둔 포인터)에서만 한다.
-            let pointer = self.pointer;
-            if self.driver.cursor()? != pointer {
-                return Err(Stop::UserTookOver);
-            }
-            self.check_point(pointer)?;
-            self.watch.moved_to(pointer);
+            // 위치 없는 스크롤은 승인 때의 커서 위치(또는 앞 단계가 둔 포인터)에서만 한다. 마우스로 카드를 허용하면 커서가 카드로
+            // 가 있으므로 그 자리로 되돌린다. 실행 중에 사용자가 옮긴 것은 `approach` 의 확인이 멈춘다.
+            self.approach(self.pointer)?;
         }
         self.preflight()?;
         self.driver.wheel(wheel_delta(dy))?;
@@ -528,6 +584,9 @@ impl Runtime<'_> {
     /// `check_field` 가 거짓이면 UI Automation 칸 확인만 건너뛴다(창·포커스 확인은 그대로).
     fn keys_target_ok_with(&mut self, check_field: bool) -> Result<(), Stop> {
         let Some(target) = self.key_target.clone() else {
+            if let Some(check) = self.open_check.take() {
+                self.await_opened(&check)?;
+            }
             if self.settle {
                 self.driver.pause(SETTLE_MS);
                 self.settle = false;
@@ -568,9 +627,25 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    /// 연 앱이 앞에 오길 기다린다. 끝내 안 오면 키를 보내지 않는다.
+    fn await_opened(&self, check: &OpenCheck) -> Result<(), Stop> {
+        loop {
+            if self.driver.foreground().is_some_and(|front| check.is_opened(&front)) {
+                return Ok(());
+            }
+            if (self.cancel)() {
+                return Err(Stop::Cancelled);
+            }
+            if self.driver.now_ms() >= check.until {
+                return Err(Stop::AppNotSeen);
+            }
+            self.driver.pause(OPEN_POLL_MS);
+        }
+    }
+
     fn press(&mut self, step: &Step) -> Result<(), Stop> {
         self.keys_target_ok()?;
-        self.preflight()?;
+        self.preflight_within(KEYBOARD_DRIFT_PX)?;
         let chord = step.text.as_deref().unwrap_or("");
         let keys = chord_keys(chord).ok_or_else(|| Stop::Os("unsupported shortcut".into()))?;
         let mut held = HeldKeys { driver: self.driver, keys: Vec::new() };
@@ -585,7 +660,12 @@ impl Runtime<'_> {
             }
         }
         // 성공해도 실패해도 누른 키는 역순으로 모두 뗀다 (ACT-10).
-        self.notes.extend(held.release());
+        let stuck = held.release();
+        if failure.is_none() && !stuck.is_empty() {
+            // 눌린 채 남은 키는 이어지는 입력을 바꾼다.
+            return Err(Stop::Os(format!("a key may still be held down ({})", stuck.join("; "))));
+        }
+        self.notes.extend(stuck);
         failure.map_or(Ok(()), Err)
     }
 
@@ -615,7 +695,7 @@ impl Runtime<'_> {
                 self.field_note_added = true;
                 self.notes.push(FIELD_UNVERIFIED_NOTE.to_string());
             }
-            self.preflight()?;
+            self.preflight_within(KEYBOARD_DRIFT_PX)?;
             self.driver.type_char(&unit)?;
             *sent += 1;
             self.driver.pause(TYPE_GAP_MS);
@@ -625,28 +705,38 @@ impl Runtime<'_> {
 
     fn open(&mut self, step: &Step) -> Result<(), Stop> {
         let (_, app) = normalize_app(step.text.as_deref().unwrap_or("")).ok_or_else(|| Stop::Os("unknown app".into()))?;
-        self.preflight()?;
-        let before = self.driver.foreground().map(|w| w.exe.to_lowercase());
-        let opened = self.driver.open(app)?;
+        self.preflight_within(KEYBOARD_DRIFT_PX)?;
+        let before = self.driver.foreground();
+        let opened = self.driver.open_until(app, self.cancel);
+        if (self.cancel)() {
+            return Err(Stop::Cancelled);
+        }
+        let opened = opened?;
         self.key_target = None;
         self.settle = true;
-        if opened.expect_exe.is_empty() {
-            self.notes.push(OPEN_UNVERIFIED_NOTE.to_string());
-            return Ok(());
-        }
         let expected: Vec<String> = opened.expect_exe.iter().map(|e| e.to_lowercase()).collect();
         let start = self.driver.now_ms();
+        let unseen = |now: u64| Some(OpenCheck { before: before.clone(), expected: expected.clone(), until: now + OPEN_SEEN_MS });
+        if expected.is_empty() {
+            self.notes.push(OPEN_UNVERIFIED_NOTE.to_string());
+            self.open_check = unseen(start);
+            return Ok(());
+        }
         let mut other_since: Option<u64> = None;
         loop {
             if (self.cancel)() {
                 return Err(Stop::Cancelled);
             }
             let now = self.driver.now_ms();
-            let front = self.driver.foreground().map(|w| w.exe.to_lowercase());
+            let front = self.driver.foreground();
             match front {
-                Some(exe) if expected.contains(&exe) => return Ok(()),
+                Some(w) if expected.contains(&w.exe.to_lowercase()) => {
+                    // 같은 창이 열기 전부터 앞에 있었으면 새 창·새 탭은 아직 안 떴을 수 있다.
+                    self.open_check = unseen(now).filter(|check| !check.is_opened(&w));
+                    return Ok(());
+                }
                 // 열기 전부터 앞에 있던 프로그램은 새 앱이 뜨는 동안 계속 앞에 있어도 된다.
-                Some(exe) if Some(&exe) != before.as_ref() => {
+                Some(w) if before.as_ref().is_none_or(|b| !b.exe.eq_ignore_ascii_case(&w.exe)) => {
                     let since = *other_since.get_or_insert(now);
                     if now.saturating_sub(since) >= OPEN_OTHER_MS {
                         return Err(Stop::TargetChanged);
@@ -656,6 +746,7 @@ impl Runtime<'_> {
             }
             if now.saturating_sub(start) >= OPEN_WAIT_MS {
                 self.notes.push("the app did not come to the front in time".into());
+                self.open_check = unseen(now);
                 return Ok(());
             }
             self.driver.pause(OPEN_POLL_MS);
@@ -668,7 +759,7 @@ impl Runtime<'_> {
             if (self.cancel)() {
                 return Err(Stop::Cancelled);
             }
-            self.watch.check(self.driver)?;
+            self.watch.check_within(self.driver, KEYBOARD_DRIFT_PX)?;
             let slice = left.min(50);
             self.driver.pause(slice);
             left -= slice;
@@ -702,6 +793,34 @@ pub fn screen_changed(before: &Frame, after: &Frame) -> bool {
         .filter(|(x, y)| x.iter().zip(y.iter()).map(|(p, q)| (*p as i32 - *q as i32).abs()).sum::<i32>() > 24)
         .count();
     differing as f64 / total as f64 >= 0.002
+}
+
+/// 깜박이는 캐럿으로 보는 폭(px) — 배율 300% 까지.
+const CARET_PX: usize = 4;
+
+/// 글자 하나만큼의 변화 — 바뀐 픽셀이 캐럿보다 넓게 퍼져 있는가. 크기가 다른 화면은 [`screen_changed`] 가 본다.
+fn small_change(before: &Frame, after: &Frame, own: &[Rect]) -> bool {
+    let row = before.width as usize * 4;
+    if row == 0 || (before.width, before.height) != (after.width, after.height) {
+        return false;
+    }
+    let hidden = |x: usize, y: usize| {
+        let (x, y) = (x as i32, y as i32);
+        own.iter().any(|r| x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height)
+    };
+    let mut span: Option<(usize, usize)> = None;
+    for (y, (a, b)) in before.bgra.chunks_exact(row).zip(after.bgra.chunks_exact(row)).enumerate() {
+        if a == b {
+            continue;
+        }
+        for (x, (p, q)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+            let differs = p[..3].iter().zip(&q[..3]).map(|(m, n)| u32::from(m.abs_diff(*n))).sum::<u32>() > 24;
+            if differs && !hidden(x, y) {
+                span = Some(span.map_or((x, x), |(left, right)| (left.min(x), right.max(x))));
+            }
+        }
+    }
+    span.is_some_and(|(left, right)| right - left >= CARET_PX)
 }
 
 #[cfg(test)]
@@ -1255,6 +1374,76 @@ mod tests {
         assert_eq!(r.notes.len(), 1);
     }
 
+    /// 앞 창은 터미널(4) — 앱이 떴는지 확인하지 못했고 앞 창도 그대로면 다음 키를 보내지 않는다.
+    #[test]
+    fn keys_after_an_open_that_was_not_seen_go_nowhere() {
+        let typed_into = |extra: &str, front: isize, steps: serde_json::Value| {
+            let mut s = script(extra);
+            s.foreground = serde_json::from_str(&format!(r#"[{{"at":0,"value":{front}}}]"#)).unwrap();
+            s.windows.push(serde_json::from_str(r#"{"hwnd":5,"pid":21,"exe":"notepad.exe","title":"old.txt","rect":[0,0,0,0]}"#).unwrap());
+            let d = FakeDriver::new(s);
+            let r = go(&d, &batch(steps));
+            (r.stopped.as_ref().map(Stop::code), r.ran, types(&d).len(), d.count(|c| matches!(c, FakeCall::KeyDown { .. })))
+        };
+        let open = || json!({ "action": "open", "text": "notepad", "effect": "none" });
+        let text = || json!({ "action": "type", "text": "abc", "effect": "none" });
+        let enter = || json!({ "action": "press", "text": "enter", "effect": "none" });
+        let brings = |ms: u32| format!(r#""open_brings":{{"exe":"notepad.exe","after_ms":{ms}}}"#);
+        // 어떤 프로그램이 떠야 하는지 모르는 앱.
+        assert_eq!(typed_into("", 4, json!([open(), text()])), (Some("app-not-seen"), 1, 0, 0), "앱이 안 떴다");
+        assert_eq!(typed_into("", 4, json!([open(), enter()])), (Some("app-not-seen"), 1, 0, 0), "앱이 안 떴다");
+        assert_eq!(typed_into(&brings(1_500), 4, json!([open(), text()])), (None, 2, 3, 0), "늦게 떴다");
+        // 아는 앱인데 제때 앞으로 오지 않았다.
+        let expect = r#""open_expect":["notepad.exe"]"#;
+        assert_eq!(typed_into(expect, 4, json!([open(), text()])), (Some("app-not-seen"), 1, 0, 0), "5초 안에 안 떴다");
+        assert_eq!(typed_into(&format!("{},{expect}", brings(6_000)), 4, json!([open(), text()])), (None, 2, 3, 0), "조금 늦게 떴다");
+        // 같은 프로그램의 다른 문서가 이미 앞에 있다.
+        assert_eq!(typed_into(expect, 5, json!([open(), text()])), (Some("app-not-seen"), 1, 0, 0), "열려 있던 문서에 치지 않는다");
+        assert_eq!(typed_into(&format!("{},{expect}", brings(1_000)), 5, json!([open(), text()])), (None, 2, 3, 0), "새 창이 떴다");
+        // 사이에 클릭·휠이 있어도 같다 — 새 승인을 요청하면 다음 회차가 지금 앞에 있는 창에 묶인다.
+        for action in ["click", "scroll"] {
+            let between = || json!({ "action": action, "x": 800, "y": 300, "dy": if action == "scroll" { json!(100) } else { json!(null) }, "effect": "none" });
+            assert_eq!(typed_into("", 4, json!([open(), between(), text()])), (Some("app-not-seen"), 1, 0, 0), "{action}: 앱이 안 떴다");
+            assert_eq!(typed_into(&brings(1_000), 4, json!([open(), between(), text()])), (Some("needs-approval"), 1, 0, 0), "{action}: 떴다");
+            assert_eq!(typed_into("", 4, json!([open(), between()])), (Some("needs-approval"), 1, 0, 0), "{action}: 뒤에 키가 없다");
+        }
+        // 키가 없는 묶음은 지금처럼 안내만 남긴다.
+        assert_eq!(typed_into("", 4, json!([open(), { "action": "wait", "seconds": 0.1, "effect": "none" }])), (None, 2, 0, 0));
+    }
+
+    /// 여는 동안 중지하면 그 뒤로 넘어가지 않는다.
+    #[test]
+    fn a_stop_while_opening_ends_the_batch() {
+        let d = FakeDriver::new(script(r#""open_expect":["notepad.exe"]"#));
+        let b = batch(json!([{ "action": "open", "text": "notepad", "effect": "none" }, { "action": "type", "text": "a", "effect": "none" }]));
+        let binding = bind(&b, &d).unwrap();
+        let opened = || d.count(|c| matches!(c, FakeCall::Open { .. })) > 0;
+        let r = run(&b, &binding, 0, &d, &opened);
+        assert_eq!((r.stopped, r.ran, types(&d).len()), (Some(Stop::Cancelled), 0, 0));
+    }
+
+    /// 입력 때문에 클릭 자리의 화면이 달라졌으면 실패가 아니라 새 화면으로 다시 확인한다.
+    #[test]
+    fn a_click_after_typing_is_checked_again_instead_of_failing() {
+        let stopped = |steps: serde_json::Value| {
+            let d = FakeDriver::new(script(r#""frames":[{"color":[1,1,1]}],"frames_after_input":[{"color":[9,9,9]}]"#));
+            let r = go(&d, &batch(steps));
+            (r.stopped, r.ran, clicks(&d))
+        };
+        let click = || json!({ "action": "click", "x": 700, "y": 200, "effect": "none" });
+        for before in [
+            json!({ "action": "type", "text": "a", "effect": "none" }),
+            json!({ "action": "press", "text": "tab", "effect": "none" }),
+            json!({ "action": "scroll", "x": 800, "y": 300, "dy": 100, "effect": "none" }),
+        ] {
+            assert_eq!(stopped(json!([before, click()])), (Some(Stop::NeedsApproval { from: 1 }), 1, 0), "{before}");
+        }
+        // 앞에 입력이 없었으면 다른 무언가가 화면을 바꾼 것이다 — 지금처럼 멈춘다.
+        let d = FakeDriver::new(script(r#""frames":[{"color":[1,1,1]},{"color":[9,9,9]}]"#));
+        let r = go(&d, &batch(json!([{ "action": "move", "x": 800, "y": 300, "effect": "none" }, click()])));
+        assert_eq!((r.stopped, clicks(&d)), (Some(Stop::TargetChanged), 0));
+    }
+
     #[test]
     fn crlf_types_one_enter() {
         let d = FakeDriver::new(script(""));
@@ -1467,16 +1656,91 @@ mod tests {
         let calm = FakeDriver::new(s.clone());
         let b = batch(json!([{ "action": "scroll", "dy": 300, "effect": "none" }]));
         let binding = bind(&b, &calm).unwrap();
-        // 승인 뒤 사용자가 커서를 옮겼다.
-        let mut moved = s;
+        // 마우스로 카드를 허용하느라 커서가 옮겨 가 있다 — 승인한 자리로 되돌려 굴린다.
+        let mut moved = s.clone();
         moved.cursor = [720, 220];
         let d = FakeDriver::new(moved);
-        let r = run(&b, &binding, 0, &d, &|| false);
-        assert_eq!(r.stopped, Some(Stop::UserTookOver));
-        assert_eq!(d.input_calls(), 0);
+        assert_eq!(run(&b, &binding, 0, &d, &|| false).stopped, None);
+        assert_eq!(d.cursor().unwrap(), Point { x: 700, y: 200 });
+        assert_eq!(d.count(|c| matches!(c, FakeCall::Wheel { delta: -360 })), 1);
+        // 사용자가 커서를 쥐고 있으면(되돌려도 그 자리가 아니면) 굴리지 않는다.
+        let mut held = s;
+        held.user = serde_json::from_value(json!([{ "at_ms": 0, "kind": "cursor", "to": [720, 220] }])).unwrap();
+        let d = FakeDriver::new(held);
+        assert_eq!(run(&b, &binding, 0, &d, &|| false).stopped, Some(Stop::UserTookOver));
+        assert_eq!(d.count(|c| matches!(c, FakeCall::Wheel { .. })), 0);
         let ok = run(&b, &binding, 0, &calm, &|| false);
         assert_eq!(ok.stopped, None);
         assert_eq!(calm.count(|c| matches!(c, FakeCall::Wheel { delta: -360 })), 1);
+    }
+
+    /// 글을 치거나 기다리는 동안 마우스가 2px 까지 흔들린 것은 개입이 아니다. 클릭한 뒤의 확인은 지금처럼 0px 이다.
+    #[test]
+    fn a_trembling_mouse_does_not_stop_typing_but_a_moved_one_does() {
+        let steps = json!([
+            { "action": "click", "x": 700, "y": 200, "effect": "none" },
+            { "action": "wait", "seconds": 0.5, "effect": "none" },
+            { "action": "type", "text": "abc", "effect": "none" },
+            { "action": "press", "text": "enter", "effect": "none" }
+        ]);
+        for (px, stopped) in [(1, None), (2, None), (3, Some(Stop::UserTookOver))] {
+            let user = format!(r#""user":[{{"at_ms":200,"kind":"cursor","to":[{},200]}}]"#, 700 + px);
+            let d = FakeDriver::new(script(&user));
+            let r = go(&d, &batch(steps.clone()));
+            assert_eq!(r.stopped, stopped, "{px}px");
+            assert_eq!(types(&d).len(), if stopped.is_none() { 3 } else { 0 }, "{px}px");
+        }
+        // 클릭 자리는 1px 도 봐주지 않는다.
+        let d = FakeDriver::new(script(r#""user":[{"at_ms":0,"kind":"cursor","to":[701,200]}]"#));
+        assert_eq!(go(&d, &batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]))).stopped, Some(Stop::UserTookOver));
+        assert_eq!(clicks(&d), 0);
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_released_stops_the_batch() {
+        let steps = json!([{ "action": "press", "text": "ctrl+s", "effect": "none" }, { "action": "type", "text": "x", "effect": "none" }]);
+        // 한 번 실패한 떼기는 다시 떼면 된다.
+        let d = FakeDriver::new(script(r#""fail_key_ups":1"#));
+        assert_eq!(go(&d, &batch(steps.clone())).stopped, None);
+        let d = FakeDriver::new(script(r#""fail_key_ups":9"#));
+        let r = go(&d, &batch(steps));
+        assert!(matches!(&r.stopped, Some(Stop::Os(why)) if why.contains("held down")), "{r:?}");
+        assert!(types(&d).is_empty(), "눌린 키가 남은 채 글을 치지 않는다");
+    }
+
+    #[test]
+    fn a_dry_run_does_not_call_marks_over_connect_code_blocked() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([
+            { "action": "label", "x": 100, "y": 100, "text": "여기", "effect": "none" },
+            { "action": "click", "x": 700, "y": 200, "effect": "none" }
+        ]));
+        let binding = bind(&b, &d).unwrap();
+        let steps = simulate(&b, &binding, &[None, None], AskBefore::Matters, &d);
+        assert!(steps[0]["blockedBy"].is_null(), "{}", steps[0]);
+    }
+
+    /// 짧은 글은 화면의 0.2% 에 못 미친다 — 글을 보낸 실행에서만 글자 하나의 변화를 본다.
+    #[test]
+    fn one_typed_character_is_a_change_and_a_blinking_caret_is_not() {
+        let screen = |rects: &[Rect]| {
+            frame(1920, 1080, |x, y| {
+                let ink = rects.iter().any(|r| x as i32 >= r.x && (x as i32) < r.x + r.width && y as i32 >= r.y && (y as i32) < r.y + r.height);
+                if ink { [0, 0, 0] } else { [255, 255, 255] }
+            })
+        };
+        let at = |x, width| Rect { x, y: 500, width, height: 16 };
+        let (blank, letter, caret) = (screen(&[]), screen(&[at(400, 8)]), screen(&[at(400, 2)]));
+        let typed = batch(json!([{ "action": "type", "text": "a", "effect": "none" }]));
+        let clicked = batch(json!([{ "action": "click", "x": 1, "y": 1, "effect": "none" }]));
+        let done = RunReport { ran: 1, of: 1, stopped: None, notes: vec![], partial: None };
+        assert!(!screen_changed(&blank, &letter), "예전 기준으로는 보이지 않는다");
+        assert!(done.changed_screen(&typed, 0, &blank, &letter, &[]));
+        assert!(!done.changed_screen(&typed, 0, &blank, &caret, &[]), "캐럿 깜박임");
+        assert!(!done.changed_screen(&clicked, 0, &blank, &letter, &[]), "클릭은 강조 효과를 변화로 세지 않는다");
+        assert!(!done.changed_screen(&typed, 0, &blank, &letter, &[at(390, 100)]), "Connect Code 창 안의 변화");
+        let none = RunReport { ran: 0, ..done };
+        assert!(!none.changed_screen(&typed, 0, &blank, &letter, &[]), "보내지 않은 글은 셈하지 않는다");
     }
 
     #[test]

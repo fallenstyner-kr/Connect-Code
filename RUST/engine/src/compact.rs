@@ -58,7 +58,7 @@ pub fn estimate_tools_tokens(tools: &[Value]) -> u64 {
 }
 
 /// 이미지·문서 블록의 고정 토큰 추정(plan2 P2-17).
-const IMAGE_BLOCK_TOKENS: u64 = 2_000;
+pub(crate) const IMAGE_BLOCK_TOKENS: u64 = 2_000;
 
 /// qwen-code 비교조사(2026-12-05, plan/03 §3.4) — `estimate_tokens(&v.to_string())`는 메시지
 /// 하나를 추정할 때마다 전체를 JSON 문자열로 완전히 재직렬화(힙 할당)했다. 한 턴에 6회 이상
@@ -2348,7 +2348,9 @@ mod tests {
     // plan_skydive P0: 살아 있는 스크린샷 표지는 이미지 한 장으로, 생략된 표지는 글자로만 센다.
     #[test]
     fn live_screenshot_marker_counts_as_an_image() {
-        let msg = json!({ "role": "user", "content": crate::desktop::image_store::marker("abc", 1440, 810) });
+        use crate::desktop::image_store::{marker, put};
+        let id = put("image/png", "AAAA".into(), 1440, 810);
+        let msg = json!({ "role": "user", "content": marker(&id, 1440, 810) });
         assert!(count_value_tokens(&msg) >= IMAGE_BLOCK_TOKENS);
     }
 

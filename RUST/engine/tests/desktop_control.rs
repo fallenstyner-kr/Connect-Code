@@ -174,11 +174,13 @@ struct Scenario {
     /// `config.json` 의 `desktop` 에 덧붙일 값.
     desktop: Value,
     mode: Option<&'static str>,
+    prompt: &'static str,
+    permission_mode: &'static str,
 }
 
 impl Scenario {
     fn new(turns: Vec<Turn>, fake: &str, replies: Vec<Reply>) -> Self {
-        Scenario { turns, fake: fake.to_string(), replies, args: Vec::new(), env: Vec::new(), desktop: json!({}), mode: None }
+        Scenario { turns, fake: fake.to_string(), replies, args: Vec::new(), env: Vec::new(), desktop: json!({}), mode: None, prompt: "write a greeting in the text area", permission_mode: "workspaceWrite" }
     }
 }
 
@@ -193,6 +195,8 @@ struct Outcome {
     desktop_cards: usize,
     elapsed: Duration,
     log_text: String,
+    /// 끝난 뒤 작업 폴더에 있는 파일 이름.
+    ws_files: Vec<String>,
 }
 
 impl Outcome {
@@ -244,7 +248,7 @@ fn run(tag: &str, sc: Scenario) -> Outcome {
         json!({
             "engine": "openai-compat", "baseUrl": mock.url, "model": "mock-model",
             // plan/42: 기본 실행 모드는 RUN 이다 — AUTO 는 승인 카드를 모두 건너뛰므로 카드 시험은 RUN 으로 돌린다.
-            "mode": sc.mode.unwrap_or("run"), "permissionMode": "workspaceWrite",
+            "mode": sc.mode.unwrap_or("run"), "permissionMode": sc.permission_mode,
             "desktop": desktop,
         })
         .to_string(),
@@ -254,7 +258,7 @@ fn run(tag: &str, sc: Scenario) -> Outcome {
     let home = sb.path("home");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_connect-engine"));
-    cmd.args(["run", "write a greeting in the text area", "--output-format", "webview", "--interactive-control"])
+    cmd.args(["run", sc.prompt, "--output-format", "webview", "--interactive-control"])
         .args(["--queue-control-file", &path_arg(&control)])
         .args(["--cwd", &path_arg(&sb.path("ws")), "--config", &path_arg(&config)])
         .args(["--session", &path_arg(&sb.path("session.json"))])
@@ -369,7 +373,8 @@ fn run(tag: &str, sc: Scenario) -> Outcome {
         }
     }
     let bodies = mock.bodies.lock().unwrap().clone();
-    Outcome { stdout: stdout_lines, stderr, code, calls, bodies, desktop_cards, elapsed, log_text }
+    let ws_files = std::fs::read_dir(sb.path("ws")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    Outcome { stdout: stdout_lines, stderr, code, calls, bodies, desktop_cards, elapsed, log_text, ws_files }
 }
 
 // ───────────────────────── 대본들 ─────────────────────────
@@ -441,6 +446,19 @@ fn click_and_type_after_approval() {
     assert!(out.bodies.last().unwrap().contains("image_url"), "결과 화면이 이미지로 가야 한다");
     assert_eq!(out.desktop_cards, 1);
     assert_no_typed_text_leaked(&out);
+}
+
+/// 한 턴에 화면을 두 장 찍으면 두 장 다 다음 요청에 실리고, 다음 턴의 화면이 오면 함께 빠진다.
+#[test]
+fn two_screens_of_one_turn_are_sent_together() {
+    let look = || ("desktop_screenshot", json!({}));
+    let turns = vec![Turn::Tools(vec![look(), look()]), Turn::Tools(vec![look()]), Turn::Text("done")];
+    let mut sc = Scenario::new(turns, FAKE_NOTEPAD, vec![Reply::Silence]);
+    sc.mode = Some("auto");
+    let out = run("t-two-images", sc);
+    assert_eq!(out.code, Some(0), "stderr: {}", out.stderr);
+    let images: Vec<usize> = out.bodies.iter().map(|b| b.matches("\"image_url\":{").count()).collect();
+    assert_eq!(images[images.len() - 2..], [2, 1], "{images:?}");
 }
 
 /// plan/42 D-2: AUTO(모든 권한 허용)는 화면 전송 동의와 입력 승인 카드를 내지 않고 바로 실행한다. 글자는 여전히 길이만 남는다.
@@ -535,7 +553,8 @@ fn allow_for_run_answer_is_single_use() {
         Turn::Text("done"),
     ];
     let out = run("t5", Scenario::new(turns, FAKE_NOTEPAD, vec![Reply::Allow { remember_run: true }]));
-    assert_eq!(out.desktop_cards, 2, "stdout: {:#?}", out.stdout);
+    // 묶음마다 한 번, 그리고 둘째 묶음의 Tab 이 화면을 바꿔 클릭 앞에서 한 번 더.
+    assert_eq!(out.desktop_cards, 3, "stdout: {:#?}", out.stdout);
 }
 
 /// 6. 승인 뒤 화면이 달라졌으면 아무것도 보내지 않는다.
@@ -662,4 +681,149 @@ fn nothing_is_offered_when_desktop_control_is_off() {
         .map(|t| t.iter().filter_map(|d| d["function"]["name"].as_str()).collect())
         .unwrap_or_default();
     assert!(!names.iter().any(|n| n.starts_with("desktop_")), "{names:?}");
+}
+
+// ───────────────────────── `/desktop dry-run <요청>` ─────────────────────────
+
+/// 셸과 파일 쓰기를 부르는 모델 — dry-run 지시에서는 둘 다 실행되면 안 된다.
+fn shell_and_write() -> Turn {
+    Turn::Tools(vec![
+        ("bash", json!({ "command": "echo ran > shell-ran.txt" })),
+        ("write_file", json!({ "path": "written.txt", "content": "x" })),
+    ])
+}
+
+/// 화면 제어를 쓸 수 없거나 모델에게 시키는 요청이 아니면 이유를 답하고 아무것도 실행하지 않는다 — 머리말을 뗀 요청을 보통 지시로 돌리지 않는다.
+#[test]
+fn a_dry_run_request_without_desktop_control_runs_nothing() {
+    let cases: Vec<(&str, Box<dyn Fn(&mut Scenario) + Send>)> = vec![
+        ("dr-off", Box::new(|sc| sc.desktop = json!({ "enabled": false }))),
+        ("dr-cli", Box::new(|sc| sc.env = vec![("CONNECT_DESKTOP_HOST", None)])),
+        ("dr-ide", Box::new(|sc| sc.env = vec![("CONNECT_DESKTOP_BRIDGE", Some("vscode"))])),
+        ("dr-plan", Box::new(|sc| sc.mode = Some("plan"))),
+        ("dr-ro", Box::new(|sc| sc.permission_mode = "readOnly")),
+        // 모델을 거치지 않는 명령 — 파일을 되돌리는 것도 실행이다.
+        ("dr-undo", Box::new(|sc| sc.prompt = "/desktop dry-run /undo")),
+        ("dr-new", Box::new(|sc| sc.prompt = "/desktop dry-run /new")),
+    ];
+    let runs: Vec<_> = cases
+        .into_iter()
+        .map(|(tag, change)| {
+            std::thread::spawn(move || {
+                let mut sc = Scenario::new(vec![shell_and_write(), Turn::Text("done")], FAKE_NOTEPAD, vec![Reply::Silence]);
+                sc.mode = Some("auto");
+                sc.prompt = "/desktop dry-run write a greeting";
+                change(&mut sc);
+                (tag, run(tag, sc))
+            })
+        })
+        .collect();
+    for handle in runs {
+        let (tag, out) = handle.join().unwrap();
+        assert!(out.bodies.is_empty(), "{tag}: 모델을 부르지 않는다 ({} 회)", out.bodies.len());
+        assert_eq!(out.ws_files, Vec::<String>::new(), "{tag}: 아무것도 실행하지 않는다");
+        assert!(out.input_ops().is_empty(), "{tag}: {:?}", out.input_ops());
+        assert!(out.stdout.iter().any(|l| l.contains("dry-run")), "{tag}: 이유를 답한다: {:#?}", out.stdout);
+    }
+}
+
+/// 쓸 수 있으면 화면 계획만 만든다 — AUTO 여도 셸·파일 쓰기는 막고, 모델에게 dry-run 요청임을 알린다.
+#[test]
+fn a_dry_run_request_plans_the_screen_and_blocks_shell_and_writes() {
+    let turns = vec![
+        Turn::Tools(vec![("desktop_screenshot", json!({}))]),
+        Turn::Tools(vec![("desktop_act", click_and_type())]),
+        shell_and_write(),
+        // 읽기 전용 명령은 답을 받는 동안 미리 실행되는 길이 따로 있다.
+        Turn::Tools(vec![("bash", json!({ "command": "git --version" })), ("list_dir", json!({ "path": "." }))]),
+        Turn::Text("done"),
+    ];
+    let mut sc = Scenario::new(turns, FAKE_NOTEPAD, vec![Reply::Silence]);
+    sc.mode = Some("auto");
+    sc.prompt = "/desktop dry-run write a greeting";
+    let out = run("dr-on", sc);
+    assert_eq!(out.code, Some(0), "stderr: {}\nstdout: {:#?}", out.stderr, out.stdout);
+    assert!(out.input_ops().is_empty(), "{:?}", out.input_ops());
+    assert_eq!(out.ws_files, Vec::<String>::new());
+    assert!(out.bodies[0].contains("dry-run"), "모델이 dry-run 요청인 줄 안다");
+    let last: Value = serde_json::from_str(out.bodies.last().unwrap()).unwrap();
+    let results: Vec<String> = last["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].to_string()).collect();
+    assert!(results.iter().any(|r| r.contains("dryRun")), "화면 계획은 만든다: {results:#?}");
+    assert_eq!(results.iter().filter(|r| r.contains("Not run: this request is a desktop dry-run")).count(), 3, "{results:#?}");
+    assert!(!results.iter().any(|r| r.contains("git version")), "셸은 읽기 명령도 돌리지 않는다: {results:#?}");
+}
+
+/// `/goal` 이 스스로 이어 가는 회차도 같은 요청이다 — 둘째 회차부터 실제로 입력되면 안 된다.
+#[test]
+fn a_dry_run_goal_stays_dry_in_every_round() {
+    let turns = vec![
+        Turn::Tools(vec![("desktop_screenshot", json!({}))]),
+        Turn::Tools(vec![("desktop_act", click_and_type())]),
+        Turn::Text("planned the first part"),
+        Turn::Tools(vec![("desktop_screenshot", json!({}))]),
+        Turn::Tools(vec![("desktop_act", json!({ "steps": [{ "action": "type", "text": TYPED, "effect": "none" }] }))]),
+        shell_and_write(),
+        Turn::Text("GOAL_COMPLETE"),
+    ];
+    let mut sc = Scenario::new(turns, FAKE_NOTEPAD, vec![Reply::Silence]);
+    sc.mode = Some("auto");
+    sc.prompt = "/desktop dry-run /goal write a greeting";
+    let out = run("dr-goal", sc);
+    assert!(out.bodies.len() >= 6, "둘째 회차까지 돌았다: {}\n{:#?}", out.bodies.len(), out.stdout);
+    assert!(out.input_ops().is_empty(), "{:?}", out.input_ops());
+    assert_eq!(out.ws_files, Vec::<String>::new());
+}
+
+/// 형식이 틀린 실행 모드는 실제 입력이 아니라 dry-run 이다. 한 번 알린다.
+#[test]
+fn a_malformed_execution_mode_sends_nothing_and_says_so() {
+    for (tag, value) in [("mode-bool", json!(true)), ("mode-list", json!(["dry-run"]))] {
+        let mut sc = Scenario::new(act_turns(), FAKE_NOTEPAD, vec![Reply::Silence]);
+        sc.mode = Some("auto");
+        sc.desktop = json!({ "executionMode": value });
+        let out = run(tag, sc);
+        assert!(out.input_ops().is_empty(), "{tag}: {:?}", out.input_ops());
+        assert_eq!(out.stdout.iter().filter(|l| l.contains("desktop.executionMode")).count(), 1, "{tag}: {:#?}", out.stdout);
+    }
+}
+
+// ───────────────────────── 기록에 남지 않는 글 · 의도한 창 ─────────────────────────
+
+/// 모양이 틀린 호출의 글도 출력 이벤트 · 기록 파일에 남지 않는다.
+#[test]
+fn malformed_calls_do_not_leak_the_text() {
+    let steps_as_text = json!([{ "action": "type", "text": TYPED, "effect": "none" }]).to_string();
+    let turns = vec![
+        Turn::Tools(vec![("desktop_act", json!({ "steps": [{ "action": "Type", "text": TYPED, "effect": "none" }] }))]),
+        Turn::Tools(vec![("desktop_act", json!({ "steps": [{ "action": "type_text", "value": TYPED }] }))]),
+        Turn::Tools(vec![("desktop_act", json!({ "steps": steps_as_text }))]),
+        Turn::Tools(vec![("desktop_act", json!({ "steps": [{ "action": "press", "text": TYPED, "effect": "none" }] }))]),
+        Turn::Tools(vec![("desktop_act", json!({ "action": "type", "text": TYPED }))]),
+        Turn::Text("done"),
+    ];
+    let mut sc = Scenario::new(turns, FAKE_NOTEPAD, vec![Reply::Silence]);
+    sc.mode = Some("auto");
+    let out = run("leak", sc);
+    assert_eq!(out.code, Some(0), "stderr: {}\nstdout: {:#?}", out.stderr, out.stdout);
+    assert_eq!(out.bodies.len(), 6);
+    assert!(out.input_ops().is_empty(), "{:?}", out.input_ops());
+    assert_no_typed_text_leaked(&out);
+}
+
+/// 글을 친 뒤의 클릭 자리가 달라졌어도 새 화면으로 다시 확인해 끝까지 간다 — RUN 은 카드를 한 번 더 낸다.
+#[test]
+fn typing_then_clicking_finishes_after_a_second_look() {
+    for (tag, mode, cards) in [("type-click-run", "run", 2), ("type-click-auto", "auto", 0)] {
+        let act = json!({ "steps": [
+            { "action": "type", "text": TYPED, "effect": "none" },
+            { "action": "click", "x": 500, "y": 500, "effect": "none" },
+        ] });
+        let turns = vec![Turn::Tools(vec![("desktop_screenshot", json!({}))]), Turn::Tools(vec![("desktop_act", act)]), Turn::Text("done")];
+        let mut sc = Scenario::new(turns, FAKE_NOTEPAD, vec![Reply::Allow { remember_run: false }]);
+        sc.mode = Some(mode);
+        let out = run(tag, sc);
+        let result = out.last_act_result().expect("desktop_act result");
+        assert_eq!((result["ok"].clone(), out.desktop_cards), (json!(true), cards), "{tag}: {result}");
+        assert_eq!(out.input_ops().iter().filter(|o| *o == "click").count(), 1, "{tag}");
+    }
 }

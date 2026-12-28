@@ -8,7 +8,7 @@
 //! - Connect Code 가 보낸 입력(태그)은 무시한다. 다른 프로그램이 주입한 입력은 사용자 입력으로 센다.
 use super::Stop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 pub const VK_ESCAPE: u32 = 0x1B;
 /// Connect Code 가 `SendInput` 에 싣는 표시("CCDC"). 이 값이 붙은 입력만 자기 것으로 보고 무시한다.
@@ -117,6 +117,8 @@ pub struct InterruptBus {
     detectors: Mutex<Detectors>,
     /// 비상 정지가 처음 서는 순간 한 번 부른다(별도 스레드 — 훅 콜백에서는 파일을 쓸 수 없다).
     on_kill: Mutex<Option<KillHandler>>,
+    /// `Esc` 를 누르고 있는지 나중에 다시 보는 스레드에 넘긴다.
+    me: Weak<InterruptBus>,
 }
 
 impl std::fmt::Debug for InterruptBus {
@@ -136,14 +138,33 @@ fn monotonic_ms() -> u64 {
 
 impl InterruptBus {
     pub fn new(on_kill: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
-        let bus = InterruptBus::default();
-        *bus.on_kill.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(on_kill));
-        Arc::new(bus)
+        Arc::new_cyclic(|me| InterruptBus { on_kill: Mutex::new(Some(Arc::new(on_kill))), me: me.clone(), ..Default::default() })
     }
 
     /// 훅이 본 입력 하나. `tagged` 는 Connect Code 가 보낸 것.
     pub fn observe(&self, input: Input, tagged: bool) {
-        self.observe_at(input, tagged, monotonic_ms());
+        let at_ms = monotonic_ms();
+        self.observe_at(input, tagged, at_ms);
+        if !tagged && input == (Input::Key { vk: VK_ESCAPE, down: true }) && self.escape_down_since() == Some(at_ms) {
+            self.watch_hold(at_ms);
+        }
+    }
+
+    fn escape_down_since(&self) -> Option<u64> {
+        self.detectors.lock().unwrap_or_else(|e| e.into_inner()).kill.down_since
+    }
+
+    /// 키 반복이 꺼진 PC 에서는 누르고 있어도 신호가 더 오지 않는다 — 그 시간 뒤에도 같은 누름이면 비상 정지다.
+    fn watch_hold(&self, at_ms: u64) {
+        let me = self.me.clone();
+        let _ = std::thread::Builder::new().name("desktop-esc-hold".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ESC_HOLD_KILL_MS));
+            // 그사이 실행이 끝났으면 멈출 것이 없다 — 감시가 풀려 키를 뗀 것도 보지 못했다.
+            let Some(bus) = me.upgrade() else { return };
+            if bus.escape_down_since() == Some(at_ms) {
+                bus.kill();
+            }
+        });
     }
 
     pub fn observe_at(&self, input: Input, tagged: bool, at_ms: u64) {
@@ -247,6 +268,27 @@ mod tests {
         assert!(!k.escape(true, 250), "반복");
         assert!(!k.escape(true, 280));
         assert!(k.escape(true, ESC_HOLD_KILL_MS));
+    }
+
+    /// 키 반복이 꺼져 있어 누름이 한 번만 와도 길게 누르면 비상 정지다. 곧 떼면 아니다.
+    #[test]
+    fn holding_escape_kills_without_key_repeat() {
+        let (held, tapped) = (InterruptBus::new(|| {}), InterruptBus::new(|| {}));
+        // 누른 채 실행이 끝났다 — 다음 지시를 멈추지 않는다.
+        let stopped_later = Arc::new(AtomicBool::new(false));
+        let ended = {
+            let flag = stopped_later.clone();
+            InterruptBus::new(move || flag.store(true, Ordering::SeqCst))
+        };
+        ended.observe(ESC_DOWN, false);
+        drop(ended);
+        held.observe(ESC_DOWN, false);
+        tapped.observe(ESC_DOWN, false);
+        tapped.observe(ESC_UP, false);
+        std::thread::sleep(std::time::Duration::from_millis(ESC_HOLD_KILL_MS + 500));
+        assert!(held.killed());
+        assert!(!tapped.killed());
+        assert!(!stopped_later.load(Ordering::SeqCst));
     }
 
     #[test]

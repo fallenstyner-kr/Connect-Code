@@ -41,6 +41,8 @@ impl MarkerKind {
     }
 }
 
+/// 한 턴의 도구가 만든 이미지 가운데 함께 보내는 수.
+const TURN_IMAGES: usize = 4;
 /// 살아 있을 수 있는 최대 장수(`desktop.keepImages` 3 × 연속 화면 6장)를 담는다 — 덜 담으면 표지만 남고 그림이 빠진다.
 const MAX_ENTRIES: usize = 18;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -64,7 +66,7 @@ fn lock() -> MutexGuard<'static, VecDeque<(String, StoredImage)>> {
     store().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 이미지를 넣고 id(`ss_` 없는 값)를 돌려준다. 오래된 것부터 상한(4장·32MiB)에 맞춰 버린다.
+/// 이미지를 넣고 id(`ss_` 없는 값)를 돌려준다. 오래된 것부터 상한(`MAX_ENTRIES`·`MAX_BYTES`)에 맞춰 버린다.
 pub fn put(mime: &'static str, b64: String, width: u32, height: u32) -> String {
     let id: String = uuid::Uuid::new_v4().simple().to_string().chars().take(12).collect();
     let mut q = lock();
@@ -123,10 +125,13 @@ fn live_spans(text: &str) -> Vec<(usize, usize, String, MarkerKind)> {
         let body = start + prefix.len();
         let Some(close_rel) = text[body..].find(']') else { break };
         let end = body + close_rel + 1;
-        let inner = &text[body..body + close_rel];
-        let id = inner.split(' ').next().unwrap_or("").to_string();
-        if !id.is_empty() {
-            out.push((start, end, id, kind));
+        // 표지를 설명하는 보통 글(`ss_<id> <w>x<h>`)은 표지가 아니다.
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if let Some((id, size)) = text[body..body + close_rel].split_once(' ') {
+            let sized = size.split_once('x').is_some_and(|(w, h)| number(w) && number(h));
+            if sized && !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                out.push((start, end, id.to_string(), kind));
+            }
         }
         from = end;
     }
@@ -143,10 +148,16 @@ pub fn live_count(text: &str) -> usize {
     live_spans(text).len()
 }
 
-/// 살아 있는 표지들의 토큰 추정 — 작은 이미지(바뀐 부분 크롭)는 면적만큼, 큰 것은 `most`.
+/// 살아 있는 표지들의 토큰 추정 — 작은 이미지(바뀐 부분 크롭)는 면적만큼, 큰 것은 `most`. 보관소에 없는 표지는 이미지로 나가지
+/// 않으므로 세지 않는다(로그를 읽은 도구 결과 같은 글).
 pub fn live_tokens(text: &str, most: u64) -> u64 {
+    tokens_where(text, most, |id| get(id).is_some())
+}
+
+fn tokens_where(text: &str, most: u64, stored: impl Fn(&str) -> bool) -> u64 {
     live_spans(text)
         .iter()
+        .filter(|(_, _, id, _)| stored(id))
         .map(|(start, end, _, _)| {
             let size = text[*start..*end].rsplit(' ').next().unwrap_or_default().trim_end_matches(']');
             size.split_once('x')
@@ -156,7 +167,25 @@ pub fn live_tokens(text: &str, most: u64) -> u64 {
         .sum()
 }
 
-/// 기록 전체에서 살아 있는 표지를 뒤에서부터 `keep` 개만 남기고 나머지를 RETIRED 로 바꾼다.
+/// 한 턴의 표지 가운데 보내기 시작하는 위치 — 뒤에서부터 [`TURN_IMAGES`] 장까지. `+` 로 이어 붙은 연속 화면은 나누지 않고,
+/// 마지막 것은 그보다 길어도 통째로 보낸다.
+fn turn_start(text: &str, spans: &[(usize, usize, String, MarkerKind)]) -> usize {
+    let mut from = spans.len();
+    while from > 0 {
+        let mut start = from - 1;
+        while start > 0 && text.get(spans[start - 1].1..spans[start].0) == Some("+") {
+            start -= 1;
+        }
+        if from < spans.len() && spans.len() - start > TURN_IMAGES {
+            break;
+        }
+        from = start;
+    }
+    from
+}
+
+/// 기록 전체에서 이미지가 든 최근 `keep` 개 턴의 표지만 남기고 나머지를 RETIRED 로 바꾼다. 한 턴의 도구 이미지는 user 메시지
+/// 하나에 모이므로 메시지 하나가 한 묶음이다 — 함께 남고 함께 지워진다.
 /// user 메시지의 문자열 content 만 본다. 바뀐 표지 수를 돌려준다.
 pub fn retire_older_markers(history: &mut [Value], keep: usize) -> usize {
     let mut seen = 0usize;
@@ -170,25 +199,14 @@ pub fn retire_older_markers(history: &mut [Value], keep: usize) -> usize {
         if spans.is_empty() {
             continue;
         }
-        // 한 메시지 안에서는 뒤쪽 표지가 더 최근이다.
-        let mut kill: Vec<(usize, usize, MarkerKind)> = Vec::new();
-        let mut newer_start: Option<usize> = None;
-        for (start, end, _, kind) in spans.iter().rev() {
-            // `+` 로 이어 붙은 표지(연속 화면)는 한 장으로 센다 — 함께 남고 함께 지워진다.
-            if newer_start.is_none_or(|next| text.get(*end..next) != Some("+")) {
-                seen += 1;
-            }
-            newer_start = Some(*start);
-            if seen > keep {
-                kill.push((*start, *end, *kind));
-            }
-        }
+        seen += 1;
+        let kill = if seen > keep { &spans[..] } else { &spans[..turn_start(text, &spans)] };
         if kill.is_empty() {
             continue;
         }
         let mut s = text.to_string();
-        // kill 은 뒤에서 앞 순서 — 앞쪽 위치가 밀리지 않는다.
-        for (start, end, kind) in &kill {
+        // 뒤에서 앞 순서 — 앞쪽 위치가 밀리지 않는다.
+        for (start, end, _, kind) in kill.iter().rev() {
             s.replace_range(*start..*end, kind.retired_text());
         }
         retired += kill.len();
@@ -298,7 +316,7 @@ mod tests {
         let mut history = vec![user(&marker("old", 1280, 720)), user(&seq)];
         assert_eq!(retire_older_markers(&mut history, 1), 1, "앞 메시지의 한 장만 지운다");
         assert_eq!(live_count(history[1]["content"].as_str().unwrap()), 3);
-        assert_eq!(live_tokens(&seq, 2000), 1843 + 200 + 1843);
+        assert_eq!(tokens_where(&seq, 2000, |_| true), 1843 + 200 + 1843);
         let mut history = vec![user(&seq), user(&marker("new", 1280, 720))];
         assert_eq!(retire_older_markers(&mut history, 1), 3, "묶음은 함께 지워진다");
     }
@@ -330,13 +348,44 @@ mod tests {
         assert_eq!(retire_older_markers(&mut h, 1), 0);
     }
 
+    /// 한 턴의 이미지는 4장까지 함께 보내고, 다음 화면이 오면 함께 지운다.
     #[test]
-    fn retire_counts_markers_inside_one_message_separately() {
-        let mut h = vec![user(&format!("{}\n\n{}", marker("a", 1, 1), marker("b", 1, 1)))];
+    fn images_of_one_turn_are_kept_together_up_to_four() {
+        let turn = |ids: &[&str]| user(&ids.iter().map(|id| marker(id, 1, 1)).collect::<Vec<_>>().join("\n\n"));
+        let live = |h: &[Value]| h.iter().flat_map(|m| live_ids(m["content"].as_str().unwrap())).collect::<Vec<_>>();
+        for ids in [&["a"][..], &["a", "b"], &["a", "b", "c", "d"]] {
+            let mut h = vec![turn(&["old"]), turn(ids)];
+            assert_eq!(retire_older_markers(&mut h, 1), 1, "앞 턴만 지운다");
+            assert_eq!(live(&h), ids);
+            h.push(turn(&["next"]));
+            assert_eq!(retire_older_markers(&mut h, 1), ids.len(), "함께 지운다");
+            assert_eq!(live(&h), ["next"]);
+        }
+        let mut six = vec![turn(&["a", "b", "c", "d", "e", "f"])];
+        assert_eq!(retire_older_markers(&mut six, 1), 2);
+        assert_eq!(live(&six), ["c", "d", "e", "f"], "최근 4장");
+        // MCP 이미지와 화면이 섞여도 같다.
+        let mut mixed = vec![user(&format!("{}\n\n{}", tool_marker("img", 1, 1), marker("shot", 1, 1)))];
+        assert_eq!(retire_older_markers(&mut mixed, 1), 0);
+        // 연속 화면은 나누지 않는다 — 6장짜리도 마지막 것이면 통째로, 앞의 것이면 통째로 지운다.
+        let seq = ["1", "2", "3", "4", "5", "6"].map(|id| marker(id, 1, 1)).join("+");
+        let mut h = vec![user(&format!("{}\n\n{seq}", marker("a", 1, 1)))];
         assert_eq!(retire_older_markers(&mut h, 1), 1);
-        let s = h[0]["content"].as_str().unwrap().to_string();
-        assert!(s.starts_with(RETIRED));
-        assert_eq!(live_ids(&s), vec!["b".to_string()]);
+        assert_eq!(live(&h).len(), 6);
+        let mut h = vec![user(&format!("{seq}\n\n{}", marker("a", 1, 1)))];
+        assert_eq!(retire_older_markers(&mut h, 1), 6);
+        assert_eq!(live(&h), ["a"]);
+    }
+
+    #[test]
+    fn text_that_only_looks_like_a_marker_is_not_an_image() {
+        let described = "[Desktop Screenshot ss_<id> <w>x<h>] and [Desktop Screenshot ss_abc] and [Tool Image ti_a b 1x1]";
+        assert_eq!(live_count(described), 0);
+        assert_eq!(tokens_where(described, 2_000, |_| true), 0);
+        let mut h = vec![user(&marker("a", 1, 1)), user(described)];
+        assert_eq!(retire_older_markers(&mut h, 1), 0, "표지처럼 생긴 글이 진짜 화면을 밀어내지 않는다");
+        // 로그에 남은 남의 표지 — 보관소에 없다.
+        assert_eq!(live_tokens(&marker("0123456789ab", 1280, 720), 2_000), 0);
     }
 
     #[test]

@@ -38,6 +38,8 @@ pub struct BITMAPINFO {
 
 pub const SM_CXSCREEN: i32 = 0;
 pub const SM_CYSCREEN: i32 = 1;
+/// 제어판에서 마우스의 왼쪽·오른쪽 단추를 바꿨는가.
+const SM_SWAPBUTTON: i32 = 23;
 pub const SM_XVIRTUALSCREEN: i32 = 76;
 pub const SM_YVIRTUALSCREEN: i32 = 77;
 pub const SM_CXVIRTUALSCREEN: i32 = 78;
@@ -288,7 +290,8 @@ extern "system" {
     fn EnumChildWindows(parent: HWND, callback: extern "system" fn(HWND, isize) -> i32, lparam: isize) -> i32;
     fn SetForegroundWindow(hwnd: HWND) -> i32;
     fn AllowSetForegroundWindow(process: u32) -> i32;
-    fn BringWindowToTop(hwnd: HWND) -> i32;
+    fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32;
+    fn ShowWindowAsync(hwnd: HWND, cmd: i32) -> i32;
     fn AttachThreadInput(from: u32, to: u32, attach: i32) -> i32;
     fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
     fn GetGUIThreadInfo(thread: u32, info: *mut GUITHREADINFO) -> i32;
@@ -298,6 +301,7 @@ extern "system" {
     fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
     fn EnumWindows(callback: extern "system" fn(HWND, isize) -> i32, lparam: isize) -> i32;
     fn IsWindowVisible(hwnd: HWND) -> i32;
+    fn IsWindow(hwnd: HWND) -> i32;
     fn IsIconic(hwnd: HWND) -> i32;
     fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     fn GetWindowDisplayAffinity(hwnd: HWND, affinity: *mut u32) -> i32;
@@ -378,9 +382,18 @@ pub fn mouse_move_abs(ax: i32, ay: i32) -> Result<(), String> {
     send_inputs(&[mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay, 0)])
 }
 
+/// `right` 는 앱이 받을 단추다. `SendInput` 은 물리 단추로 다루므로 좌우를 바꾼 PC 에서는 반대쪽을 보낸다.
+fn button_flags(right: bool, swapped: bool) -> (u32, u32) {
+    if right != swapped {
+        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+    } else {
+        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    }
+}
+
 /// 누름·뗌 쌍을 `count` 번 — 더블클릭 간격이 끊기지 않게 **한 번의** `SendInput` 으로 보낸다.
 pub fn mouse_buttons(right: bool, count: u8) -> Result<(), String> {
-    let (down, up) = if right { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) } else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
+    let (down, up) = button_flags(right, metric(SM_SWAPBUTTON) != 0);
     let events: Vec<INPUT> = (0..count).flat_map(|_| [mouse_event(down, 0, 0, 0), mouse_event(up, 0, 0, 0)]).collect();
     let result = send_inputs(&events);
     if result.is_err() {
@@ -437,14 +450,51 @@ pub fn async_key_down(vk: i32) -> bool {
     unsafe { GetAsyncKeyState(vk) < 0 }
 }
 
-/// 창을 앞으로 가져온다(P4-2). `SetForegroundWindow` 가 거절되면 지금 앞 창의 입력 큐에 잠깐 붙어 다시 시도한다.
+/// 창을 맨 위로 — 그 창의 답을 기다리지 않는다. `BringWindowToTop`·`ShowWindow` 는 멈춘 창이 깨어날 때까지 돌아오지 않는다(plan/48 DC-02).
+fn raise(hwnd: HWND) {
+    const HWND_TOP: HWND = 0;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
+    // SAFETY: 값 인자만 쓴다.
+    unsafe { SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) };
+}
+
+/// 창을 앞으로 가져온다(P4-2). 대상이나 지금 앞 창이 멈춰 있어도 `WINDOW_CALL_TIMEOUT` 안에 돌아온다.
 pub fn activate_window(hwnd: HWND) -> bool {
+    use crate::desktop::background::{bounded_window_call, WINDOW_CALL_TIMEOUT};
+    bounded_window_call(hwnd, WINDOW_CALL_TIMEOUT, move || activate_now(hwnd)).unwrap_or(false)
+}
+
+/// 카드에 답하느라 뒤로 간 대상 창을 되돌린다(호스트가 부른다). 최소화돼 있으면 펴고, 이 프로세스의 창은 건드리지 않는다.
+pub fn bring_back(hwnd: HWND) -> bool {
+    use crate::desktop::background::{bounded_window_call, WINDOW_CALL_TIMEOUT};
+    const SW_RESTORE: i32 = 9;
+    // SAFETY: 값 인자만 쓴다.
+    if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 || window_pid(hwnd).1 == current_pid() {
+        return false;
+    }
+    bounded_window_call(hwnd, WINDOW_CALL_TIMEOUT, move || {
+        // SAFETY: 값 인자만 쓴다.
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+        }
+        activate_now(hwnd)
+    })
+    .unwrap_or(false)
+}
+
+/// `SetForegroundWindow` 가 거절되면 지금 앞 창의 입력 큐에 잠깐 붙어 다시 시도한다. 부르는 쪽이 시간을 제한한다.
+fn activate_now(hwnd: HWND) -> bool {
     // SAFETY: 값 인자만 쓴다(`msg` 는 지역 구조체). 붙인 입력 큐는 같은 블록에서 뗀다.
     unsafe {
         // 작업 스레드에는 메시지 큐가 없다 — 없으면 `AttachThreadInput` 이 실패한다.
         let mut msg = HookMsg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt_x: 0, pt_y: 0 };
         PeekMessageW(&mut msg, 0, 0, 0, 0);
-        // 응답 없는 창에는 손대지 않는다 — `BringWindowToTop` 은 그 창의 답을 기다려 돌아오지 않을 수 있다(plan/47 D-07).
+        // 응답 없는 창에는 손대지 않는다(plan/47 D-07). 멈춘 지 몇 초가 안 된 창은 아직 여기에 걸리지 않는다.
         if IsHungAppWindow(hwnd) != 0 {
             return false;
         }
@@ -454,7 +504,7 @@ pub fn activate_window(hwnd: HWND) -> bool {
             let own = GetCurrentThreadId();
             // 멈춘 앞 창의 입력 큐에도 붙지 않는다.
             let attached = other != 0 && other != own && IsHungAppWindow(front) == 0 && AttachThreadInput(own, other, 1) != 0;
-            BringWindowToTop(hwnd);
+            raise(hwnd);
             SetForegroundWindow(hwnd);
             if attached {
                 AttachThreadInput(own, other, 0);
@@ -721,6 +771,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clicks_reach_the_app_as_asked_on_a_pc_with_swapped_buttons() {
+        assert_eq!(button_flags(false, false).0, MOUSEEVENTF_LEFTDOWN);
+        assert_eq!(button_flags(true, false).0, MOUSEEVENTF_RIGHTDOWN);
+        assert_eq!(button_flags(false, true).0, MOUSEEVENTF_RIGHTDOWN);
+        assert_eq!(button_flags(true, true).0, MOUSEEVENTF_LEFTDOWN);
+        for swapped in [false, true] {
+            let (down, up) = button_flags(false, swapped);
+            assert_eq!(up, down << 1, "누른 단추를 뗀다");
+        }
+    }
+
+    #[test]
     fn a_surrogate_pair_goes_out_as_one_batch_of_press_release_pairs() {
         // 😀 = D83D DE00 — 둘이 한 번에 나가야 반쪽 글자가 들어가지 않는다.
         let events = unicode_events(&[0xD83D, 0xDE00]);
@@ -730,6 +792,57 @@ mod tests {
         assert_eq!(flags, vec![KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP]);
         let scans: Vec<u16> = events.iter().map(|e| unsafe { e.u.ki.wScan }).collect();
         assert_eq!(scans, vec![0xD83D, 0xD83D, 0xDE00, 0xDE00]);
+    }
+
+    /// 화면 밖의 10×10 창을 만들고 `hang` 동안 메시지를 받지 않는 스레드 — 활성화하지 않아 사용자의 창을 건드리지 않는다.
+    fn window_that_stops_answering(hang: std::time::Duration) -> (HWND, std::thread::JoinHandle<()>) {
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: HWND, menu: isize, module: isize, param: *const c_void) -> HWND;
+            fn DestroyWindow(hwnd: HWND) -> i32;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            const WS_POPUP: u32 = 0x8000_0000;
+            const WS_VISIBLE: u32 = 0x1000_0000;
+            const WS_EX_TOOLWINDOW_NOACTIVATE: u32 = 0x0800_0080;
+            // SAFETY: 이 스레드가 만들고 이 스레드가 없앤다. 문자열은 호출 동안 살아 있다.
+            unsafe {
+                let class = wide("STATIC");
+                let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP | WS_VISIBLE, -30_000, -30_000, 10, 10, 0, 0, 0, std::ptr::null());
+                let _ = tx.send(hwnd);
+                std::thread::sleep(hang);
+                DestroyWindow(hwnd);
+            }
+        });
+        (rx.recv().unwrap_or(0), thread)
+    }
+
+    /// plan/48 DC-01·DC-02: 막 멈춘 창(`IsHungAppWindow` 가 아직 0)을 올려도 그 창이 깨어날 때까지 기다리지 않는다.
+    #[test]
+    fn raising_a_window_that_stopped_answering_returns_at_once() {
+        let (hwnd, thread) = window_that_stops_answering(std::time::Duration::from_secs(4));
+        if hwnd == 0 {
+            eprintln!("SKIPPED raising_a_window_that_stopped_answering_returns_at_once: no window station");
+            return;
+        }
+        let began = std::time::Instant::now();
+        // SAFETY: 값 인자만 쓴다.
+        assert_eq!(unsafe { IsHungAppWindow(hwnd) }, 0, "막 멈춘 창은 아직 응답 없음으로 치지 않는다");
+        raise(hwnd);
+        const SW_SHOWNOACTIVATE: i32 = 4;
+        // SAFETY: 값 인자만 쓴다.
+        unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
+        assert!(began.elapsed() < std::time::Duration::from_secs(1), "{:?}", began.elapsed());
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_missing_window_or_one_of_ours_is_not_brought_back() {
+        assert!(!bring_back(0));
+        let (hwnd, thread) = window_that_stops_answering(std::time::Duration::from_millis(100));
+        assert!(!bring_back(hwnd), "이 프로세스의 창은 건드리지 않는다");
+        thread.join().unwrap();
     }
 
     #[test]
