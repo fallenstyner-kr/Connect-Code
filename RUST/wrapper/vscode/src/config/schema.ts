@@ -1245,14 +1245,18 @@ export const WORKSPACE_USER_ONLY_CONNECTION_KEYS: readonly string[] = [
   "model",
 ];
 
+/** 저장한 프로필이 없는 새 설치의 서버. 설정 화면의 기본값이 아니라 데스크톱 호스트 없는 경로(Mac·Linux · CLI)가 쓴다. */
+export const INSTALLATION_PROFILES: readonly ServerProfile[] = [
+  {"id": "default-openai-compatible", "label": "OpenAI-compatible", "engine": "openai-compat", "baseUrl": "http://127.0.0.1:8000/v1", "model": "qwen_3.8", "apiKeyRef": "connectCode.openai-compat.default-openai-compatible.apiKey"},
+];
+
 /** 저장소가 고른 활성 프로필이 사용자가 이미 가진 것인가. `userProfiles` 는 사용자 레이어의 `profiles` 값이다. */
 function isUserOwnedProfileId(value: unknown, userProfiles: unknown, userActiveId?: unknown): boolean {
   if (typeof value !== "string") return false;
   if (value === userActiveId) return true; // The workspace cannot change an already selected user connection.
-  const contributed = findSetting("profiles")?.default;
-  // Fresh installations own the manifest preset, rather than retired library fallback profiles.
+  // Fresh installations own the install preset, rather than retired library fallback profiles.
   const owned: readonly unknown[] = Array.isArray(userProfiles) && userProfiles.length > 0
-    ? userProfiles : Array.isArray(contributed) ? contributed : DEFAULT_PROFILES;
+    ? userProfiles : INSTALLATION_PROFILES;
   return owned.some((profile) => !!profile && typeof profile === "object" && (profile as { id?: unknown }).id === value);
 }
 

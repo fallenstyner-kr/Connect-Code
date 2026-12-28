@@ -674,13 +674,18 @@ pub fn default_open_browser(url: &str) -> Result<(), String> {
     } else {
         ("xdg-open".to_string(), vec![parsed.to_string()])
     };
-    let mut child = std::process::Command::new(&cmd)
+    let mut command = std::process::Command::new(&cmd);
+    command
         .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("cannot open browser ({cmd}): {e}"))?;
+        .stderr(std::process::Stdio::null());
+    // 지금 켜지는 브라우저가 데스크톱 창과 함께 끝나지 않게 한다.
+    #[cfg(windows)]
+    let child = crate::process_tree::spawn_outside_job(&mut command, 0);
+    #[cfg(not(windows))]
+    let child = command.spawn();
+    let mut child = child.map_err(|e| format!("cannot open browser ({cmd}): {e}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match child.try_wait() {

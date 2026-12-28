@@ -111,7 +111,12 @@ impl TtyOutput {
                 };
                 self.note(&line, err)?;
             }
-            "error" => self.once("error", text_of(&message["message"]), err)?,
+            "error" => {
+                // 요약(`cause` 가 있다)이 같은 오류를 설명과 함께 다시 보낸다 — 처음부터 그 글로 쓰면 원문이 따로 나오지 않는다.
+                let text = text_of(&message["message"]);
+                let explained = Some(text).filter(|t| !t.is_empty() && message["cause"].is_null()).and_then(crate::webview::explain_error);
+                self.once("error", explained.as_deref().unwrap_or(text), err)?
+            }
             "failure" => self.once("error", text_of(&event["failure"]["message"]), err)?,
             "userMessage" => {
                 let text = event["message"].as_str().or_else(|| message["message"].as_str());
@@ -325,6 +330,16 @@ mod tests {
         assert_eq!(err, "[thinking]\n");
     }
 
+    /// 49차 재시험: 한국어 화면에도 `[error] provider 429 …` 원문이 먼저 나왔다.
+    #[test]
+    fn a_server_error_is_explained_once() {
+        let raw = "provider 429 Too Many Requests: slow down";
+        let explained = crate::webview::explain_error(raw).unwrap();
+        let (_, err) = run(&[json!({"type": "error", "message": raw}), json!({"type": "error", "message": explained, "cause": raw})]);
+        assert_eq!(err, format!("[error] {explained}\n"));
+        assert!(!explained.starts_with(raw) && explained.contains(raw), "{explained}");
+    }
+
     #[test]
     fn a_piped_answer_keeps_only_the_attempt_that_was_not_retried() {
         let retry = json!({"type": "retry", "event": {"attempt": 1, "total": 3}});
@@ -378,8 +393,8 @@ mod tests {
 fn plain_stop_reason(reason: &str) -> String {
     let said = match reason {
         "empty-response" => crate::i18n::tr(
-            "모델이 빈 응답을 반복해 작업을 마치지 못했습니다. 다시 실행하거나 모델·서버 상태를 확인하세요.",
-            "The model kept returning empty replies, so the work did not finish. Run it again or check the model and server.",
+            "모델이 빈 응답을 보내 작업을 마치지 못했습니다. 다시 실행하거나 모델·서버 상태를 확인하세요.",
+            "The model returned an empty reply, so the work did not finish. Run it again or check the model and server.",
         ),
         "incomplete" | "length" => crate::i18n::tr(
             "응답이 길이 제한에 걸려 끝까지 오지 못했습니다. 이어서 실행하거나 더 작게 나눠 요청하세요.",

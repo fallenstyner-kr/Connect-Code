@@ -11,3 +11,8 @@ Agent Management Mode without any user setting.
   (`engine/build.rs`); the VS Code / VS 2022 packages ship it as `resources/skills`.
 - To refresh: replace the skill folders here with the new upstream copy and rebuild.
   Do not edit the vendored files in place.
+- Local changes to re-apply after a refresh (each file says so at the top):
+  `{docx,pptx,xlsx}/scripts/office/soffice.py`, `docx/scripts/accept_changes.py`,
+  `xlsx/scripts/recalc.py` — they make the LibreOffice helpers work on Windows.
+  `pptx/scripts/thumbnail.py`, `skill-creator/scripts/{improve_description,run_eval,utils}.py`
+  — together with `soffice.py` they do not start programs from the current folder.

@@ -34,6 +34,11 @@ pub struct SearchHit {
     pub stale: bool,
 }
 
+/// 설정 `contextStore.enabled` — 적지 않으면 켜짐. 저장하는 곳 · 설정 화면 · 진단이 같은 답을 쓴다.
+pub fn enabled(settings_raw: &Value) -> bool {
+    settings_raw["contextStore"]["enabled"].as_bool().unwrap_or(true)
+}
+
 impl ContextStore {
     /// DB 파일 경로 — 사용자 폴더의 `<storage::root>/context-store.db` (plan/12).
     pub fn db_path(workspace: &Path) -> std::path::PathBuf {
@@ -807,6 +812,39 @@ mod tests {
         // 특수 문자는 이스케이프된다 — FTS5 문법 오류로 터지지 않는다 (구문 매칭이라 히트는 0).
         let hits = store.search(&["alpha:beta".to_string()], 5, true).unwrap();
         assert!(hits.is_empty());
+    }
+
+    /// 49차 BUG-044: 저장을 끄면 읽기 · 쓰기 뒤 색인(`store_file_fact`) 어느 쪽도 파일 내용을 남기지 않는다.
+    #[test]
+    fn nothing_of_a_file_is_kept_when_the_store_is_off() {
+        let dir = ws();
+        std::fs::write(dir.join("a.txt"), "kept-out needle\n").unwrap();
+        let mut settings = crate::config::Settings::default();
+        settings.raw = serde_json::json!({ "contextStore": { "enabled": false } });
+        let mut ex = crate::tools::ToolExecutor::new("session:test").with_settings(settings);
+        let out = ex.execute("read_file", &json!({ "path": "a.txt" }), &dir, crate::config::PermissionMode::WorkspaceWrite);
+        assert!(out.ok, "{}", out.message);
+        // 쓰기 · 편집 뒤의 색인이 부르는 길.
+        ex.store_file_fact(&dir, "a.txt", "", "kept-out needle\n");
+        assert!(!ContextStore::db_path(&dir).exists(), "꺼 둔 저장소는 만들지도 않는다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--context-store-disabled` 는 설정의 값과 상관없이 그 실행에서 저장소를 끈다.
+    #[test]
+    fn the_command_line_flag_switches_the_store_off_for_the_whole_run() {
+        let dir = ws();
+        std::fs::write(dir.join("a.txt"), "kept-out needle\n").unwrap();
+        let mut settings = crate::config::Settings::default();
+        settings.raw = serde_json::json!({ "contextStore": { "enabled": true } });
+        let args = crate::args::CliArgs::parse(&["--context-store-disabled".to_string()]).unwrap();
+        settings.apply_cli(&args);
+        let mut ex = crate::tools::ToolExecutor::new("session:test").with_settings(settings);
+        let out = ex.execute("read_file", &json!({ "path": "a.txt" }), &dir, crate::config::PermissionMode::WorkspaceWrite);
+        assert!(out.ok, "{}", out.message);
+        ex.store_file_fact(&dir, "a.txt", "", "kept-out needle\n");
+        assert!(!ContextStore::db_path(&dir).exists(), "꺼 둔 실행은 저장소를 만들지 않는다");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// V-04: 4KB 를 넘어 조각으로 저장된 파일도 바뀌지 않았다면 노후하지 않다(조각 locator 가 경로 확인을 깨뜨렸다).

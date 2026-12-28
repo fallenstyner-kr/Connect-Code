@@ -25,27 +25,49 @@ pub fn jpeg(width: u32, height: u32, rgb: &[u8], quality: f32) -> windows::core:
 }
 
 /// 이미지 파일 바이트를 BGRA 로 — 투명한 곳은 흰 바탕에 얹는다(JPEG 에는 알파가 없다).
-/// `turns` 는 시계 방향 90° 회전 횟수. 5천만 화소를 넘으면 `None`(압축 폭탄).
-pub fn decode(bytes: &[u8], turns: u8) -> Option<(u32, u32, Vec<u8>)> {
+/// `index` 는 여러 장을 담은 파일의 순번, `turns` 는 시계 방향 90° 회전 횟수. 화소 한도를 넘으면 `None`(압축 폭탄).
+pub fn decode(bytes: &[u8], index: u32, turns: u8) -> Option<(u32, u32, Vec<u8>)> {
     let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-    let decoded = unsafe { decode_pixels(bytes, turns) };
+    let decoded = unsafe { decode_pixels(bytes, index, turns) };
     if initialized {
         unsafe { CoUninitialize() };
     }
     decoded.ok().flatten()
 }
 
+/// 첫 장의 가로·세로 — 화소는 풀지 않는다.
+pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let size = unsafe { frame_size(bytes) };
+    if initialized {
+        unsafe { CoUninitialize() };
+    }
+    size.ok()
+}
+
 /// # Safety
 /// COM 이 열린 스레드에서 부른다.
-unsafe fn decode_pixels(bytes: &[u8], turns: u8) -> windows::core::Result<Option<(u32, u32, Vec<u8>)>> {
+unsafe fn frame_size(bytes: &[u8]) -> windows::core::Result<(u32, u32)> {
     let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
     let stream = factory.CreateStream()?;
     stream.InitializeFromMemory(bytes)?;
     let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
-    let frame = decoder.GetFrame(0)?;
+    let (mut width, mut height) = (0u32, 0u32);
+    decoder.GetFrame(0)?.GetSize(&mut width, &mut height)?;
+    Ok((width, height))
+}
+
+/// # Safety
+/// COM 이 열린 스레드에서 부른다.
+unsafe fn decode_pixels(bytes: &[u8], index: u32, turns: u8) -> windows::core::Result<Option<(u32, u32, Vec<u8>)>> {
+    let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+    let stream = factory.CreateStream()?;
+    stream.InitializeFromMemory(bytes)?;
+    let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+    let frame = decoder.GetFrame(index)?;
     let (mut width, mut height) = (0u32, 0u32);
     frame.GetSize(&mut width, &mut height)?;
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 50_000_000 {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > crate::desktop::scale::MAX_PIXELS {
         return Ok(None);
     }
     let converter = factory.CreateFormatConverter()?;
@@ -60,6 +82,10 @@ unsafe fn decode_pixels(bytes: &[u8], turns: u8) -> windows::core::Result<Option
     }
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
     source.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
+    // 32비트 BMP 는 네 번째 바이트를 비워 두는 프로그램이 많다 — 전부 0 이면 투명이 아니라 불투명이다.
+    if bytes.starts_with(b"BM") && pixels.chunks_exact(4).all(|px| px[3] == 0) {
+        pixels.chunks_exact_mut(4).for_each(|px| px[3] = 255);
+    }
     for px in pixels.chunks_exact_mut(4) {
         let alpha = u32::from(px[3]);
         if alpha < 255 {

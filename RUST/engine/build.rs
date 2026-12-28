@@ -71,6 +71,9 @@ fn embed_windows_manifest(crate_dir: &Path) {
     if target("CARGO_CFG_TARGET_OS") == "windows" && target("CARGO_CFG_TARGET_ENV") == "msvc" {
         println!("cargo:rustc-link-arg-bin=connect-engine=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bin=connect-engine=/MANIFESTINPUT:{}", file.display());
+        // The whole run lives on the main thread. Windows gives it 1 MB, which an unoptimised build
+        // exceeds; use the 8 MB of Linux and macOS (address space only, committed on demand).
+        println!("cargo:rustc-link-arg-bin=connect-engine=/STACK:8388608");
     }
 }
 

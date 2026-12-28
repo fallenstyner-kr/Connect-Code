@@ -24,7 +24,24 @@ pub fn replace(path: &str, contents: &str) -> std::io::Result<()> {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("folder not found: {}", parent.display())));
         }
     }
+    if let Some(why) = would_stop_loading(target, contents) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
+    }
     connect_engine::storage::atomic_write(target, contents.as_bytes())
+}
+
+/// 지금 읽히는(또는 없는) 설정 파일을 프로그램이 읽지 못하는 내용으로 바꾸려 하면 그 이유. 이미 못 읽는 파일은 고칠 수 있게 둔다.
+fn would_stop_loading(target: &Path, contents: &str) -> Option<String> {
+    let new: serde_json::Value = serde_json::from_str(contents).ok()?;
+    let (setting, why) = connect_engine::config::settings_file_problem(&new)?;
+    let old = std::fs::read_to_string(target).ok().and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok());
+    if old.is_some_and(|old: serde_json::Value| connect_engine::config::settings_file_problem(&old).is_some()) {
+        return None;
+    }
+    Some(connect_engine::i18n::tr(
+        &format!("설정 '{setting}' 때문에 프로그램이 설정 파일을 읽지 못하게 되어 저장하지 않았습니다. 값을 확인해 주세요. ({why})"),
+        &format!("Not saved: the setting '{setting}' would make the settings file unreadable. Check its value. ({why})"),
+    ))
 }
 
 #[cfg(test)]

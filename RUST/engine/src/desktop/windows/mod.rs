@@ -1,6 +1,6 @@
 //! Windows 드라이버 — 캡처·커서·디스플레이(P1), 포커스·입력·앱 실행(P2b), 컨트롤 읽기(P3 `uia`).
 pub mod ffi;
-mod apps;
+pub mod apps;
 mod bg;
 pub mod wic;
 pub mod wgc;

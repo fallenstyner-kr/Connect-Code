@@ -8,6 +8,7 @@
 //!
 //! 원본의 외부 CLI 호출(`externalCliAdvisorCaller`)은 재구현하지 않는다(네트워크·외부 프로세스).
 
+use crate::i18n::tr;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -128,6 +129,25 @@ const HOOK_CATALOG: &[OmcHookEvent] = &[
 
 pub fn hook_catalog() -> &'static [OmcHookEvent] {
     HOOK_CATALOG
+}
+
+/// 화면에 보이는 설명 — 카탈로그의 글은 내부 이름을 쓴다.
+fn hook_note(hook: &OmcHookEvent) -> String {
+    let (ko, en) = match hook.event {
+        "UserPromptSubmit" => ("지시를 보낼 때 — 키워드 · 스킬 · 메모리 내용을 덧붙임", "when a request is sent — adds keyword, skill and memory text"),
+        "SessionStart" => ("대화를 시작할 때", "when a conversation starts"),
+        "PreToolUse" => ("도구를 쓰기 전 — 기본으로 하는 일은 없음", "before a tool runs — does nothing by default"),
+        "PermissionRequest" => ("승인을 물을 때 — 막힌 요청을 기록함", "when approval is asked for — records blocked requests"),
+        "PostToolUse" => ("도구를 쓴 뒤 — 메모리 갱신 · 결과 확인 · 실패 처리", "after a tool ran — updates memory, checks the result, handles failures"),
+        "PostToolUseFailure" => ("도구가 실패했을 때 — 기본으로 하는 일은 없음", "when a tool failed — does nothing by default"),
+        "SubagentStart" => ("하위 에이전트를 시작할 때 — 기본으로 하는 일은 없음", "when a sub-agent starts — does nothing by default"),
+        "SubagentStop" => ("하위 에이전트가 끝났을 때 — 기본으로 하는 일은 없음", "when a sub-agent has ended — does nothing by default"),
+        "PreCompact" => ("대화를 줄이기 전 — 메모리 내용을 덧붙임", "before the conversation is compacted — adds memory text"),
+        "Stop" => ("답을 끝낼 때 — 이어 갈 일이 있는지 확인", "when an answer ends — checks whether work is left to continue"),
+        "SessionEnd" => ("대화를 끝낼 때 — 알림 기록에 남김", "when a conversation ends — recorded in the notification log"),
+        _ => (hook.note, hook.note),
+    };
+    tr(ko, en)
 }
 
 /// `event` 로 조회.
@@ -336,6 +356,7 @@ pub fn slash_hooks(workspace: &Path, permission_mode: &str, settings: &crate::co
     let sub = it.next().unwrap_or("list").to_lowercase();
     let rest: Vec<&str> = it.collect();
     let all: &[OmcHookEvent] = HOOK_CATALOG;
+    let error = |ko: &str, en: &str| json!({ "kind": "error", "message": tr(ko, en) });
     if matches!(sub.as_str(), "pending" | "trust" | "untrust") {
         return crate::exec_gate::slash_trust(workspace, settings, &sub);
     }
@@ -348,28 +369,48 @@ pub fn slash_hooks(workspace: &Path, permission_mode: &str, settings: &crate::co
             };
             let render = events
                 .iter()
-                .map(|e| format!("- [{}] {} — {}", e.status.as_str(), e.event, e.note))
+                .map(|e| {
+                    let status = match e.status {
+                        HookStatus::Active => tr("동작", "active"),
+                        HookStatus::Partial => tr("일부", "partial"),
+                        HookStatus::Planned => tr("예정", "planned"),
+                    };
+                    format!("- [{status}] {} — {}", e.event, hook_note(e))
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             let active = all.iter().filter(|e| e.status == HookStatus::Active).count();
-            json!({
-                "kind": "text",
-                "text": format!("OMC hook lifecycle ({} events, {active} active):\n{}", events.len(), render),
-            })
+            let count = events.len();
+            let title = tr(&format!("훅 이벤트 ({count}개, 동작 {active}개):"), &format!("Hooks ({count} events, {active} active):"));
+            let mut text = format!("{title}\n{render}");
+            if sub == "list" {
+                // 49차 BUG-021: 목록은 사용자의 훅과 그 상태부터 보인다.
+                text = format!("{}\n\n{text}", crate::hooks::HookExecutor::describe(workspace, settings));
+            }
+            json!({ "kind": "text", "text": text })
         }
         "fire" => {
             let event = rest.first().copied().unwrap_or("");
             let Some(known) = all.iter().find(|e| e.event.to_lowercase() == event.to_lowercase()) else {
-                return json!({ "kind": "error", "message": format!("Unknown hook event \"{event}\". See /hooks list.") });
+                return error(
+                    &format!("알 수 없는 훅 이벤트입니다: \"{event}\". /hooks list 에서 이름을 확인하세요."),
+                    &format!("Unknown hook event \"{event}\". See /hooks list."),
+                );
             };
             if permission_mode == "readOnly" {
-                return json!({ "kind": "error", "message": "Refused in readOnly mode: /hooks fire records to the notification log. Switch to workspaceWrite to proceed." });
+                return error(
+                    "읽기 전용 모드에서는 할 수 없습니다: /hooks fire 는 알림 기록에 적습니다. 권한 모드를 workspaceWrite 로 바꾸세요.",
+                    "Refused in readOnly mode: /hooks fire records to the notification log. Switch to workspaceWrite to proceed.",
+                );
             }
             if !HOOK_NOTIFY_EVENTS.contains(&known.event) {
                 return json!({
                     "kind": "text",
                     // U-2: "dispatched" 는 거짓이었다 — 이 경로는 훅 명령을 실행하지 않는다. 실행되지 않았음을 분명히 쓴다.
-                    "text": format!("Nothing was run for {}: this event is not one /hooks fire records to the notification log, and /hooks fire never runs hook commands (they run on the real lifecycle event; see /hooks list for its wiring status).", known.event),
+                    "text": tr(
+                        &format!("{} 에 대해 실행한 것이 없습니다. /hooks fire 가 알림 기록에 적는 이벤트가 아니고, /hooks fire 는 훅 명령을 실행하지 않습니다(명령은 실제로 그 일이 일어날 때 실행됩니다).", known.event),
+                        &format!("Nothing was run for {}: this event is not one /hooks fire records to the notification log, and /hooks fire never runs hook commands (they run on the real lifecycle event; see /hooks list for its wiring status).", known.event),
+                    ),
                 });
             }
             let note = if rest[1..].join(" ").trim().is_empty() {
@@ -383,64 +424,26 @@ pub fn slash_hooks(workspace: &Path, permission_mode: &str, settings: &crate::co
                 known.event
             };
             crate::p6_stores::NotificationStore::open(workspace).record(event, &note, &[]);
-            json!({ "kind": "text", "text": format!("Hook {} recorded to the notification log (hook commands are not run by /hooks fire).", known.event) })
+            json!({ "kind": "text", "text": tr(
+                &format!("훅 {} 을(를) 알림 기록에 적었습니다(/hooks fire 는 훅 명령을 실행하지 않습니다).", known.event),
+                &format!("Hook {} recorded to the notification log (hook commands are not run by /hooks fire).", known.event),
+            ) })
         }
-        _ => json!({ "kind": "error", "message": format!("Unknown /hooks subcommand \"{sub}\". Use: list | active | fire <event> | pending | trust | untrust.") }),
+        _ => error(
+            &format!("알 수 없는 /hooks 하위 명령입니다: \"{sub}\". 쓸 수 있는 것: list | active | fire <이벤트> | pending | trust | untrust."),
+            &format!("Unknown /hooks subcommand \"{sub}\". Use: list | active | fire <event> | pending | trust | untrust."),
+        ),
     }
 }
 
-/// `/ccg <advisor1,advisor2,...> <question>` — 원본 `ccgHandler`.
-/// 게이트: `optional.advisor.enabled` (기본 off → 메시지 후 요청 없음), readOnly 거부.
-/// caller: 원본 기본값은 외부 어드바이저 미배선(degrade) — Rust 도 주입 caller 없이 degrade.
-pub fn slash_ccg(
-    workspace: &Path,
-    permission_mode: &str,
-    settings: &Value,
-    args: &str,
-) -> Value {
-    let advisor_enabled = settings
-        .pointer("/optional/advisor/enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !advisor_enabled {
-        return json!({
-            "kind": "text",
-            "text": "Provider advisor is disabled (optional.advisor.enabled=false). External advisors are off by default; enable in settings to use /ccg. No request sent.",
-        });
-    }
-    let mut it = args.trim().split_whitespace();
-    let advisor_csv = it.next().unwrap_or("");
-    let question = it.collect::<Vec<_>>().join(" ").trim().to_string();
-    let advisors: Vec<&str> = advisor_csv
-        .split(',')
-        .map(|a| a.trim())
-        .filter(|a| !a.is_empty())
-        .collect();
-    if advisors.is_empty() || question.is_empty() {
-        return json!({ "kind": "error", "message": "Usage: /ccg <advisor1,advisor2,...> <question>" });
-    }
-    if permission_mode == "readOnly" {
-        return json!({ "kind": "error", "message": "Refused in readOnly mode: /ccg writes a synthesis artifact. Switch to workspaceWrite to proceed." });
-    }
-    // 원본 기본 caller = unavailableAdvisorCaller (Rust: 주입 지점 없음 — 동일하게 degrade).
-    let caller = |advisor: &str, _q: &str| -> Result<String, String> {
-        Err(format!(
-            "advisor \"{advisor}\" not available (no external advisor CLI configured)"
-        ))
-    };
-    let result = run_ccg(workspace, &advisors, &question, &caller);
-    let ok_count = result.responses.iter().filter(|r| r.ok).count();
-    // U-2: 이 빌드에는 외부 어드바이저를 부르는 연결이 없다 — 아무에게도 묻지 않았음을 분명히 한다.
-    let note = if ok_count == 0 {
-        " — no external advisor is wired in this build, so nothing was asked; the artifact only records the question"
-    } else {
-        ""
-    };
+/// `/ccg` — 이 빌드에는 외부 어드바이저를 부르는 연결이 없어 누구에게도 물을 수 없다. 그렇다고 한 줄로 답한다
+/// (목록에서는 뺐다). 연결이 생기면 [`run_ccg`] 를 부른다.
+pub fn slash_ccg() -> Value {
     json!({
         "kind": "text",
-        "text": format!(
-            "ccg artifact: {} ({}/{} advisors responded{}).",
-            result.artifact_path, ok_count, advisors.len(), note
+        "text": tr(
+            "/ccg 는 이 버전에서 쓸 수 없습니다. 다른 모델의 의견이 필요하면 모델을 바꿔 다시 물어보세요.",
+            "/ccg is not available in this version. To get another model's opinion, switch models and ask again.",
         ),
     })
 }
@@ -644,35 +647,31 @@ mod tests {
         // /hooks — list / active / fire (알림 로그 기록은 HOOK_NOTIFY_EVENTS 만).
         // 원본 카탈로그 active = 6 (UserPromptSubmit·SessionStart·PostToolUse·PreCompact·Stop·SessionEnd).
         let r = slash_hooks(&dir, "workspaceWrite", &crate::config::Settings::default(), "list");
-        assert!(r["text"].as_str().unwrap().contains("11 events, 6 active"));
+        let text = r["text"].as_str().unwrap();
+        assert!(text.contains("11 events, 6 active") || text.contains("11개, 동작 6개"), "{text}");
         let r = slash_hooks(&dir, "workspaceWrite", &crate::config::Settings::default(), "active");
-        assert!(r["text"].as_str().unwrap().contains("(6 events, 6 active)"));
+        let text = r["text"].as_str().unwrap();
+        assert!(text.contains("(6 events, 6 active)") || text.contains("(6개, 동작 6개)"), "{text}");
         // readOnly 는 fire 거부.
         let r = slash_hooks(&dir, "readOnly", &crate::config::Settings::default(), "fire SessionEnd");
         assert_eq!(r["kind"], "error");
         // 알림 로그 대상 아닌 이벤트 — 기록도 실행도 없다(U-2: 실행되지 않았다고 안내).
         let r = slash_hooks(&dir, "workspaceWrite", &crate::config::Settings::default(), "fire PreToolUse");
-        assert!(r["text"].as_str().unwrap().contains("not one /hooks fire records"));
+        assert!(r["text"].as_str().unwrap().contains("PreToolUse") && crate::p6_stores::NotificationStore::open(&dir).read(None).is_empty());
         // 알림 로그 대상 — 기록된다 (SessionEnd → session-end).
         let r = slash_hooks(&dir, "workspaceWrite", &crate::config::Settings::default(), "fire SessionEnd my note");
-        assert!(r["text"].as_str().unwrap().contains("recorded to the notification log"));
+        assert!(r["text"].as_str().unwrap().contains("SessionEnd"));
         let logged = crate::p6_stores::NotificationStore::open(&dir).read(None);
         assert_eq!(logged.len(), 1);
         assert_eq!(logged[0].event, "session-end");
         assert_eq!(logged[0].message, "my note");
         assert!(slash_hooks(&dir, "workspaceWrite", &crate::config::Settings::default(), "fire Bogus")["kind"] == "error");
 
-        // /ccg — 게이트 off (원본 기본값) → 요청 없이 메시지; on + 쓰기 → 아티팩트.
-        let off = json!({ "optional": { "advisor": { "enabled": false } } });
-        let r = slash_ccg(&dir, "workspaceWrite", &off, "gemini,codex what is X?");
-        assert!(r["text"].as_str().unwrap().contains("No request sent"));
-        let on = json!({ "optional": { "advisor": { "enabled": true } } });
-        assert_eq!(slash_ccg(&dir, "readOnly", &on, "gemini q")["kind"], "error");
-        assert!(slash_ccg(&dir, "workspaceWrite", &on, "gemini q")["text"]
-            .as_str()
-            .unwrap()
-            .contains("0/1 advisors responded — no external advisor is wired in this build"));
-        assert!(slash_ccg(&dir, "workspaceWrite", &on, "q")["kind"] == "error");
+        // /ccg — 누구에게도 물을 수 없으므로 한 줄로 답하고 아무것도 남기지 않는다 (49차 BUG-077).
+        let r = slash_ccg();
+        assert!(r["text"].as_str().unwrap().contains("/ccg"));
+        let text = r["text"].as_str().unwrap();
+        assert!(!text.contains("artifact") && !text.contains("advisor"), "설정에 없는 스위치를 말하지 않는다: {text}");
 
         // /skill — generated 기본 + --source omc 분기.
         let skills = dir.join("Import").join("oh-my-claudecode-main").join("skills");

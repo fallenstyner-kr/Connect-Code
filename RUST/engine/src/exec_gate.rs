@@ -190,7 +190,7 @@ impl ExecGate {
         self.decided.insert(item.fingerprint.clone(), decision);
         let (kind, label, source, detail) = (origin_name(item.kind), &item.label, &item.source, &item.detail);
         let message = tr(
-            &format!("{kind} '{label}' 을(를) 실행하지 않았습니다 — {why}.\n정의: {source}\n내용: {detail}"),
+            &format!("{kind} '{label}': 실행하지 않았습니다 — {why}.\n정의: {source}\n내용: {detail}"),
             &format!("{kind} '{label}' was not run — {why}.\nDefined in: {source}\nContent: {detail}"),
         );
         // 터미널 출력은 아래 이벤트를 stderr 에 쓰므로 한 번만 낸다.
@@ -280,7 +280,7 @@ impl ExecGate {
             if let Some((text, ids)) = abort_found {
                 pending.abort_all();
                 if !text.trim().is_empty() {
-                    queue.enqueue_front_ids(&text, crate::p16_admission::QueuedPromptMode::Queue, None, false, ids);
+                    queue.enqueue_redirect(&text, None, false, ids);
                 }
                 let _ = cancel_tx.send(true);
                 resolve_card(renderer, &request_id, false);

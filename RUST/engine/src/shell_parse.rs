@@ -57,11 +57,17 @@ impl Nested {
 /// 뒤에 실린 글을 실행하는 프로그램 — `nested` 는 이것들만 들여다본다.
 const RUNNERS: &[&str] = &[
     "powershell", "pwsh", "cmd", "bash", "sh", "zsh", "dash", "ksh", "wsl", "forfiles", "python", "python3", "pythonw",
-    "py", "node", "ruby", "perl", "start-process", "saps", "start", "eval",
+    "py", "node", "ruby", "perl", "php", "bun", "deno", "tsx", "ts-node", "start-process", "saps", "start", "eval",
 ];
 
 fn runner_name(token: &Token) -> Option<String> {
-    program_name(token).filter(|name| RUNNERS.contains(&name.as_str()))
+    program_name(token)
+        // `python3.11` · `python312w` 도 파이썬이다.
+        .map(|name| match name.strip_prefix("python") {
+            Some(version) if version.trim_end_matches('w').chars().all(|c| c.is_ascii_digit() || c == '.') => "python".to_string(),
+            _ => name,
+        })
+        .filter(|name| RUNNERS.contains(&name.as_str()))
 }
 
 fn names_runner(script: &str) -> bool {
@@ -859,13 +865,21 @@ fn start_process(rest: &[Token], out: &mut Nested) {
 fn interpreter(name: &str, rest: &[Token], out: &mut Nested) -> bool {
     // 짧은 옵션에서 코드를 받는 글자 · 다음 낱말까지 값으로 받는 글자 · 붙여 쓴 값만 받는 글자. 앞의 글자는 묶어 쓸 수 있다
     // (`-uc 코드` · `-lne 코드`).
+    let known = out.code.len();
+    // `deno eval 코드` — 코드는 옵션이 아니라 하위 명령 뒤에 온다.
+    if name == "deno" {
+        let mut words = rest.iter().skip_while(|t| t.text != "eval").skip(1).filter(|t| !t.text.starts_with('-'));
+        out.code.extend(words.next().map(|t| t.text.clone()));
+        return false;
+    }
+    let javascript = matches!(name, "node" | "bun" | "tsx" | "ts-node");
     let (code, next, glued) = match name {
-        "node" => ("e", "rC", ""),
+        "node" | "bun" | "tsx" | "ts-node" => ("e", "rC", ""),
+        "php" => ("rBRE", "cdfFz", ""),
         "perl" => ("eE", "I", "MmFxiCD"),
         "ruby" => ("e", "IrCE", "KFWxi"),
         _ => ("c", "XW", ""),
     };
-    let known = out.code.len();
     let mut k = 0;
     while let Some(flag) = rest.get(k).and_then(|t| t.text.strip_prefix('-')) {
         k += 1;
@@ -886,14 +900,14 @@ fn interpreter(name: &str, rest: &[Token], out: &mut Nested) -> bool {
             continue;
         } else {
             // node 의 `-p` 도 코드를 받는다.
-            let flag = if name == "node" && flag == "p" { "e" } else { flag };
+            let flag = if javascript && flag == "p" { "e" } else { flag };
             match flag.char_indices().find(|(_, c)| [code, next, glued].iter().any(|set| set.contains(*c))) {
                 Some((at, c)) if !glued.contains(c) => (&flag[at + 1..], code.contains(c)),
                 _ => continue,
             }
         };
         // 붙여 쓴 값이 없으면 다음 낱말이 값이다. node 의 `-p` 는 값 없이도 쓴다 (`node -p -e 코드`).
-        let value = if value.is_empty() && name == "node" && rest.get(k).is_some_and(|t| t.text.starts_with('-')) {
+        let value = if value.is_empty() && javascript && rest.get(k).is_some_and(|t| t.text.starts_with('-')) {
             continue;
         } else if value.is_empty() {
             k += 1;
@@ -950,7 +964,9 @@ fn nested_in(command: &str, inner: bool) -> Nested {
                 "cmd" => cmd(rest, verbatim, &mut out),
                 "bash" | "sh" | "zsh" | "dash" | "ksh" => posix_shell(rest, &mut out),
                 "wsl" => wsl(rest, &mut out),
-                "python" | "python3" | "pythonw" | "py" | "node" | "ruby" | "perl" => interpreter(&name, rest, &mut out),
+                "python" | "python3" | "pythonw" | "py" | "node" | "ruby" | "perl" | "php" | "bun" | "deno" | "tsx" | "ts-node" => {
+                    interpreter(&name, rest, &mut out)
+                }
                 // `forfiles … /c "cmd /c del @path"` — `/c` 뒤의 한 인자가 실행할 명령이다.
                 "forfiles" => {
                     cmd(rest, verbatim, &mut out);
@@ -970,7 +986,9 @@ fn nested_in(command: &str, inner: bool) -> Nested {
             if seg.piped && reads_input && (at_command || starter.is_some_and(|at| at <= i)) {
                 let written = segs[..n].last().into_iter().flat_map(|s| &s.tokens).filter(|t| t.quoted).map(|t| t.text.clone());
                 match name.as_str() {
-                    "python" | "python3" | "pythonw" | "py" | "node" | "ruby" | "perl" => out.code.extend(written),
+                    "python" | "python3" | "pythonw" | "py" | "node" | "ruby" | "perl" | "php" | "bun" | "deno" | "tsx" | "ts-node" => {
+                        out.code.extend(written)
+                    }
                     shell => {
                         out.opaque |= at_command;
                         let windows = matches!(shell, "powershell" | "pwsh" | "cmd");
@@ -1002,11 +1020,58 @@ fn nested_in(command: &str, inner: bool) -> Nested {
     if let Some(expanded) = expand_literal_invocations(command) {
         out.shell.push(expanded);
     }
+    out.code.extend(heredoc_code(command));
+    // `$code = @'…'@; python -c $code` — 글자 그대로 대입한 코드는 그 글로 본다.
+    if out.code.iter().any(|code| code.starts_with('$')) {
+        let assigned = assignments(&plain(command));
+        for code in &mut out.code {
+            let Some(name) = code.strip_prefix('$') else { continue };
+            let value = assigned.get(&name.to_ascii_lowercase()).cloned().flatten().and_then(|mut values| values.pop());
+            if let Some(value) = value.or_else(|| here_string_value(command, name)) {
+                *code = value;
+            }
+        }
+    }
     // 자기 자신을 다시 넣으면 끝나지 않는다.
     for scripts in [&mut out.shell, &mut out.live] {
         scripts.retain(|s| s.trim() != command.trim() && !s.trim().is_empty());
     }
     out
+}
+
+/// `$이름 = @'…'@` 으로 담은 글.
+fn here_string_value(command: &str, name: &str) -> Option<String> {
+    static HERE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let here = HERE.get_or_init(|| {
+        Regex::new(r#"(?ms)\$([A-Za-z_]\w*)[ \t]*=[ \t]*@(?:'[ \t]*\r?\n(.*?)\r?\n'@|"[ \t]*\r?\n(.*?)\r?\n"@)"#).expect("regex")
+    });
+    let found = here.captures_iter(command).filter(|cap| cap[1].eq_ignore_ascii_case(name)).last()?;
+    found.get(2).or_else(|| found.get(3)).map(|m| m.as_str().to_string())
+}
+
+/// heredoc 으로 인터프리터에 넣는 코드 — `python - <<'EOF' … EOF` · `cat <<EOF | node`.
+fn heredoc_code(command: &str) -> Vec<String> {
+    static OPENS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    if !command.contains("<<") {
+        return Vec::new();
+    }
+    const INTERPRETERS: &str = r"(?:python[\d.]*w?|py|node|ruby|perl|php|bun|tsx)";
+    let opens = OPENS.get_or_init(|| {
+        Regex::new(&format!(
+            r#"(?m)(?:\b{INTERPRETERS}(?:\.exe)?\b[^\n|;&<]*<<-?[ \t]*\\?["']?([A-Za-z_]\w*)["']?[^\n]*\n|<<-?[ \t]*["']?([A-Za-z_]\w*)["']?[^\n]*\|[ \t]*{INTERPRETERS}\b[^\n]*\n)"#
+        ))
+        .expect("regex")
+    });
+    opens
+        .captures_iter(command)
+        .filter_map(|cap| {
+            let tag = cap.get(1).or_else(|| cap.get(2))?.as_str();
+            let body = &command[cap.get(0)?.end()..];
+            let body = &body[..heredoc_len(body, tag)?];
+            // 마지막 줄은 끝 표시다.
+            Some(body.lines().take(body.lines().count().saturating_sub(1)).collect::<Vec<_>>().join("\n"))
+        })
+        .collect()
 }
 
 /// 코드가 셸을 부를 때, 그 코드 안의 문자열 낱말들(각각, 그리고 이어 붙인 것).

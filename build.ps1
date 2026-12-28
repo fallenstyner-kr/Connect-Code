@@ -57,11 +57,13 @@ function Run-Cargo {
             Copy-Item -Path $wvSrc -Destination $wvDst -Recurse -Force
             Write-Host "dist\webview <- (copied)"
         }
-        foreach ($doc in @('README.md', 'USER_GUIDE.md', 'source-revision.md')) {
+        # dist\README.md 는 받는 사람용 안내다 — 개발 문서(RUST\README.md)가 아니다 (49차 BUG-068).
+        $docs = [ordered]@{ 'DIST_README.md' = 'README.md'; 'USER_GUIDE.md' = 'USER_GUIDE.md'; 'source-revision.md' = 'source-revision.md' }
+        foreach ($doc in $docs.Keys) {
             $docPath = Join-Path $rust $doc
             if (Test-Path $docPath) {
-                Copy-Item -Path $docPath -Destination $dist -Force
-                Write-Host "dist\$doc <- (copied)"
+                Copy-Item -Path $docPath -Destination (Join-Path $dist $docs[$doc]) -Force
+                Write-Host "dist\$($docs[$doc]) <- (copied)"
             }
         }
     } finally { Pop-Location }

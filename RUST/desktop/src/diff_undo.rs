@@ -186,7 +186,8 @@ fn redo_superseded(um: &connect_engine::undo::UndoManager, redo: &connect_engine
     let Ok(redo_at) = redo.createdAt.trim().parse::<u64>() else {
         return false;
     };
-    let redo_paths: std::collections::HashSet<&str> = redo.files.iter().map(|f| f.path.as_str()).collect();
+    // 캐시 · 빌드 산출물이 다시 만들어진 것은 redo 를 무효로 만들지 않는다 (49차 BUG-041).
+    let redo_paths: std::collections::HashSet<&str> = redo.files.iter().filter(|f| !f.is_disposable()).map(|f| f.path.as_str()).collect();
     um.checkpoints().iter().any(|c| {
         c.status != "undone"
             && c.status != "discarded"
@@ -264,6 +265,21 @@ pub fn undo_status_view(workspace: &str) -> Value {
     })
 }
 
+/// 글로 보일 수 없는 내용인가 — NUL 바이트가 있으면 이진 파일이다(UTF-16 은 BOM 으로 가린다).
+fn is_binary(bytes: &[u8]) -> bool {
+    !bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFE, 0xFF]) && bytes.iter().take(8000).any(|b| *b == 0)
+}
+
+/// 이진 파일의 변경 보기에 내용 대신 넣는 한 줄.
+fn binary_line(sides: &[Option<Vec<u8>>; 2]) -> Value {
+    let size = |side: &Option<Vec<u8>>| match side {
+        Some(bytes) => tr!("{}바이트", "{} bytes", bytes.len()),
+        None => tr!("없음", "none"),
+    };
+    let text = tr!("이진 파일이라 내용은 표시하지 않습니다 (이전 {} → 이후 {}).", "Binary file, content not shown (before {} → after {}).", size(&sides[0]), size(&sides[1]));
+    json!({ "op": "ctx", "oldLine": Value::Null, "newLine": Value::Null, "text": text })
+}
+
 /// 특정 체크포인트(비어 있으면 가장 최근 체크포인트 또는 Undo 직후 redo 스택 최상단)의 파일별 Diff 목록을 계산한다.
 pub fn undo_diff_view(workspace: &str, checkpoint_id: &str) -> Value {
     let um = connect_engine::undo::UndoManager::load(Path::new(workspace));
@@ -288,9 +304,14 @@ pub fn undo_diff_view(workspace: &str, checkpoint_id: &str) -> Value {
     };
     let mut files = Vec::new();
     for f in &cp.files {
-        let before = f.before_display_in(Path::new(workspace));
-        let after = f.after_display_in(Path::new(workspace));
-        let lines = compute_line_diff(&before, &after);
+        let ws = Path::new(workspace);
+        let sides = [f.before_bytes_in(ws), f.after_bytes_in(ws)];
+        // 49차 BUG-090: 이진 파일을 글로 풀면 깨진 글자만 보인다 — 크기만 알린다.
+        let lines = if sides.iter().flatten().any(|b| is_binary(b)) {
+            vec![binary_line(&sides)]
+        } else {
+            compute_line_diff(&f.before_display_in(ws), &f.after_display_in(ws))
+        };
         let added = lines.iter().filter(|l| l["op"] == "add").count();
         let removed = lines.iter().filter(|l| l["op"] == "del").count();
         let kind = match (f.had_before(), f.had_after()) {
@@ -336,7 +357,7 @@ pub fn run_undo_action_with_options(
     // 체크포인트 id 를 넘기면 대상이 0개가 된다(N-04). 체크포인트 id 는 강제·건너뛰기에만 쓴다.
     // RD5-10: 무효가 된 Redo 는 엔진에 맡기지 않는다 — 엔진은 "외부에서 변경되어" 라고 막고
     // Diff 창이 강제 되돌리기(새 AI 결과를 옛 내용으로 덮어쓰기)를 권했다.
-    if redo {
+    if redo && !skip {
         if let Some(cp) = next_redo_target(&um).filter(|cp| redo_superseded(&um, cp)) {
             let files: Vec<&str> = cp.files.iter().map(|f| f.path.as_str()).collect();
             return json!({
@@ -354,7 +375,9 @@ pub fn run_undo_action_with_options(
             });
         }
     }
-    let res = if redo {
+    let res = if redo && skip {
+        Ok(um.redo_skipping().0)
+    } else if redo {
         um.redo_last(None)
     } else if force || skip {
         um.rewind_with_override_detail(cp_opt, force, skip).map(|(files, bak)| {
@@ -365,6 +388,8 @@ pub fn run_undo_action_with_options(
         um.rewind_last(None)
     };
     let undo_notice = um.take_undo_notice();
+    // 다시 만들어지는 파일뿐인 기록을 걷어내고 멈췄다 — "할 것이 없다" 가 아니다.
+    let set_aside = um.take_set_aside_only();
     // DT-06: 저장 실패를 버리면 화면은 성공이라 말하는데 목록은 예전 그대로였다.
     let save_error = um.save(ws).err().map(|e| {
         tr!("되돌리기 기록(undo.json)을 저장하지 못했습니다 — 목록이 실제 파일과 다를 수 있습니다: {e}", "Could not save the undo record (undo.json) — the list may not match the files: {e}")
@@ -378,7 +403,11 @@ pub fn run_undo_action_with_options(
     match res {
         Ok(restored) => {
             let action = if redo { &tr!("다시 적용(Redo)", "Redo") } else { &tr!("되돌리기(Undo)", "Undo") };
-            let mut msg = if skip && restored.is_empty() {
+            let mut msg = if set_aside {
+                tr!("파일은 지금 내용 그대로입니다.", "The files keep their current content.")
+            } else if redo && skip && restored.is_empty() {
+                tr!("다시 적용할 수 없는 기록을 건너뛰었습니다 — 파일은 지금 내용 그대로입니다.", "Skipped what could not be re-applied — the files keep their current content.")
+            } else if skip && restored.is_empty() {
                 // 충돌만이 아니라 잠긴 파일도 건너뛴다 — 까닭은 엔진 안내(undo_notice)가 덧붙는다.
                 tr!("체크포인트를 건너뛰었습니다 — 파일은 지금 내용 그대로입니다. 이전 체크포인트를 되돌리려면 Undo 를 다시 누르세요.", "Skipped the checkpoint — the files keep their current content. Press Undo again to revert the previous one.")
             } else if restored.is_empty() {
@@ -390,7 +419,7 @@ pub fn run_undo_action_with_options(
                 msg.push_str(&tr!(" — 사용자 수정본은 {bdir} 에 백업했습니다.", " — your edited copies were backed up to {bdir}."));
             }
             json!({
-                "ok": !restored.is_empty() || skip,
+                "ok": !restored.is_empty() || skip || set_aside,
                 "action": if redo { "redo" } else { "undo" },
                 "restored": restored,
                 "skipped": skip,
@@ -418,12 +447,41 @@ pub fn run_undo_action_with_options(
                 "restoreFailed": restore_failed,
                 "checkpointId": block["checkpointId"],
                 "conflictedFiles": block["conflictedFiles"],
+                // 일부만 되돌렸으면 대화에 남길 기록이 쓴다(안내를 붙이기 전의 사유).
+                "partialRestored": block["partialRestored"],
+                "reason": reason,
                 "saveError": save_error,
                 "message": with_notice(reason.to_string()),
                 "status": undo_status_view(workspace),
             })
         }
     }
+}
+
+/// 버튼으로 파일을 실제로 바꿨으면 터미널의 `/undo` · `/redo` 와 같은 기록을 대화에 남긴다 (49차 BUG-028).
+/// 남기지 못했으면 사용자에게 알릴 말을 돌려준다.
+pub fn note_in_conversation(session_file: &Path, result: &Value) -> Option<String> {
+    // 파일이 바뀌지 않은 결과(막힘 · 건너뛰기만 · 할 것 없음)는 모델에게 알릴 것이 없다. 일부만 되돌리고
+    // 막힌 것은 `partialRestored` 에 있다.
+    let changed = |key: &str| result[key].as_array().filter(|files| !files.is_empty());
+    let (files, reason) = match (changed("restored"), changed("partialRestored")) {
+        (Some(files), _) => (files, None),
+        (None, Some(files)) => (files, result["reason"].as_str()),
+        (None, None) => return None,
+    };
+    let action = if result["action"] == "redo" { "redo" } else { "undo" };
+    // 직접 친 명령과 같은 문장 — 화면 문구의 백업 위치(개인 경로)는 모델에 보내지 않는다.
+    let outcome = connect_engine::agent::restore_outcome_for_note(action == "redo", files, reason);
+    let text = connect_engine::session::command_result_text(action, &outcome, outcome["ok"] == true);
+    let failed = match connect_engine::session::append_command_turn(session_file, &format!("/{action}"), &text) {
+        Ok(true) => return None,
+        Ok(false) => tr!("다른 실행이 이 대화를 쓰는 중입니다", "another run is using this conversation"),
+        Err(e) => e.to_string(),
+    };
+    Some(tr!(
+        "파일은 바꿨지만 대화에 기록하지 못해 모델은 아직 모릅니다. 다음 요청에 되돌렸다고 알려 주세요: {failed}",
+        "The files were changed, but it could not be added to the conversation, so the model does not know yet. Tell it in your next request: {failed}"
+    ))
 }
 
 // ── B-4: 신뢰 규칙(trust.json) 관리 ──────────────────────────────────────────
@@ -500,46 +558,95 @@ fn default_prompt_library() -> Vec<Value> {
 /// "설정 없음"으로 보고 기본값을 채워, 사용자가 전부 지운 목록(`"promptLibrary": []`)이 앱을 다시
 /// 켜면 되살아났다(디스크는 `[]` 그대로).
 pub fn prompt_library_view(config_file: &str) -> Value {
-    let cfg = read_cfg(config_file);
-    let items = cfg
-        .get("promptLibrary")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_else(default_prompt_library);
-    json!({ "items": items })
+    json!({ "items": stored_prompts(&read_cfg(config_file)) })
 }
 
-pub fn save_prompt_library(config_file: &str, items: &Value) -> Result<Value, String> {
-    // RD-1(실행 QA 4차 2026-12-03): D-2 가 고친 16곳에 이 경로가 빠져 있었다 — 손상된
-    // config.json 이 `{"promptLibrary":[...]}` 하나만 남은 파일로 통째로 바뀌어 프로필·MCP·
-    // 생성 설정이 경고 없이 사라졌다.
+/// 저장된 목록(키가 없으면 기본 4개). id 없이 저장된 옛 항목에는 내용으로 id 를 만든다 — 어느 창에서 읽어도 같아야
+/// 그 항목을 짚어 고치고 지울 수 있다.
+fn stored_prompts(cfg: &Value) -> Vec<Value> {
+    let mut items = cfg.get("promptLibrary").and_then(|v| v.as_array()).cloned().unwrap_or_else(default_prompt_library);
+    for item in &mut items {
+        if item.is_object() && item["id"].as_str().map_or(true, |id| id.trim().is_empty()) {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (item["title"].as_str(), item["prompt"].as_str()).hash(&mut h);
+            item["id"] = json!(format!("legacy-{:016x}", h.finish()));
+        }
+    }
+    items
+}
+
+/// 템플릿 하나를 더하기 · 고치기 · 지우기 (`op` · `item` · `from` · `was`).
+///
+/// 화면의 목록 전체를 덮어쓰면 다른 창이 그 사이에 만든 것이 사라진다(49차 BUG-005) — 잠금 안에서 저장된 목록에
+/// 이 하나만 적용하고, 합친 목록을 돌려준다. 그 사이에 다른 창이 고친 항목은 덮어쓰거나 지우지 않고 `note` 로 알린다.
+pub fn change_prompt_library(config_file: &str, change: &Value) -> Result<Value, String> {
+    // RD-1(실행 QA 4차 2026-12-03): 손상된 config.json 이 `{"promptLibrary":[...]}` 하나만 남은 파일로 통째로
+    // 바뀌어 프로필·MCP·생성 설정이 경고 없이 사라졌다.
     crate::ensure_config_writable(config_file)?;
-    let Some(arr) = items.as_array() else {
-        return Err(tr!("프롬프트 목록 형식이 올바르지 않습니다.", "The prompt list is not in the expected format."));
-    };
-    let cleaned: Vec<Value> = arr
-        .iter()
-        .filter_map(|it| {
-            let title = it["title"].as_str().map(str::trim).unwrap_or("");
-            let prompt = it["prompt"].as_str().map(str::trim).unwrap_or("");
-            if title.is_empty() || prompt.is_empty() {
-                return None;
-            }
-            let id = it["id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| format!("p-{}", uuid::Uuid::new_v4().simple()));
-            Some(json!({ "id": id, "title": title, "prompt": prompt }))
-        })
-        .collect();
+    let text = |v: &Value| v.as_str().map(str::trim).unwrap_or("").to_string();
+    let item = &change["item"];
+    let (id, title, prompt) = (text(&item["id"]), text(&item["title"]), text(&item["prompt"]));
+    let fresh_id = || format!("p-{}", uuid::Uuid::new_v4().simple());
+    let op = change["op"].as_str().unwrap_or("");
+    let bad = || tr!("프롬프트 템플릿 형식이 올바르지 않습니다.", "The prompt template is not in the expected format.");
+    if !matches!(op, "add" | "update" | "delete") || (op != "delete" && (title.is_empty() || prompt.is_empty())) {
+        return Err(bad());
+    }
     // DL-09(코드감사 2026-12-01): 읽기~쓰기 전체를 잠근다.
     let _guard = crate::config_file::lock();
     let mut cfg = read_cfg(config_file);
-    cfg["promptLibrary"] = Value::Array(cleaned.clone());
+    let mut items = stored_prompts(&cfg);
+    // 화면이 보고 있던 내용과 저장된 것이 다르면 다른 창이 고친 것이다.
+    let changed_elsewhere = |stored: &Value| {
+        let was = &change["was"];
+        was.is_object() && (text(&stored["title"]) != text(&was["title"]) || text(&stored["prompt"]) != text(&was["prompt"]))
+    };
+    let taken = |items: &[Value], id: &str| id.is_empty() || items.iter().any(|x| x["id"] == id);
+    let mut note = None;
+    match op {
+        "add" => {
+            let id = if taken(&items, &id) { fresh_id() } else { id };
+            items.push(json!({ "id": id, "title": title, "prompt": prompt }));
+        }
+        "update" => {
+            let from = text(&change["from"]);
+            match items.iter().position(|x| x["id"] == from.as_str()) {
+                None => {
+                    note = Some(tr!(
+                        "다른 창에서 삭제한 템플릿이라 되살리지 않았습니다. 친 글은 추가 칸에 남겼습니다.",
+                        "Another window deleted this template, so it was not brought back. Your text is in the add box."
+                    ));
+                }
+                Some(i) if changed_elsewhere(&items[i]) => {
+                    items.push(json!({ "id": fresh_id(), "title": title, "prompt": prompt }));
+                    note = Some(tr!(
+                        "다른 창에서도 고친 템플릿이라 두 가지를 모두 남겼습니다. 필요 없는 것은 삭제하세요.",
+                        "Another window also changed this template, so both versions were kept. Delete the one you do not need."
+                    ));
+                }
+                Some(i) => {
+                    let id = if id.is_empty() { from.clone() } else { id };
+                    items[i] = json!({ "id": id, "title": title, "prompt": prompt });
+                }
+            }
+        }
+        _ => match items.iter().position(|x| x["id"] == id.as_str()) {
+            Some(i) if changed_elsewhere(&items[i]) => {
+                note = Some(tr!(
+                    "다른 창에서 고친 템플릿이라 삭제하지 않았습니다. 내용을 확인한 뒤 다시 삭제하세요.",
+                    "Another window changed this template, so it was not deleted. Check it and delete again."
+                ));
+            }
+            Some(i) => {
+                items.remove(i);
+            }
+            None => {}
+        },
+    }
+    cfg["promptLibrary"] = Value::Array(items.clone());
     crate::config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
-    Ok(json!({ "ok": true, "items": cleaned }))
+    Ok(json!({ "ok": true, "items": items, "note": note }))
 }
 
 #[cfg(test)]
@@ -789,7 +896,9 @@ mod tests {
         assert_eq!(prompt_library_view(cfg.to_str().unwrap())["items"].as_array().unwrap().len(), 4);
 
         // 화면에서 전부 지운 결과 — 앱을 다시 켜도(다시 읽어도) 비어 있어야 한다.
-        save_prompt_library(cfg.to_str().unwrap(), &json!([])).unwrap();
+        for item in default_prompt_library() {
+            change_prompt_library(cfg.to_str().unwrap(), &json!({ "op": "delete", "item": item })).unwrap();
+        }
         let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(on_disk["promptLibrary"], json!([]));
         assert_eq!(prompt_library_view(cfg.to_str().unwrap())["items"], json!([]));
@@ -854,6 +963,122 @@ mod tests {
         let msg = redo["message"].as_str().unwrap();
         assert!(!msg.contains("외부") && !msg.contains("outside"), "must not blame an external program: {msg}");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "B NEW\n", "the newer AI content must be kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn titles(view: &Value) -> Vec<String> {
+        view["items"].as_array().unwrap().iter().map(|i| i["title"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// 49차 BUG-005: 두 창이 저마다 옛 목록을 들고 있어도 서로의 템플릿을 지우지 않는다.
+    #[test]
+    fn two_windows_change_templates_one_by_one_without_losing_each_others() {
+        let dir = std::env::temp_dir().join(format!("connect-plib-two-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        // id 없이 저장된 옛 목록도 그대로 읽고 짚을 수 있다.
+        std::fs::write(&path, r#"{"promptLibrary":[{"title":"old","prompt":"o"}]}"#).unwrap();
+        let cfg = path.to_str().unwrap();
+        let old = prompt_library_view(cfg)["items"][0].clone();
+        let change = |c: Value| change_prompt_library(cfg, &c).unwrap();
+        change(json!({ "op": "add", "item": { "id": "p-1", "title": "from A", "prompt": "a" } }));
+        let view = change(json!({ "op": "add", "item": { "id": "p-1", "title": "from B", "prompt": "b" } }));
+        assert_eq!(titles(&view), ["old", "from A", "from B"], "the same id does not overwrite");
+        assert!(view["note"].is_null());
+
+        // A 가 고친 것을 B 가 옛 내용을 보고 고치면 둘 다 남는다.
+        let update = |title: &str| json!({ "op": "update", "from": old["id"], "was": old, "item": { "id": old["id"], "title": title, "prompt": "o" } });
+        change(update("old by A"));
+        let view = change(update("old by B"));
+        assert_eq!(titles(&view), ["old by A", "from A", "from B", "old by B"]);
+        assert!(view["note"].is_string());
+
+        // 다른 창이 고친 것은 옛 내용을 보고 지우지 않는다. 지운 것은 다른 창의 저장으로 되살아나지 않는다.
+        let view = change(json!({ "op": "delete", "item": old, "was": old }));
+        assert_eq!(view["items"].as_array().unwrap().len(), 4);
+        assert!(view["note"].is_string());
+        let edited = view["items"][0].clone();
+        change(json!({ "op": "delete", "item": edited, "was": edited }));
+        let view = change(update("back from the dead"));
+        assert_eq!(titles(&view), ["from A", "from B", "old by B"]);
+        assert!(view["note"].is_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-090 · BUG-028: 이진 파일은 크기만 보이고, 버튼으로 되돌린 것은 대화에 남는다.
+    #[test]
+    fn the_change_view_names_a_binary_file_and_a_button_undo_reaches_the_chat() {
+        let dir = std::env::temp_dir().join(format!("connect-undo-bin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("p.bin"), [0u8, 159, 146, 150]).unwrap();
+        let mut um = connect_engine::undo::UndoManager::load(&dir);
+        let id = um.start_prompt();
+        um.record_before("p.bin");
+        std::fs::write(dir.join("p.bin"), [0u8, 1, 2, 3, 4, 200]).unwrap();
+        um.record_after("p.bin");
+        um.commit(&id);
+        um.save(&dir).unwrap();
+        let ws = dir.to_str().unwrap();
+        let lines = undo_diff_view(ws, "")["files"][0]["lines"].clone();
+        assert_eq!(lines.as_array().unwrap().len(), 1, "{lines}");
+        let text = lines[0]["text"].as_str().unwrap();
+        assert!(text.contains('4') && text.contains('6') && !text.contains('\u{fffd}'), "{text}");
+
+        let session = dir.join("session.json");
+        connect_engine::session::append_aborted_turn(&session, "change p.bin", "done").unwrap();
+        let undone = run_undo_action(ws, false);
+        assert_eq!(note_in_conversation(&session, &undone), None);
+        let history = connect_engine::session::active_display_messages(&session);
+        let n = history.len();
+        assert_eq!(history[n - 2]["content"], "/undo");
+        assert!(history[n - 1]["content"].as_str().unwrap().contains("p.bin"), "{history:?}");
+        // 바뀐 파일이 없으면 남기지 않는다.
+        assert_eq!(note_in_conversation(&session, &run_undo_action(ws, false)), None);
+        assert_eq!(connect_engine::session::active_display_messages(&session).len(), n);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-028: 일부만 되돌린 것도 남기고, 화면 안내의 백업 위치(개인 경로)는 모델에 보내지 않는다.
+    #[test]
+    fn a_partial_undo_is_noted_and_the_note_has_no_backup_path() {
+        let dir = std::env::temp_dir().join(format!("connect-undo-note-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.to_str().unwrap();
+        let session = dir.join("session.json");
+        connect_engine::session::append_aborted_turn(&session, "change files", "done").unwrap();
+        let last = |session: &Path| {
+            connect_engine::session::active_display_messages(session).last().unwrap()["content"].as_str().unwrap().to_string()
+        };
+
+        // 셸이 바꾼 것을 되돌리면 화면에는 백업 위치가 붙는다.
+        let mut um = connect_engine::undo::UndoManager::load(&dir);
+        um.start_prompt();
+        let pre = um.capture_workspace_snapshot("generate");
+        std::fs::write(dir.join("made.txt"), "by the command").unwrap();
+        um.record_bash_diff(&pre);
+        um.commit_open();
+        um.save(&dir).unwrap();
+        let undone = run_undo_action(ws, false);
+        assert!(undone["message"].as_str().unwrap().contains("undo-backup"), "{undone}");
+        assert_eq!(note_in_conversation(&session, &undone), None);
+        let note = last(&session);
+        assert!(note.contains("made.txt") && !note.contains("undo-backup"), "{note}");
+
+        let id = um.start_prompt();
+        for name in ["a.txt", "b.txt"] {
+            um.record_before(name);
+            std::fs::write(dir.join(name), "by the AI").unwrap();
+            um.record_after(name);
+        }
+        um.commit(&id);
+        um.save(&dir).unwrap();
+        std::fs::write(dir.join("b.txt"), "changed afterwards").unwrap();
+        let partial = run_undo_action(ws, false);
+        assert_eq!(partial["ok"], false, "{partial}");
+        assert!(!dir.join("a.txt").exists());
+        assert_eq!(note_in_conversation(&session, &partial), None);
+        let note = last(&session);
+        assert!(note.starts_with("/undo") && note.contains("b.txt") && (note.contains("Only some") || note.contains("일부 파일만")), "{note}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

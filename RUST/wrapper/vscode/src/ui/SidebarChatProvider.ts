@@ -366,7 +366,8 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
    * resumable on the next start, and a NotificationStore entry records that pending work remains.
    */
   async compilePendingBrainOnShutdown(deadlineMs = 4000): Promise<void> {
-    if (!this.settings.secondBrain.enabled) return;
+    // 확장은 시작할 때 켜진다(onStartupFinished) — 화면을 연 적 없는 창을 닫을 때는 아무것도 하지 않는다.
+    if (!this.settings.secondBrain.enabled || !this.view) return;
     const workspaceRoot = this.workspaceRoot();
     const compile = new OpenKbCompiler(this.settings, this.secrets, undefined, workspaceRoot)
       .compilePending()

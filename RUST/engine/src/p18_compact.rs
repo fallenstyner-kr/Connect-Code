@@ -110,6 +110,9 @@ pub struct ParallelAgentTask {
     /// 미충족 의존 id(비어 있으면 대기 아님).
     #[serde(default)]
     pub blocked_on_deps: Vec<String>,
+    /// 하위 에이전트가 자기 브랜치 · stash 에 남겨 병합되지 않는 것(`WorktreeManager::work_left_elsewhere`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_elsewhere: Vec<String>,
 }
 
 impl ParallelAgentTask {
@@ -389,7 +392,16 @@ pub fn is_os_pid_alive(pid: u32) -> bool {
     }
     #[cfg(all(unix, not(windows)))]
     {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
+        extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        /// 남의 프로세스다 — 있기는 하다.
+        const EPERM: i32 = 1;
+        // SAFETY: 신호 0 은 아무것도 보내지 않고 있는지만 묻는다. `/proc` 은 macOS 에 없다.
+        i32::try_from(pid).is_ok_and(|pid| {
+            let found = unsafe { kill(pid, 0) } == 0;
+            found || std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
+        })
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -534,6 +546,7 @@ mod tests {
                             changed_paths: vec![],
                             depends_on: vec![],
                             blocked_on_deps: vec![],
+                            left_elsewhere: Vec::new(),
                         });
                     });
                 })
@@ -561,6 +574,7 @@ mod tests {
             changed_paths: vec![],
             depends_on: deps,
             blocked_on_deps: vec![],
+            left_elsewhere: Vec::new(),
         };
         let dir = std::env::temp_dir().join(format!("connect-agents-s08-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -595,6 +609,7 @@ mod tests {
             changed_paths: vec![],
             depends_on: vec![],
             blocked_on_deps: vec![],
+            left_elsewhere: Vec::new(),
         });
         store.add(ParallelAgentTask {
             id: "b".into(),
@@ -605,6 +620,7 @@ mod tests {
             changed_paths: vec![],
             depends_on: vec!["a".into()],
             blocked_on_deps: vec!["a".into()],
+            left_elsewhere: Vec::new(),
         });
         // a는 ready, b는 의존 미충족.
         let ready = store.ready_tasks();
@@ -631,6 +647,7 @@ mod tests {
             changed_paths: vec![],
             depends_on: vec![],
             blocked_on_deps: vec![],
+            left_elsewhere: Vec::new(),
         });
         store.add(ParallelAgentTask {
             id: "b".into(),
@@ -641,6 +658,7 @@ mod tests {
             changed_paths: vec![],
             depends_on: vec![],
             blocked_on_deps: vec![],
+            left_elsewhere: Vec::new(),
         });
         let conflicts = store.detect_conflicts();
         assert_eq!(conflicts.len(), 1);
@@ -658,6 +676,7 @@ mod tests {
             changed_paths: vec!["src/actual.rs".into()],
             depends_on: vec![],
             blocked_on_deps: vec![],
+            left_elsewhere: Vec::new(),
         };
         // changed_paths 있음 — 그 값.
         assert_eq!(t.effective_changed_paths(), &vec!["src/actual.rs".to_string()]);
@@ -687,6 +706,7 @@ mod tests {
             changed_paths: vec![],
             depends_on: vec![],
             blocked_on_deps: vec![],
+            left_elsewhere: Vec::new(),
         });
         store.add(ParallelAgentTask {
             id: "b".into(),
@@ -697,6 +717,7 @@ mod tests {
             changed_paths: vec![],
             depends_on: vec!["a".into()],
             blocked_on_deps: vec!["a".into()],
+            left_elsewhere: Vec::new(),
         });
         // a 완료 → b 해제.
         let released = store.mark_task_completed("a");
@@ -717,6 +738,7 @@ mod tests {
             changed_paths: vec![],
             depends_on: vec![],
             blocked_on_deps: vec![],
+            left_elsewhere: Vec::new(),
         });
         store.add(ParallelAgentTask {
             id: "b".into(),
@@ -727,6 +749,7 @@ mod tests {
             changed_paths: vec![],
             depends_on: vec!["a".into()],
             blocked_on_deps: vec!["a".into()],
+            left_elsewhere: Vec::new(),
         });
         // a 실패 → b도 실패.
         let failed = store.mark_task_failed("a", "error");

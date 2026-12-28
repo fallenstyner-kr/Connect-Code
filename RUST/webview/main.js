@@ -576,6 +576,11 @@
     // 수가 든 문구도 같은 처지다 — 키 하나로 다시 쓸 수 없으므로 들고 있는 수로 다시 그린다.
     chat.querySelectorAll(".output-elided").forEach(renderElidedMarker);
     chat.querySelectorAll(".tool-output-more").forEach(renderToolOutputMore);
+    ConnectFormatter.labels.copy = tt("code.copy", "Copy");
+    chat.querySelectorAll(".copy-code").forEach((el) => { el.textContent = ConnectFormatter.labels.copy; });
+    chat.querySelectorAll(".tool-output-artifact").forEach(renderArtifactCopyButton);
+    updateHiddenSummary();
+    updateContextGauge();
   }
 
   function setSending(value) {
@@ -764,7 +769,7 @@
       const ok = window.confirm(t("confirm.overwriteInput"));
       if (!ok) return;
     }
-    input.value = nextText;
+    input.focus(); input.select(); if (!document.execCommand("insertText", false, nextText)) input.value = nextText; // Ctrl+Z 로 쓰던 글이 돌아온다
     autosize();
     input.focus();
   });
@@ -816,6 +821,36 @@
     return el;
   }
 
+  // 첨부 줄 — 보낼 때와 다시 열었을 때 같은 모양이다(📎 이름).
+  function attachmentLine(text, names) {
+    if (!names.length) return text;
+    return `${text ? `${text}\n` : ""}📎 ${names.join(", ")}`;
+  }
+
+  /*
+   * 저장된 지시에는 첨부가 모델에게 간 모양(파일 원문 · 저장 경로)으로 남는다. 화면은 보낼 때처럼 이름만 보인다 —
+   * 모델의 대화는 바꾸지 않는다 (49차 BUG-081). 모양은 엔진 `ui-attach` 가 만든다. 끝까지 첨부로 읽히지 않으면
+   * 사용자가 친 글이므로 그대로 둔다.
+   */
+  function restoredPromptText(content) {
+    const source = String(content ?? "");
+    const first = /(?:^|\n\n)### [^\r\n/\\]+ \([\w.+-]+\/[\w.+-]+\)\n\n```\n|(?<=^|\n)\[Attachment: [^\r\n]+\](?=\n|$)/.exec(source);
+    if (!first) return source;
+    // 첨부 원문 속의 코드 펜스 · 제목에서 끝나지 않는다 — 다음 첨부의 머리, 첨부 줄들, 글의 끝 앞에서만 끝난다.
+    const block = /\n*(?:### ([^\r\n/\\]+) \([\w.+-]+\/[\w.+-]+\)\n\n```\n[\s\S]*?\n```(?=\n\n### [^\r\n/\\]+ \([\w.+-]+\/[\w.+-]+\)\n\n```\n|(?:\n+\[Attachment: [^\r\n]+\])+(?=\n\n### |\s*$)|\s*$)|\[Attachment: ([^\r\n]+)\](?=\n|$))/y;
+    block.lastIndex = first.index;
+    const names = [];
+    let end = first.index;
+    for (let m = block.exec(source); m; m = block.exec(source)) {
+      names.push(m[1] || m[2].split(/[\\/]/).pop());
+      end = block.lastIndex;
+    }
+    if (!names.length || source.slice(end).trim()) return source;
+    // 글 없이 첨부만 보내면 화면이 대신 넣은 문장은 보이지 않는다.
+    const typed = source.slice(0, first.index).trim().replace(/^Please inspect these files( after the active task finishes)?\.$/, "");
+    return attachmentLine(typed, names);
+  }
+
   /**
    * 저장본에서 되살린 한 줄 (QA1029 VSCODE-BUG-009). 사람 · 모델의 말은 시각 없이, 도구 호출은 이름과 결말 한 줄로 — 실행 중의
    * 도구 카드(입력 · 출력)는 저장본에 화면 모양으로 남지 않으므로 지어내지 않는다.
@@ -838,7 +873,8 @@
       chat.appendChild(el);
       return;
     }
-    addMessage(item.text ?? item.content, item.role, true);
+    const text = item.text ?? item.content;
+    addMessage(item.role === "user" ? restoredPromptText(text) : text, item.role, true);
   }
 
   // Append a system notice describing a settings change in place — never wipes the chat.
@@ -949,6 +985,7 @@
     if (options.titleI18n) titleEl.setAttribute("data-i18n", options.titleI18n);
     // 상한이 응답 글과 활동 카드를 따로 센다 — className 은 상태 전환마다 통째로 바뀌므로 속성으로 둔다.
     entry._cardKind = options.kind || "task";
+    markAux(entry, entry._cardKind, options.status || "running");
     outputSequenceEl.appendChild(entry);
     currentTaskOutputEl = null;
     enforceCardCap();
@@ -1136,13 +1173,40 @@
     }
     const output = document.createElement(options.pre ? "pre" : "div");
     output.className = `${options.className || "task-output"} ${options.status || ""}`.trim();
+    markAux(output, options.kind || "task", options.status || "running", options.level);
     outputSequenceEl.appendChild(output);
+    if (output.classList.contains("tool-output")) addToolOutputFold(output);
     // 도구 출력은 앞부분만 DOM 에 넣는다 — 전문(최대 128KB)이 카드마다 레이아웃을 키웠다.
     if (output.classList.contains("tool-output")) setToolOutputText(output, content || "");
     else output.textContent = content || "";
     currentTaskOutputEl = output;
     scrollToBottom();
     return output;
+  }
+
+  /** "상태 메시지 표시" 를 끄면 가릴 줄에 표시를 남긴다 — 이미 그린 것에도 바로 듣게 가리기는 CSS 가 한다. */
+  function markAux(el, kind, status, level) {
+    if (!isEssentialOutput(kind, status, level)) el.setAttribute("data-aux", "");
+  }
+
+  /** "도구 원문 출력 표시" 를 껐을 때 끝난 도구의 원문을 여닫는 단추. 켜져 있거나 실행 중·실패면 CSS 가 감춘다. */
+  function addToolOutputFold(output) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "tool-output-fold";
+    const label = () => {
+      const open = Boolean(button.nextElementSibling && button.nextElementSibling.classList.contains("is-open"));
+      const key = open ? "output.hideFolded" : "output.showFolded";
+      button.setAttribute("data-i18n", key);
+      button.textContent = t(key);
+      button.setAttribute("aria-expanded", String(open));
+    };
+    button.addEventListener("click", () => {
+      button.nextElementSibling.classList.toggle("is-open");
+      label();
+    });
+    output.insertAdjacentElement("beforebegin", button);
+    label();
   }
 
   /*
@@ -1214,6 +1278,9 @@
       hideNonEssentialMessages: Boolean(value && value.hideNonEssentialMessages),
       showHiddenSummary: Boolean(value && value.showHiddenSummary)
     };
+    // 49차 BUG-051: 아래 두 설정은 저장만 되고 화면이 읽지 않았다. 빠진 값은 위와 같이 보이는 쪽이다.
+    document.body.classList.toggle("hide-status", Boolean(value) && value.showStatus === false);
+    document.body.classList.toggle("fold-tool-output", Boolean(value) && value.showToolOutput === false);
     updateHiddenSummary();
   }
 
@@ -1356,7 +1423,7 @@
       hiddenSummaryEl.className = "visibility-summary";
       outputSequenceEl.appendChild(hiddenSummaryEl);
     }
-    hiddenSummaryEl.textContent = `Hidden non-essential output: ${hiddenOutput.tasks} task(s), ${hiddenOutput.messages} message(s).`;
+    hiddenSummaryEl.textContent = ttFill("output.hiddenSummary", "Hidden non-essential output: {tasks} task(s), {messages} message(s).", hiddenOutput);
   }
 
   /*
@@ -1704,7 +1771,14 @@
   }
 
   function formatAssistantResponse(raw) {
-    return insertSentenceLineBreaks(stripReasoningTags(maybeUnwrapJsonString(raw || "")));
+    return replaceGoalMarker(insertSentenceLineBreaks(stripReasoningTags(maybeUnwrapJsonString(raw || ""))));
+  }
+
+  // 49차 BUG-085: /goal 의 완료 표식은 엔진이 읽는 내부 글자다. 그 줄 전체이거나 답의 맨 끝이면 화면 언어로 보인다(코드 블록 안은 그대로).
+  function replaceGoalMarker(value) {
+    return value.split(/(```[\s\S]*?(?:```|$))/).map((part, i) => (i % 2 ? part
+      : part.replace(/^[ \t]*\**GOAL_COMPLETE\**[.!]?[ \t]*$|\**GOAL_COMPLETE\**[.!]?(?=\s*(?![\s\S]))/gm,
+        () => tt("goal.completeMarker", "(goal complete)")))).join("");
   }
 
   function maybeUnwrapJsonString(value) {
@@ -1961,6 +2035,7 @@
         ensureOutputSequence();
         el = document.createElement("div");
         el.className = "task-entry running";
+        el.setAttribute("data-aux", "");
         el.innerHTML = `<span class="task-entry-label" data-i18n="label.task">${t("label.task")}</span><span class="task-entry-title"></span>`;
         outputSequenceEl.appendChild(el);
         updateKeyEls.set(event.updateKey, el);
@@ -1990,7 +2065,9 @@
       meta
     });
     if (entry && event.detail) {
-      appendTaskOutput(`${outPrefix()}${event.detail}`, { status: event.status || "running", kind: "progress" });
+      const output = appendTaskOutput(`${outPrefix()}${event.detail}`, { status: event.status || "running", kind: "progress" });
+      // 끝난 진행에 내용이 실린 것은 명령의 결과(답)다 — "상태 메시지 표시" 를 꺼도 보인다 (49차 BUG-051).
+      if (event.status && event.status !== "running") for (const el of [entry, output]) el?.removeAttribute("data-aux");
     }
     if (entry && event.continuationPrompt && event.status !== "completed" && event.status !== "running") {
       appendContinueAction(event);
@@ -2021,6 +2098,7 @@
       action.querySelector(".continue-button").disabled = true;
       action.querySelector(".continue-button").textContent = tt("continue.queued", "Queued");
     });
+    action._continuation = event.continuationPrompt;
     continueShownByTask.set(taskId, action);
     outputSequenceEl.appendChild(action);
     scrollToBottom();
@@ -2035,7 +2113,8 @@
         "The previous run stopped at the iteration limit. Resume from your last progress summary: do not re-explore or redo finished work, start with the remaining steps, and write a short summary again if you must stop."
       );
     }
-    return "Continue from the previous incomplete run.";
+    // 이 글은 대화에 사용자 지시로 남으므로 화면 언어를 따른다 (49차 BUG-085).
+    return tt("continue.promptIncomplete", "Continue from the previous incomplete run.");
   }
 
   function continuationReason(stopReason) {
@@ -2050,11 +2129,14 @@
       // 엔진의 일반 오류 종료 — 원문 "Stop reason: error" 대신 위의 오류 카드를 보라고 알린다 (48차 BUG-008).
       case "error":
         return tt("continue.error", "Stopped by an error. See the message above, then continue.");
+      case "empty-response":
+        return tt("continue.emptyResponse", "The model returned an empty answer. Press Continue to ask again.");
       case "tool_error":
         return tt("continue.toolError", "Task failed: tool execution error. Continue after reviewing the tool output.");
       case "permission_denied":
         return tt("continue.permissionDenied", "Task failed: permission denied. Continue only if you want to approve or change the required action.");
       case "context_blocked":
+      case "context-blocked": // 엔진은 `context-blocked` 로 보낸다 (49차 BUG-085).
         return tt("continue.contextBlocked", "Task failed: context window blocked. Continue after narrowing or compacting the task context.");
       // Plan 167 F-03: 송신 전 예산 게이트가 보내지 않았다 — 그대로 이어 가면 같은 판정이다. 다음 행동은 런타임 i18n 문장이 말한다.
       case "context_budget_exceeded":
@@ -2063,8 +2145,27 @@
         return tt("continue.incompleteTextOnly", "Task incomplete: the model returned text without required tool calls. Continue from saved context.");
       case "incomplete":
         return tt("continue.incomplete", "Task did not reach a final answer. Continue to resume from the saved state.");
+      case "budget-exceeded":
+        return tt("continue.budgetExceeded", "Paused: the token budget set for /goal is used up. Press Continue to go on.");
+      case "stagnated":
+        return tt("continue.stagnated", "Stopped: /goal kept getting the same answer. Ask again with a more specific instruction.");
+      case "sub-agent-failed":
+        return tt("continue.subAgentFailed", "Stopped: a sub-agent could not finish its task. Check the messages above, then continue.");
+      case "tool-loop":
+        return tt("continue.toolLoop", "Stopped: the model kept repeating the same tool call. Rephrase the request or press Continue.");
+      case "workflow-failed":
+        return tt("continue.workflowFailed", "Stopped: a workflow step failed. Check the messages above, then continue.");
+      case "plan-not-executed":
+        return tt("continue.planNotExecuted", "The plan was not carried out: the model used no tools. Press Continue or make the request more specific.");
+      case "unknown-command":
+        return tt("continue.unknownCommand", "Unknown command, so nothing ran. Type /help to see the commands.");
+      case "command-failed":
+        return tt("continue.commandFailed", "The command could not run. Check the message above and enter it again.");
+      case "aborted":
+        return tt("continue.aborted", "You stopped the run.");
+      // 모르는 사유라도 내부 이름("Stop reason: x")은 보이지 않는다 (49차 BUG-085).
       default:
-        return stopReason ? ttFill("continue.stopReason", "Stop reason: {reason}", { reason: stopReason }) : tt("continue.stoppedEarly", "Task stopped before a final answer.");
+        return tt("continue.stoppedEarly", "Task stopped before a final answer.");
     }
   }
 
@@ -2094,7 +2195,7 @@
       const windowNote = contextWindowState === "unknown"
         ? t(contextProfileEngine === "openai-compat" ? "label.contextWindowUnknownProbe" : "label.contextWindowUnknown")
         : CONTEXT_WINDOW_SOURCES.includes(contextWindowSource) ? t(`label.contextWindowSource.${contextWindowSource}`) : "";
-      gauge.title = `Context: ${fmtTokens(contextUsedTokens)} / ${fmtTokens(max)} (${pct}%)${windowNote ? ` · ${windowNote}` : ""} — click to /compact`;
+      gauge.title = ttFill("label.contextGaugeTitle", "Context: {used} — click to /compact", { used: `${fmtTokens(contextUsedTokens)} / ${fmtTokens(max)} (${pct}%)${windowNote ? ` · ${windowNote}` : ""}` });
     }
   }
 
@@ -2267,7 +2368,7 @@
     field.select();
   }
 
-  function renderSessionList(sessions) {
+  function renderSessionList(sessions, notice) {
     if (!sessionModalEl) return;
     const list = sessionModalEl.querySelector(".session-history-list");
     if (!list) return;
@@ -2284,7 +2385,7 @@
     if (!sessions.length) {
       const empty = document.createElement("div");
       empty.className = "session-history-empty";
-      empty.textContent = t("sessions.empty");
+      empty.textContent = notice || t("sessions.empty");
       list.appendChild(empty);
       return;
     }
@@ -3515,7 +3616,9 @@
 
   function withStoredLine(text, result) {
     const stored = storedArtifactOf(result);
-    return stored ? `${text}\n\nFull output stored: ${formatStoredBytes(stored.bytes)} (${stored.artifactId})` : text;
+    if (!stored) return text;
+    const line = ttFill("output.stored", "Full output stored: {size} ({id})", { size: formatStoredBytes(stored.bytes), id: stored.artifactId });
+    return `${text}\n\n${line}`;
   }
 
   /** 보관된 원본의 ID 복사 버튼 — 출력 상자 바로 아래("전체 보기" 손잡이와 같은 자리 규칙). 없으면 지운다. */
@@ -3540,9 +3643,13 @@
       el._artifactButton = button;
     }
     el._artifactButton._artifactId = stored.artifactId;
-    el._artifactButton.textContent = `Copy ${stored.artifactId}`;
+    renderArtifactCopyButton(el._artifactButton);
     const anchor = el._moreButton && el._moreButton.isConnected ? el._moreButton : el;
     if (el.isConnected && anchor.nextElementSibling !== el._artifactButton) anchor.insertAdjacentElement("afterend", el._artifactButton);
+  }
+
+  function renderArtifactCopyButton(button) {
+    button.textContent = ttFill("output.copyStoredId", "Copy {id}", { id: button._artifactId });
   }
 
   function isShellTool(name) {
@@ -3965,10 +4072,20 @@
       return;
     }
     const mode = promptMode(event);
+    // 쉬는 중의 `/new` 는 "새 채팅" 단추와 같다 — 엔진에 지시로 보내면 대화만 바뀌고 앞 대화의 카드는 화면에 남는다.
+    if (!sending && !runInFlight && !pendingFiles.length && /^\/new$/i.test(text)) {
+      input.value = "";
+      autosize();
+      contextUsedTokens = 0;
+      updateContextGauge();
+      ConnectMessaging.post("newChat");
+      return;
+    }
     // 실행 중의 중지 낱말(`/cancel` 등)은 일감이 아니라 중지 명령이다 — 말풍선도 "전달했습니다" 줄도 남기지 않고, 정지 안내는 호스트가 낸다 (4차 QA Q4-18).
     const stopWord = sending && !pendingFiles.length && STOP_WORD_PATTERN.test(text);
-    if (!stopWord) preserveAssistantOutputBeforeUserMessage();
-    const displayText = text + (pendingFiles.length ? `\nFiles: ${pendingFiles.map((file) => file.name).join(", ")}` : "");
+    // 도는 실행의 답 상자는 닫지 않는다 — 닫으면 뒤에 오는 `finalAnswer` 가 같은 답을 새 상자에 한 번 더 그렸다 (49차 BUG-034).
+    if (!sending && !runInFlight) preserveAssistantOutputBeforeUserMessage();
+    const displayText = attachmentLine(text, pendingFiles.map((file) => file.name));
     // 실행 중의 "지금 반영" 은 도는 실행에 들어가는 말이다 — 맨 아래 말풍선으로 두면 이후 출력이 전부 그 위에 쌓인다. 그 자리에 한 줄로 남긴다.
     const steering = sending && mode === "inject" && !stopWord;
     const bubble = steering || stopWord ? null : addMessage(displayText, "user");
@@ -4064,6 +4181,16 @@
     queuedBubbles = [];
   }
 
+  /** 실행되지 못하고 돌아온 "이어서 진행" 의 단추를 다시 누를 수 있게 한다 — 두면 영영 "대기 중" 이다. */
+  function releaseReturnedContinue(restoreText) {
+    for (const action of continueShownByTask.values()) {
+      const button = action._continuation && String(restoreText).includes(action._continuation) && action.querySelector(".continue-button");
+      if (!button || !button.disabled) continue;
+      button.disabled = false;
+      button.textContent = tt("continue.button", "Continue");
+    }
+  }
+
   /**
    * 입력칸으로 되돌아온 지시의 말풍선을 거둔다(그 아래에 미리 연 빈 묶음도). 그 뒤에 친 지시(되돌리지 않고 실행한다)는 남긴다.
    *
@@ -4151,6 +4278,38 @@
     lastRunStreamEl = null;
   }
 
+  /**
+   * 보냈지만 아직 시작하지 않은 지시의 말풍선과 그 아래 빈 묶음. 새 대화 · 불러오기의 다시 그리기는 늦게 올 수 있어,
+   * 그 사이 보낸 지시를 지우면 질문이 화면에서 사라진다(49차 BUG-035).
+   */
+  function unsentBubbles() {
+    if (!sending) return [];
+    const kept = [];
+    for (const bubble of queuedBubbles) {
+      if (!bubble.isConnected || bubble._settled || bubble.classList.contains("msg-not-run")) continue;
+      const next = bubble.nextElementSibling;
+      const opened = next && next._ownerBubble === bubble ? next : null;
+      if (opened && opened.querySelector(".output-sequence").childElementCount) continue;
+      kept.push({ bubble, opened });
+    }
+    return kept;
+  }
+
+  /** 다시 그린 대화 아래에 `unsentBubbles` 를 되붙인다 — `streamStart.promptIds` 가 찾을 수 있게 기억에도 넣는다. */
+  function restoreUnsentBubbles(kept) {
+    if (!kept.length) return;
+    if (document.body.classList.contains("is-empty")) {
+      document.body.classList.remove("is-empty");
+      chat.innerHTML = "";
+    }
+    for (const { bubble, opened } of kept) {
+      chat.appendChild(bubble);
+      if (opened) chat.appendChild(opened);
+      queuedBubbles.push(bubble);
+    }
+    scrollToBottomForUser();
+  }
+
   /** 이 id 의 말풍선 — 대화에 없으면(지웠거나 다시 그렸다) null. */
   function bubbleForPrompt(promptId) {
     for (const el of chat.querySelectorAll(".msg-user")) if (el._promptId === promptId) return el;
@@ -4172,6 +4331,7 @@
       }
       queuedBubbles = queuedBubbles.filter((bubble) => bubble.isConnected && !owners.includes(bubble));
       const target = owners[owners.length - 1];
+      moveAheadOfWaiting(owners, target);
       // 한 실행으로 묶인 앞 지시들이 보낼 때 열어 둔 빈 묶음은 쓰이지 않는다 — 답은 마지막 말풍선 아래 하나에 그린다.
       for (const bubble of owners) {
         const opened = bubble.nextElementSibling;
@@ -4199,6 +4359,21 @@
       return;
     }
     if (!streamEl || userBubbleAfterStream()) startStream({ forceNew: true });
+  }
+
+  /**
+   * 화면의 순서를 실행 순서에 맞춘다. "바로 실행" 은 뒤에 기다리던 지시를 앞당기므로, 그 말풍선(과 미리 연 묶음)을
+   * 아직 기다리는 앞 지시들 위로 옮긴다 (49차 BUG-078).
+   */
+  function moveAheadOfWaiting(owners, target) {
+    const waiting = queuedBubbles.find((bubble) => bubble.isConnected && bubble.classList.contains("msg-queued")
+      && bubble.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING);
+    if (!waiting) return;
+    for (const bubble of owners) {
+      const opened = bubble.nextElementSibling;
+      chat.insertBefore(bubble, waiting);
+      if (opened && opened._ownerBubble === bubble) chat.insertBefore(opened, waiting);
+    }
   }
 
   /** 지금의 답 묶음 뒤에 사용자 말풍선이 있나 — 있으면 다음 실행의 출력은 그 아래 새 묶음으로 가야 한다. */
@@ -4236,7 +4411,7 @@
           data: value.includes(",") ? value.split(",")[1] : value
         });
       };
-      reader.onerror = () => reject(new Error(`Failed to read file: ${file.name}`));
+      reader.onerror = () => reject(new Error(ttFill("input.readFailed", "Failed to read file: {name}", { name: file.name })));
       reader.readAsDataURL(file);
     });
   }
@@ -4505,6 +4680,20 @@
       syncVimUi();
     }
   });
+  /*
+   * 더블클릭의 둘째 클릭은 버린다 (49차 BUG-079). 중지 단추는 누르면 사라져 그 자리에 온 첨부 단추가 둘째 클릭을 받아
+   * 파일 선택 창이 열렸고, 내보내기는 저장 창이 둘 떴다.
+   */
+  let singleShotClicked = false;
+  document.addEventListener("click", (event) => {
+    if (event.detail > 1 && singleShotClicked) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    const button = event.target && event.target.closest ? event.target.closest("button") : null;
+    singleShotClicked = Boolean(button && (button.id === "stopButton" || button.id === "exportButton"));
+  }, true);
   sendButton.addEventListener("click", send);
   stopButton.addEventListener("click", () => {
     ConnectMessaging.post("stopGeneration");
@@ -4513,7 +4702,7 @@
   });
   vimButton.addEventListener("click", () => {
     if (!optionalUi.vimModeEnabled) {
-      appendInputWarning("VIM input mode is disabled.");
+      appendInputWarning(tt("input.vimDisabled", "VIM input mode is disabled."));
       return;
     }
     vimMode = !vimMode;
@@ -4524,12 +4713,12 @@
   });
   voiceButton.addEventListener("click", () => {
     if (!optionalUi.voiceEnabled) {
-      appendInputWarning("Voice input is disabled.");
+      appendInputWarning(tt("input.voiceDisabled", "Voice input is disabled."));
       return;
     }
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Recognition) {
-      appendInputWarning("Voice input is not available in this VS Code webview runtime.");
+      appendInputWarning(tt("input.voiceUnavailable", "Voice input is not available in this window."));
       return;
     }
     if (!voiceRecognition) {
@@ -4551,7 +4740,7 @@
       voiceRecognition.start();
     } catch (_error) {
       voiceButton.classList.remove("is-active");
-      appendInputWarning("Voice input could not start in this webview.");
+      appendInputWarning(tt("input.voiceStartFailed", "Voice input could not start in this window."));
     }
   });
   // plan/41 Q-47: 파일 하나가 읽히지 않아도 나머지 첨부는 살리고, 못 읽은 파일만 알린다
@@ -4563,7 +4752,7 @@
       if (result.status === "fulfilled" && result.value) {
         loaded.push(result.value);
       } else {
-        appendInputWarning(`Could not read attachment: ${(files[index] && files[index].name) || "(unnamed)"}`);
+        appendInputWarning(ttFill("input.attachFailed", "Could not read attachment: {name}", { name: (files[index] && files[index].name) || "(unnamed)" }));
       }
     });
     return loaded;
@@ -4631,8 +4820,8 @@
     }
     const code = button.parentElement.querySelector("code");
     navigator.clipboard.writeText(code ? code.innerText : "").then(() => {
-      button.textContent = "OK";
-      setTimeout(() => { button.textContent = "Copy"; }, 1000);
+      button.textContent = tt("code.copied", "Copied");
+      setTimeout(() => { button.textContent = ConnectFormatter.labels.copy; }, 1000);
     });
   });
 
@@ -4665,7 +4854,8 @@
       case "optionalUi":
         configureOptionalUi(msg.value);
         break;
-      case "restoreMessages":
+      case "restoreMessages": {
+        const unsent = unsentBubbles();
         resetOutputSequence();
         resetAssistantPanel();
         resetCardCounters();
@@ -4685,8 +4875,12 @@
           updateContextGauge();
         }
         scrollToBottomForUser(); // 대화를 새로 그렸다 — 자동 스크롤이 꺼져 있어도 끝에서 시작한다.
+        if (msg.notice) appendHostNotice(msg.notice);
+        restoreUnsentBubbles(unsent);
         break;
-      case "clearChat":
+      }
+      case "clearChat": {
+        const unsent = unsentBubbles();
         resetOutputSequence();
         resetAssistantPanel();
         resetCardCounters();
@@ -4694,7 +4888,9 @@
         document.body.classList.add("is-empty");
         chat.innerHTML = welcomeHtml();
         setAutoScrollPaused(false);
+        restoreUnsentBubbles(unsent);
         break;
+      }
       case "sessionTitle":
         renderChatTitle(msg.title);
         break;
@@ -4702,6 +4898,9 @@
         // 이름 바꾸기 실패는 대화의 오류가 아니다 — 실행 중인 답을 끊거나 대화에 오류 카드를 남기지 않고 선택기 안에 알린다(재검토 M-B).
         releasePendingRename();
         if (!showSessionNotice(msg.message || t("sessions.renameFailed"))) appendHostNotice(msg.message || t("sessions.renameFailed"), true);
+        break;
+      case "sessionNotice":
+        if (!showSessionNotice(msg.message)) appendHostNotice(msg.message, true);
         break;
       case "sessionList":
         sessionRenameSupported = msg.renameSupported === true;
@@ -4711,12 +4910,19 @@
           const active = Array.isArray(msg.sessions) ? msg.sessions.find((item) => item && item.active) : null;
           if (active) renderChatTitle(active.title);
         }
-        renderSessionList(Array.isArray(msg.sessions) ? msg.sessions : []);
+        renderSessionList(Array.isArray(msg.sessions) ? msg.sessions : [], msg.notice);
         break;
       case "focusInput":
+        // 대기하던 지시가 돌아올 때는 첨부도 함께 온다 — 지금 붙여 둔 것 앞에, 대기한 순서대로 놓는다 (49차 BUG-033).
+        if (Array.isArray(msg.restoreFiles) && msg.restoreFiles.length) {
+          pendingFiles = [...msg.restoreFiles, ...pendingFiles];
+          renderAttachments();
+          if (!msg.restoreText && !msg.notice) break;
+        }
         // 보내지 못한 글을 입력칸으로 되돌린다 — 그 사이 친 글이 있으면 그 앞에 놓는다. 사용자가 부른 것이 아니라 포커스는 옮기지 않는다 (2026-11-04 QA BUG-013 · BUG-017).
         if (msg.restoreText) {
           dropReturnedBubbles(msg.restoreText, msg.restoredPromptIds);
+          releaseReturnedContinue(msg.restoreText);
           input.value = input.value.trim() ? `${msg.restoreText}\n\n${input.value}` : msg.restoreText;
           autosize();
           if (msg.notice) appendHostNotice(msg.notice, msg.transient);
@@ -4804,7 +5010,7 @@
       case "configNotice":
         renderConfigNotice(msg.changes || []);
         break;
-      case "sessionRestored":
+      case "sessionRestored": {
         /*
          * chat 을 비우는 다른 두 자리(restoreMessages · clearChat)처럼 실행 상태도 비운다 (검토 L-5). 비우지 않으면
          * `streamEl` 이 떨어진 article 을 가리킨 채 남아, 다음 `streamStart` 가 새 article 을 만들지 않고 그 답이
@@ -4814,6 +5020,7 @@
         if (msg.rewind && applySessionRewind(msg.rewind)) break;
         // 다른 대화로 바뀌었다 — 그 대화의 이름(빈 글이면 앱 이름). `title` 필드가 없는 옛 호스트면 머리글을 그대로 둔다(재검토 L-k).
         if (msg.title !== undefined) renderChatTitle(msg.title);
+        const unsent = unsentBubbles();
         resetOutputSequence();
         resetAssistantPanel();
         resetCardCounters();
@@ -4833,7 +5040,9 @@
           updateContextGauge();
         }
         scrollToBottomForUser();
+        restoreUnsentBubbles(unsent);
         break;
+      }
       case "runtimeEvent":
         renderLegacyRuntimeEvent(msg.event);
         break;
@@ -5087,6 +5296,7 @@
             ensureOutputSequence();
             el = document.createElement("div");
             el.className = "task-entry running";
+            el.setAttribute("data-aux", "");
             el.innerHTML = `<span class="task-entry-label" data-i18n="label.task">${t("label.task")}</span><span class="task-entry-title"></span>`;
             outputSequenceEl.appendChild(el);
             updateKeyEls.set(event.updateKey, el);

@@ -83,7 +83,7 @@
       ".connect-enh-desktop-chip.is-active{display:inline-flex}" +
       ".connect-enh-compact{position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;gap:12px;font-size:12px;font-weight:600;color:#7c2d12;background:#fed7aa}" +
       ".cc-desktop-dryrun{margin:6px 10px;padding:8px 12px;border:1px dashed #60a5fa;border-radius:8px}" +
-      ".cc-desktop-dryrun-badge{font-size:12px;font-weight:700;color:#2563eb;margin-bottom:4px}" +
+      ".cc-desktop-dryrun-badge{font-size:12px;font-weight:700;color:#7db8fc;margin-bottom:4px}body.vscode-light .cc-desktop-dryrun-badge{color:#1d4ed8}" +
       ".cc-desktop-dryrun-note{font-size:12px;opacity:.85;margin-top:4px}" +
       ".connect-enh-emergency{margin:6px 10px;padding:8px 12px;border-radius:8px;font-size:12px;font-weight:600;color:#fff;background:#b91c1c;cursor:pointer}" +
       ".cc-desktop-card{margin:8px 0;padding:8px 10px;border:1px solid var(--vscode-focusBorder,#fb923c);border-radius:6px}" +
@@ -188,8 +188,9 @@
       ".connect-mt-editor-wrap{display:flex;flex:1 1 auto;min-height:0;overflow:hidden;border:1px solid var(--line);border-radius:6px;background:var(--surface-sunken,#0d1015)}" +
       /* 아래 여백: 편집 칸의 가로 스크롤 막대만큼 더 굴러야 맨 아래에서도 줄 번호가 맞는다. */
       ".connect-mt-gutter{width:46px;flex:0 0 46px;padding:10px 6px 40px 4px;text-align:right;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;color:var(--muted);user-select:none;overflow:hidden;border-right:1px solid var(--line);background:rgba(128,128,128,.05);white-space:pre}" +
-      /* 공용 main.css 의 `textarea{max-height:150px}` 는 채팅 입력칸용이다 — 창을 채우는 편집 칸은 푼다. */
-      ".connect-mt-textarea{flex:1 1 auto;min-width:0;min-height:0;max-height:none;border:none!important;border-radius:0!important;outline:none;resize:none;padding:10px 12px;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;background:transparent;color:var(--text);tab-size:2;white-space:pre;overflow:auto}" +
+      /* 공용 main.css 의 `textarea{max-height:150px}` 는 채팅 입력칸용이다 — 창을 채우는 편집 칸은 푼다.
+         contain:strict 는 긴 파일에서 입력할 때 바깥 배치를 다시 하지 않게 한다. */
+      ".connect-mt-textarea{flex:1 1 auto;min-width:0;min-height:0;max-height:none;border:none!important;border-radius:0!important;outline:none;resize:none;padding:10px 12px;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;background:transparent;color:var(--text);tab-size:2;white-space:pre;overflow:auto;contain:strict}" +
       ".connect-mt-highlight{flex:1 1 auto;min-width:0;min-height:0;margin:0;padding:10px 12px;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;overflow:auto;color:var(--text);white-space:pre;display:none}" +
       ".connect-mt-hl-kw{color:#c084fc;font-weight:600}.connect-mt-hl-str{color:#86efac}.connect-mt-hl-com{color:#6b7280;font-style:italic}.connect-mt-hl-num{color:#fbbf24}" +
       "body.vscode-light .connect-mt-hl-kw{color:#7c3aed}body.vscode-light .connect-mt-hl-str{color:#15803d}body.vscode-light .connect-mt-hl-com{color:#64748b}body.vscode-light .connect-mt-hl-num{color:#b45309}" +
@@ -235,12 +236,18 @@
       ".connect-kpi-val{font-size:18px;font-weight:800;color:var(--accent-fg,#28b6a6)}" +
       ".connect-kpi-lbl{font-size:11px;color:var(--muted)}" +
       /* Second Brain 분할 뷰 */
-      ".connect-brain-split{display:grid;grid-template-columns:240px 1fr;gap:10px;min-height:360px;max-height:56vh}" +
-      "@media (max-width:680px){.connect-brain-split{grid-template-columns:1fr}}" +
+      /* 낮은 창에서는 목록 · 편집 칸이 줄어든다 — "노트 저장" 이 창 밖으로 밀리지 않게 (49차 BUG-091). */
+      ".connect-brain-split{display:grid;grid-template-columns:240px 1fr;grid-template-rows:minmax(0,1fr);gap:10px;flex:1 1 auto;min-height:150px;max-height:56vh}" +
+      "@media (max-width:680px){.connect-brain-split{grid-template-columns:1fr;grid-template-rows:minmax(50px,1fr) minmax(0,3fr);min-height:220px}}" +
       ".connect-brain-list{border:1px solid var(--line);border-radius:6px;overflow-y:auto;padding:6px;display:flex;flex-direction:column;gap:4px;background:var(--surface-sunken,#0d1015)}" +
       ".connect-brain-item{padding:7px 8px;border-radius:5px;border:1px solid transparent;background:transparent;color:var(--text);text-align:left;cursor:pointer;font:inherit;font-size:12px}" +
       ".connect-brain-item:hover,.connect-brain-item.is-active{background:rgba(40,182,166,.14);border-color:var(--accent)}" +
       /* BUG-011: 라이트 테마(body.vscode-light) 오버라이드 */
+      /* 밝은 바탕의 글 대비 4.5:1 이상 (49차 BUG-107) */
+      "body.vscode-light .connect-enh-more-item:hover,body.vscode-light .connect-enh-pchip:hover{color:#0f5e56}" +
+      "body.vscode-light .connect-dt-git-badge.is-m{color:#7c4f00}body.vscode-light .connect-dt-git-badge.is-a{color:#04603f}" +
+      "body.vscode-light .connect-dt-git-badge.is-d{color:#a50011}body.vscode-light .connect-dt-git-badge.is-u{color:#075985}" +
+      "body.vscode-light .connect-enh-sess-btn.is-del:hover,body.vscode-light .connect-mt-tab-x:hover{color:#a50011}" +
       "body.vscode-light .connect-enh-ac{background:var(--panel,#ffffff);box-shadow:0 10px 28px rgba(15,23,42,.18)}" +
       "body.vscode-light .connect-cmd-box{background:var(--panel,#ffffff);box-shadow:0 16px 40px rgba(15,23,42,.22)}" +
       "body.vscode-light .connect-mt-tabs,body.vscode-light .connect-mt-editor-wrap,body.vscode-light .connect-term-drawer,body.vscode-light .connect-brain-list{background:var(--surface-sunken,#f8fafc)}" +
@@ -255,7 +262,7 @@
       ".connect-pq-btn.is-cancel{border-color:rgba(248,113,113,.45);color:#f87171}" +
       ".connect-pq-btn.is-cancel:hover{background:rgba(248,113,113,.16)}" +
       "body.vscode-light .connect-pq-btn.is-run{color:#0f766e}" +
-      "body.vscode-light .connect-pq-btn.is-cancel{color:#dc2626}" +
+      "body.vscode-light .connect-pq-btn.is-cancel{color:#a50011}" +
       "#chat{padding-bottom:16px}" +
       ".connect-pq-bar{display:none;flex-direction:column;gap:5px;margin:6px 10px 6px;padding:7px 10px;border-radius:8px;border:1px solid rgba(40,182,166,.4);background:var(--panel-2,#161c26);color:var(--text);font-size:12px;flex:0 0 auto;position:relative;z-index:5}" +
       ".connect-pq-bar.is-show{display:flex}" +
@@ -295,13 +302,23 @@
       // 첫 조회가 끝나기 전에는 "없음" 이 아니라 확인 중이다 (BUG-609).
       var label = c.ok !== true && c.ok !== false
         ? (ko ? "(모델 확인 중…)" : "(Checking models…)")
-        : (ko ? "(모델 없음 — 서버 설정 필요)" : "(No models — configure server)");
+        : c.ok === false
+          ? (ko ? "(서버에 연결되지 않음)" : "(Server not reachable)")
+          : (ko ? "(모델 없음 — 서버 설정 필요)" : "(No models — configure server)");
       if (msel.options.length === 1 && msel.options[0].disabled && msel.options[0].textContent === label) {
         return;
       }
       msel.innerHTML = "";
       msel.appendChild(el("option", { value: "", disabled: "disabled", selected: "selected" }, label));
     }
+  }
+
+  /* 서버 목록에 없는 모델 이름도 쓰는 그대로 보인다 — 없으면 선택 칸이 첫 모델로 바뀐 것처럼 보인다(49차 BUG-045). */
+  function keepUnlistedModel(listed, selected) {
+    var msel = document.getElementById("modelSelect");
+    if (!msel || !selected || !Array.isArray(listed) || !listed.length || listed.indexOf(selected) >= 0) return;
+    msel.appendChild(el("option", { value: selected }, selected + (ko ? " (서버 목록에 없는 모델입니다)" : " (not in the server's list)")));
+    msel.value = selected;
   }
 
   /* P3-1: 공용 webview 자산(RUST/webview)을 수정하지 않고 Desktop 오버레이에서 'R' 다시 생성 버튼을 개선한다. */
@@ -362,7 +379,9 @@
     var errText = c.error ? String(c.error) : "";
     var isAuthErr = Boolean(errText && (/401|403|unauthorized|forbidden|인증/i).test(errText));
     var titleText = configError
-      ? (ko ? "⚠ 설정 파일에 읽을 수 없는 값이 있습니다" : "⚠ A setting in the config file cannot be read")
+      ? !c.configPath
+        ? (ko ? "⚠ 환경 변수(.env 포함)에 적은 모드를 쓸 수 없습니다" : "⚠ The mode set in an environment variable (or .env) cannot be used")
+        : (ko ? "⚠ 설정 파일에 읽을 수 없는 값이 있습니다" : "⚠ A setting in the config file cannot be read")
       : noModels
         ? (ko ? "⚠ 연결된 서버에 로드된 모델이 없습니다" : "⚠ No models loaded on server")
         : (isAuthErr
@@ -380,7 +399,9 @@
     var configPathPart = (c.configPath && configError.indexOf(String(c.configPath)) < 0) ? (" · " + c.configPath) : "";
     var detail = configError
       ? configError + configPathPart + " — " +
-        (ko ? "설정 편집에서 값을 고치거나 파일을 직접 수정하세요." : "Fix the value in Edit Settings or edit the file.")
+        (!c.configPath
+          ? (ko ? "환경 변수나 .env 를 고치거나, 설정 편집에서 모드를 골라 저장하세요." : "Correct the variable or .env, or choose the mode in Edit Settings and save.")
+          : (ko ? "설정 편집에서 값을 고치거나 파일을 직접 수정하세요." : "Fix the value in Edit Settings or edit the file."))
       : basePrefix + errDetail + guide;
     msgBox.appendChild(el("span", {}, detail));
 
@@ -647,12 +668,21 @@
     [histBtn, trustBtn, brainBtn, cmdBtn].forEach(function (item) { moreMenu.appendChild(item); });
     moreBtn.addEventListener("click", function (ev) {
       ev.stopPropagation();
-      var open = moreMenu.classList.toggle("is-open");
-      if (open) {
-        var rect = moreBtn.getBoundingClientRect();
-        moreMenu.style.top = (rect.bottom + 4) + "px";
-        moreMenu.style.right = Math.max(8, window.innerWidth - rect.right) + "px";
-      }
+      if (moreMenu.classList.toggle("is-open")) placeMoreMenu();
+    });
+    // 단추 아래에 오른쪽을 맞추되 화면 밖으로 나가지 않게 당긴다 (49차 BUG-064).
+    function placeMoreMenu() {
+      var rect = moreBtn.getBoundingClientRect();
+      var width = moreMenu.offsetWidth, height = moreMenu.offsetHeight;
+      moreMenu.style.right = "auto";
+      moreMenu.style.left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)) + "px";
+      moreMenu.style.top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - height - 8)) + "px";
+    }
+    window.addEventListener("resize", function () {
+      if (moreMenu.classList.contains("is-open")) placeMoreMenu();
+    });
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && moreMenu.classList.contains("is-open")) moreMenu.classList.remove("is-open");
     });
     document.addEventListener("click", function (ev) {
       if (moreMenu.classList.contains("is-open") && !moreWrap.contains(ev.target) && !moreMenu.contains(ev.target)) {
@@ -744,7 +774,10 @@
     if (!dot || !txt || !chip) return;
     var c = state.connection;
     dot.className = "connect-enh-dot";
-    if (c.ok === true && c.modelsCount > 0) {
+    if (c.ok === true && c.modelsCount > 0 && c.modelListed === false) {
+      dot.classList.add("is-warn");
+      txt.textContent = ko ? "목록에 없는 모델" : "Model not listed";
+    } else if (c.ok === true && c.modelsCount > 0) {
       dot.classList.add("is-ok");
       // 모델 이름은 옆의 모델 선택 상자가 이미 보인다 — 칩은 연결 상태만 (BUG-008). 이름은 툴팁에 둔다.
       txt.textContent = ko ? "연결됨" : "Connected";
@@ -762,6 +795,7 @@
       (c.baseUrl || "") +
       (c.overridden ? (ko ? " (환경 변수/.env 가 프로필 주소를 덮어씀)" : " (environment / .env overrides the profile)") : "") +
       (c.modelsCount ? (" · " + c.modelsCount + (ko ? "개 모델" : " models")) : "") +
+      (c.modelListed === false ? (ko ? " — 서버 목록에 없는 모델입니다. 위 모델 목록에서 고를 수 있습니다" : " — the server does not list this model; pick one in the model list above") : "") +
       (c.error ? (" — " + c.error) : "") +
       (ko ? " (클릭: 프로필 관리)" : " (Click: Profiles)");
   }
@@ -805,10 +839,9 @@
     "/ponytail": "최소 변경(Minimal-diff) 실행 및 검증",
     "/omc-agents": "OMC 에이전트 카탈로그 조회 (list | category | tier)",
     "/hooks": "훅 라이프사이클 및 작업 폴더 훅·MCP 승인 (pending | trust | untrust)",
-    "/ccg": "다중 어드바이저 합의 질의 (/ccg <목록> <질문>)",
     "/skill": "스킬 카탈로그 조회 및 생성 스킬 관리",
     "/undo": "직전 AI 파일 변경 되돌리기 (/undo [--skip | --force])",
-    "/redo": "되돌린 파일 변경 다시 적용",
+    "/redo": "되돌린 파일 변경 다시 적용 (/redo [--skip])",
     "/new": "현재 작업 폴더에서 새 대화 시작",
     "/rename": "현재 대화 이름 변경 (/rename <새 제목>)",
     "/storage": "공용 데이터 폴더 및 작업공간 저장소 상태 조회",
@@ -937,7 +970,8 @@
           acTokenStart = tokenStart;
           acItems = files.map(function (f) {
             var rel = f.relPath || f.name;
-            return { label: I.fileIconFor(f.name) + " " + rel, desc: I.fmtBytes(f.size), insertText: "`" + rel + "` " };
+            // `@` 를 남긴다 — 엔진이 사용자가 가리킨 파일로 알아야 민감 파일도 묻지 않고 읽는다 (49차 BUG-018).
+            return { label: I.fileIconFor(f.name) + " " + rel, desc: I.fmtBytes(f.size), insertText: "@`" + rel + "` " };
           });
           acIndex = 0;
           renderAcPopup(inp);
@@ -1096,20 +1130,29 @@
             return;
           }
         }
-        inp.value = chipPrompt;
-        inp.dispatchEvent(new Event("input", { bubbles: true }));
-        inp.focus();
+        putIntoChatInput(chipPrompt, true);
       });
       bar.appendChild(chip);
     });
     var editChip = el("button", {
       type: "button",
       class: "connect-enh-pchip",
-      style: "opacity:.75",
       title: ko ? "자주 쓰는 프롬프트 템플릿 편집" : "Edit Prompt Library"
     }, ko ? "⚙ 템플릿" : "⚙ Prompts");
     editChip.addEventListener("click", openPromptLibraryModal);
     bar.appendChild(editChip);
+  }
+
+  // 채팅 입력창의 글은 말없이 지우지 않는다 — 뒤에 이어 붙인다(replace 는 부른 쪽이 물은 뒤).
+  // 입력처럼 넣어야 Ctrl+Z 로 돌아온다 (49차 BUG-061).
+  function putIntoChatInput(text, replace) {
+    var inp = document.getElementById("input");
+    if (!inp) return;
+    var cur = inp.value;
+    var start = replace || !cur.trim() ? 0 : cur.length;
+    if (start) text = (cur.charAt(cur.length - 1) === "\n" ? "\n" : "\n\n") + text;
+    I.replaceRange(inp, start, cur.length, text);
+    inp.focus();
   }
 
   var promptDraft = null;
@@ -1159,11 +1202,12 @@
         if (editDirty()) {
           // 내장 템플릿은 영어 화면에서 고정 문구로 덮어 보이므로, 고치면 내 템플릿(새 id)이 된다.
           var id = /^builtin-/.test(it.id) ? "p-" + Date.now() : it.id;
-          sent = { from: it.id, id: id, title: title, prompt: prompt, wasTitle: editing.wasTitle, wasPrompt: editing.wasPrompt };
+          sent = { from: it.id, title: title, prompt: prompt, wasTitle: editing.wasTitle, wasPrompt: editing.wasPrompt, base: editing.base };
           it.id = id;
           it.title = title;
           it.prompt = prompt;
-          post({ type: "desktop:savePromptLibrary", items: items });
+          // 고친 하나만 보낸다 — 목록 전체를 보내면 다른 창에서 만든 템플릿이 사라진다 (49차 BUG-005).
+          post({ type: "desktop:savePromptLibrary", op: "update", from: sent.from, was: sent.base, item: it });
         }
         editing = null;
         redraw();
@@ -1171,20 +1215,24 @@
       return form;
     }
 
-    // 저장이 실패하면 호스트가 디스크의 목록을 다시 보낸다 — 낙관적으로 바꾼 화면을 그 목록으로 되돌린다.
+    // 호스트가 저장 뒤(다른 창의 것까지 합친 목록) · 저장 실패 · 창을 연 직후에 목록을 다시 보낸다 — 화면을 그 목록에 맞춘다.
     state.promptLibraryResync = function () {
       if (!listEl.isConnected) return;
       items = (state.promptLibrary || []).map(function (x) {
         return { id: x.id, title: x.title, prompt: x.prompt };
       });
-      if (sent && !items.some(function (x) { return x.id === sent.id && x.title === sent.title && x.prompt === sent.prompt; })) {
+      if (sent && !items.some(function (x) { return x.title === sent.title && x.prompt === sent.prompt; })) {
         if (items.some(function (x) { return x.id === sent.from; })) {
-          editing = { id: sent.from, title: sent.title, prompt: sent.prompt, wasTitle: sent.wasTitle, wasPrompt: sent.wasPrompt };
+          editing = { id: sent.from, title: sent.title, prompt: sent.prompt, wasTitle: sent.wasTitle, wasPrompt: sent.wasPrompt, base: sent.base };
         } else {
-          // 돌아온 목록에 그 항목이 없다(설정 파일 손상 등) — 친 글은 추가 칸에 남긴다.
+          // 돌아온 목록에 그 항목이 없다(다른 창에서 삭제 · 설정 파일 손상) — 친 글은 추가 칸에 남긴다.
           tIn.value = sent.title;
           pIn.value = sent.prompt;
         }
+      } else if (editDirty() && !items.some(function (x) { return x.id === editing.id; })) {
+        tIn.value = editing.title;
+        pIn.value = editing.prompt;
+        editing = null;
       }
       sent = null;
       redraw();
@@ -1208,27 +1256,23 @@
         var useBtn = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "입력창에 넣기" : "Use");
         useBtn.addEventListener("click", function () {
           if (promptDraft() && !window.confirm(ko ? "저장하지 않은 내용을 버리고 입력창에 넣을까요?" : "Discard your unsaved text and use this template?")) return;
-          var inp = document.getElementById("input");
-          if (inp) {
-            inp.value = shown.prompt;
-            inp.dispatchEvent(new Event("input", { bubbles: true }));
-            inp.focus();
-          }
           I.closeModal();
+          putIntoChatInput(shown.prompt);
         });
         var editBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "수정" : "Edit");
         editBtn.addEventListener("click", function () {
           if (editDirty() && !window.confirm(ko ? "고치던 템플릿을 저장하지 않고 다른 것을 고칠까요?" : "Discard your changes to the other template?")) return;
-          editing = { id: it.id, title: shown.title, prompt: shown.prompt, wasTitle: shown.title, wasPrompt: shown.prompt };
+          editing = { id: it.id, title: shown.title, prompt: shown.prompt, wasTitle: shown.title, wasPrompt: shown.prompt, base: { title: it.title, prompt: it.prompt } };
           redraw();
           var first = document.getElementById("connectPromptEditTitle");
           if (first) first.focus();
         });
         var delBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
         delBtn.addEventListener("click", function () {
-          if (!window.confirm(ko ? "템플릿 '" + shown.title + "' 을(를) 삭제할까요?" : "Delete the template '" + shown.title + "'?")) return;
+          if (!window.confirm(ko ? "'" + shown.title + "' 템플릿을 삭제할까요?" : "Delete the template '" + shown.title + "'?")) return;
           items.splice(idx, 1);
-          post({ type: "desktop:savePromptLibrary", items: items });
+          sent = null;
+          post({ type: "desktop:savePromptLibrary", op: "delete", item: it, was: { title: it.title, prompt: it.prompt } });
           redraw();
         });
         btns.appendChild(useBtn);
@@ -1268,15 +1312,20 @@
     addSec.addEventListener("submit", function (ev) {
       ev.preventDefault();
       if (!tIn.value.trim() || !pIn.value.trim()) return;
-      items.push({ id: "p-" + Date.now(), title: tIn.value.trim(), prompt: pIn.value.trim() });
+      var added = { id: "p-" + Date.now(), title: tIn.value.trim(), prompt: pIn.value.trim() };
+      items.push(added);
+      // 저장에 실패하면 친 글이 추가 칸으로 돌아온다.
+      sent = { from: null, title: added.title, prompt: added.prompt };
       tIn.value = "";
       pIn.value = "";
-      post({ type: "desktop:savePromptLibrary", items: items });
+      post({ type: "desktop:savePromptLibrary", op: "add", item: added });
       redraw();
     });
     wrap.appendChild(addSec);
     shell.box.appendChild(wrap);
     I.mountModal(shell);
+    // 다른 창에서 만든 템플릿도 보이게 열 때 다시 읽는다 (49차 BUG-005).
+    post({ type: "desktop:getPromptLibrary" });
     // LB-3: 입력 중이던 제목/본문이 있는데 Esc·배경클릭·X 로 그냥 닫으면 경고 없이 소실됐다.
     if (typeof I.setCloseGuard === "function") {
       I.setCloseGuard(
@@ -1328,7 +1377,7 @@
         listEl.style.display = "none";
         if (!rows || !rows.length) {
           resultsBox.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:12px;text-align:center" },
-            ko ? "검색 결과가 없습니다." : "No matching sessions."
+            rows && rows.failed ? rows.failed : ko ? "검색 결과가 없습니다." : "No matching sessions."
           ));
           return;
         }
@@ -1764,7 +1813,8 @@
       action: function () {
         openTextPromptModal({
           title: ko ? "이름 변경" : "Rename",
-          label: ko ? ("대상: " + (node.relPath || node.name || "")) : ("Target: " + (node.relPath || node.name || "")),
+          label: ko ? ("대상: " + (node.relPath || node.name || "") + " · / 를 쓰면 지금 폴더 안의 경로로 옮깁니다")
+            : ("Target: " + (node.relPath || node.name || "") + " · a path with / is inside the current folder"),
           initialValue: node.name || "",
           placeholder: ko ? "새 이름 입력" : "Enter new name",
           submitLabel: ko ? "변경" : "Rename",
@@ -1784,7 +1834,7 @@
           ? (ko ? "링크 '" + node.relPath + "' 만 지울까요? 가리키는 원본은 그대로 남습니다." : "Delete only the link '" + node.relPath + "'? What it points to is kept.")
           : isDir
           ? (ko ? "폴더 '" + node.relPath + "' 와 내부 파일을 모두 휴지통으로 옮길까요?" : "Move folder '" + node.relPath + "' and all its contents to the recycle bin?")
-          : (ko ? "파일 '" + node.relPath + "' 을(를) 휴지통으로 옮길까요?" : "Move file '" + node.relPath + "' to the recycle bin?");
+          : (ko ? "'" + node.relPath + "' 파일을 휴지통으로 옮길까요?" : "Move file '" + node.relPath + "' to the recycle bin?");
         if (!window.confirm(msg)) return;
         post({ type: "desktop:deleteEntry", path: node.path || node.relPath });
       }
@@ -1958,7 +2008,8 @@
     ensureEnhancementStyle();
     I.ensureStyle();
 
-    var win = el("div", { class: "connect-dt-float-win", id: "connectDesktopFileWindow", role: "dialog", "aria-modal": "false" });
+    var win = el("div", { class: "connect-dt-float-win", id: "connectDesktopFileWindow", role: "dialog", "aria-modal": "false", tabindex: "-1" }); // 탭·줄 번호를 눌러도 Ctrl+Z 가 이 창에 남는다
+    win.style.outline = "none";
     var saved = I.getFloatBounds ? I.getFloatBounds() : null;
     var initW = saved ? saved.width : Math.min(780, Math.max(420, Math.round(window.innerWidth * 0.64)));
     var initH = saved ? saved.height : Math.min(580, Math.max(340, Math.round(window.innerHeight * 0.74)));
@@ -2068,7 +2119,7 @@
     var barRight = el("div", { class: "connect-dt-file-bar-right" });
     var findBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:26px;padding:2px 8px;font-size:11.5px", title: "Ctrl+F" }, "🔍");
     var hlBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:26px;padding:2px 8px;font-size:11.5px" }, ko ? "🎨 강조" : "🎨 Highlight");
-    var revertBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:26px;padding:2px 8px;font-size:11.5px;display:none" }, ko ? "↩ 되돌리기" : "↩ Revert");
+    var revertBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:26px;padding:2px 8px;font-size:11.5px;display:none" }, ko ? "↩ 저장된 내용으로" : "↩ Saved text");
     var modeBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:26px;padding:2px 8px;font-size:11.5px" }, "");
     barRight.appendChild(findBtn);
     barRight.appendChild(hlBtn);
@@ -2085,18 +2136,24 @@
     var rIn = textInput("");
     rIn.placeholder = ko ? "바꾸기" : "Replace";
     var fCount = el("span", { class: "connect-desktop-hint" }, "");
+    var fCase = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:1px 7px;font-size:11px", "aria-pressed": "false", title: ko ? "대소문자 구분" : "Match case" }, "Aa");
+    var fWord = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:1px 7px;font-size:11px", "aria-pressed": "false", title: ko ? "단어 단위로만" : "Whole word" }, ko ? "단어" : "Word");
     var fPrev = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:1px 7px;font-size:11px" }, "↑");
     var fNext = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:1px 7px;font-size:11px" }, "↓");
     var rOne = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:1px 7px;font-size:11px" }, ko ? "바꾸기" : "Replace");
     var rAll = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:1px 7px;font-size:11px" }, ko ? "모두" : "All");
     var fClose = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:1px 6px;font-size:11px" }, "✕");
-    [fIn, fPrev, fNext, fCount, rIn, rOne, rAll, fClose].forEach(function (x) { findBar.appendChild(x); });
+    [fIn, fCase, fWord, fPrev, fNext, fCount, rIn, rOne, rAll, fClose].forEach(function (x) { findBar.appendChild(x); });
     body.appendChild(findBar);
 
     // 줄 번호 + 텍스트에어리어 + 구문 강조 미리보기
     var edWrap = el("div", { class: "connect-mt-editor-wrap" });
-    var gutter = el("div", { class: "connect-mt-gutter" }, "1");
-    var ta = el("textarea", { class: "connect-mt-textarea", spellcheck: "false" });
+    var gutter = el("div", { class: "connect-mt-gutter" });
+    var gutterNums = el("div", {}, "1");
+    gutter.appendChild(gutterNums);
+    // 탭마다 칸 하나(areaFor) — `ta` 는 늘 지금 보이는 칸이다. 파일이 열리지 않은 탭은 빈 칸을 보인다.
+    var blankArea = makeArea();
+    var ta = blankArea;
     var hlPre = el("pre", { class: "connect-mt-highlight" });
     edWrap.appendChild(gutter);
     edWrap.appendChild(ta);
@@ -2149,7 +2206,7 @@
       var first = Math.ceil(Math.max(0, ta.scrollTop - 10) / 18.75);
       var last = first + Math.max(1, Math.floor(ta.clientHeight / 18.75)) - 1;
       var val = ta.value || "";
-      var line = val.substring(0, ta.selectionStart).split("\n").length - 1;
+      var line = lineAt(val, ta.selectionStart) - 1;
       if (line < first || line > last) {
         var pos = val.split("\n").slice(0, first).join("\n").length + (first ? 1 : 0);
         ta.setSelectionRange(pos, pos);
@@ -2158,32 +2215,91 @@
       updateGutterAndCursor();
     }
 
-    function updateGutterAndCursor() {
-      var val = ta.value || "";
-      var lineCount = val.split("\n").length;
-      var nums = [];
-      for (var i = 1; i <= lineCount; i++) nums.push(String(i));
-      gutter.textContent = nums.join("\n");
-      gutter.scrollTop = visibleView().scrollTop;
-      var pos = typeof ta.selectionStart === "number" ? ta.selectionStart : 0;
-      var before = val.substring(0, pos);
-      var ls = before.split("\n");
-      cursorInfo.textContent = "Ln " + ls.length + ", Col " + (ls[ls.length - 1].length + 1) + " · " + lineCount + (ko ? "줄" : " lines");
+    // pos 가 몇 번째 줄인지 (1부터).
+    function lineAt(val, pos) {
+      var line = 1;
+      for (var i = val.indexOf("\n"); i >= 0 && i < pos; i = val.indexOf("\n", i + 1)) line++;
+      return line;
     }
 
-    [ta, hlPre].forEach(function (view) {
-      view.addEventListener("scroll", function () { if (view === visibleView()) gutter.scrollTop = view.scrollTop; });
-    });
-    ta.addEventListener("keyup", updateGutterAndCursor);
-    ta.addEventListener("click", updateGutterAndCursor);
-    ta.addEventListener("input", function () {
-      var t = curTab();
-      if (!t || !t.editing) return;
-      t.content = ta.value;
-      t.dirty = t.content !== t.origContent;
-      updateGutterAndCursor();
-      renderActiveTabUi();
-    });
+    // 줄 번호는 보이는 줄만 그린다 — 전부 다시 그리면 1만 줄에서 키마다 0.3초가 걸렸다 (49차 BUG-058).
+    var lineCount = 1, drawnLines = "";
+    function paintGutter() {
+      var view = visibleView();
+      var top = view.scrollTop;
+      var first = Math.min(Math.max(0, Math.floor((top - 10) / 18.75)), lineCount - 1);
+      var last = Math.min(lineCount, first + Math.ceil(view.clientHeight / 18.75) + 2);
+      if (drawnLines !== first + ":" + last) {
+        drawnLines = first + ":" + last;
+        var nums = [];
+        for (var i = first + 1; i <= last; i++) nums.push(i);
+        gutterNums.textContent = nums.join("\n");
+      }
+      gutterNums.style.transform = "translateY(" + (first * 18.75 - top) + "px)";
+    }
+
+    function updateGutterAndCursor() {
+      var val = ta.value || "";
+      lineCount = lineAt(val, val.length);
+      // 다섯 자리부터는 칸을 넓힌다.
+      gutter.style.flexBasis = gutter.style.width = Math.max(46, String(lineCount).length * 7 + 12) + "px";
+      paintGutter();
+      var pos = typeof ta.selectionStart === "number" ? ta.selectionStart : 0;
+      var col = pos - (pos ? val.lastIndexOf("\n", pos - 1) : -1);
+      cursorInfo.textContent = "Ln " + lineAt(val, pos) + ", Col " + col + " · " + lineCount + (ko ? "줄" : " lines");
+    }
+
+    hlPre.addEventListener("scroll", function () { if (hlPre === visibleView()) paintGutter(); });
+    // 창 크기를 바꾸면 보이는 줄 수가 달라진다.
+    if (window.ResizeObserver) new ResizeObserver(paintGutter).observe(edWrap);
+
+    function makeArea() {
+      var area = el("textarea", { class: "connect-mt-textarea", spellcheck: "false" });
+      area.addEventListener("scroll", function () { if (area === visibleView()) paintGutter(); });
+      area.addEventListener("keyup", updateGutterAndCursor);
+      area.addEventListener("click", updateGutterAndCursor);
+      area.addEventListener("focus", function () { markFindLine(0); });
+      area.addEventListener("input", function () {
+        var t = curTab();
+        if (!t || t.area !== area || !t.editing) return;
+        t.content = area.value;
+        var dirty = t.content !== t.origContent;
+        // 키마다 창 전체를 다시 그리지 않는다 — 저장 표시가 바뀔 때만 그린다.
+        if (dirty === t.dirty) { updateGutterAndCursor(); return; }
+        t.dirty = dirty;
+        renderActiveTabUi();
+      });
+      area.addEventListener("keydown", function (ev) {
+        var t = curTab();
+        if (!t || !t.editing) return;
+        if (ev.key === "Tab" && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+          ev.preventDefault();
+          I.editorTab(area, t.relPath || t.name, ev.shiftKey);
+        }
+      });
+      return area;
+    }
+
+    // 되돌리기 · 선택 · 스크롤은 그 파일의 칸에 남는다. 디스크에서 다시 읽었거나 밖에서 바꾼 글은 새 칸에 넣는다.
+    function areaFor(t) {
+      if (!t.area || t.area.value !== t.content) {
+        t.area = makeArea();
+        t.area.value = t.content;
+        t.area.setSelectionRange(t.caret || 0, t.caret || 0);
+        I.ownUndo(t.area);
+      }
+      return t.area;
+    }
+
+    function showArea(area) {
+      if (area === ta) return;
+      var focused = document.activeElement === ta;
+      markFindLine(0);
+      edWrap.replaceChild(area, ta);
+      ta = area;
+      if (focused) ta.focus({ preventScroll: true });
+      if (findBar.classList.contains("is-open")) countFind();
+    }
 
     function doSave(force) {
       var t = curTab();
@@ -2236,35 +2352,58 @@
       markFindLine(0);
       ta.focus();
     }
+    // 찾기와 바꾸기가 같은 규칙을 쓴다: 대소문자 구분 · 단어 단위 (49차 BUG-060).
+    function findPattern() {
+      var q = fIn.value;
+      var source = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (fWord.getAttribute("aria-pressed") === "true") {
+        var word = "[\\p{L}\\p{N}_]";
+        if (new RegExp("^" + word, "u").test(q)) source = "(?<!" + word + ")" + source;
+        if (new RegExp(word + "$", "u").test(q)) source += "(?!" + word + ")";
+      }
+      return new RegExp(source, fCase.getAttribute("aria-pressed") === "true" ? "gu" : "giu");
+    }
+    function findHits(text) {
+      var hits = [], re = findPattern(), m;
+      while ((m = re.exec(text))) hits.push([m.index, m.index + m[0].length]);
+      return hits;
+    }
     // 초점은 옮기지 않는다 — 본문으로 가면 다음 Enter 가 선택한 일치 구간을 줄바꿈으로 바꾼다.
     function runFind(dir) {
-      var q = fIn.value;
       markFindLine(0);
-      if (!q) { fCount.textContent = ""; return; }
+      if (!fIn.value) { fCount.textContent = ""; return; }
       showPlainText();
       var txt = ta.value || "";
-      var lowerTxt = txt.toLowerCase();
-      var lowerQ = q.toLowerCase();
-      var hits = [];
-      var idx = 0;
-      while ((idx = lowerTxt.indexOf(lowerQ, idx)) >= 0) {
-        hits.push(idx);
-        idx += lowerQ.length;
-      }
+      var hits = findHits(txt);
       if (!hits.length) {
         fCount.textContent = ko ? "0건" : "0";
         return;
       }
       if (dir >= 0) findMatchIdx = (findMatchIdx + 1) % hits.length;
-      else findMatchIdx = (findMatchIdx - 1 + hits.length) % hits.length;
-      var pos = hits[findMatchIdx];
-      fCount.textContent = (findMatchIdx + 1) + "/" + hits.length;
-      ta.setSelectionRange(pos, pos + q.length);
-      var lineNo = txt.substring(0, pos).split("\n").length;
+      else findMatchIdx = findMatchIdx <= 0 ? hits.length - 1 : findMatchIdx - 1;
+      var hit = hits[findMatchIdx % hits.length];
+      fCount.textContent = (findMatchIdx % hits.length + 1) + "/" + hits.length;
+      ta.setSelectionRange(hit[0], hit[1]);
+      var lineNo = lineAt(txt, hit[0]);
       ta.scrollTop = Math.max(0, (lineNo - 4) * 18.75);
       markFindLine(lineNo);
       updateGutterAndCursor();
     }
+    // 바꾸기 전에 몇 곳인지 보인다.
+    function countFind() {
+      findMatchIdx = -1;
+      markFindLine(0);
+      fCount.textContent = fIn.value ? findHits(ta.value || "").length + (ko ? "건" : "") : "";
+    }
+    fIn.addEventListener("input", countFind);
+    [fCase, fWord].forEach(function (b) {
+      b.addEventListener("click", function () {
+        var on = b.getAttribute("aria-pressed") !== "true";
+        b.setAttribute("aria-pressed", String(on));
+        b.classList.toggle("primary", on);
+        countFind();
+      });
+    });
     fIn.addEventListener("keydown", function (ev) {
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Enter") { ev.preventDefault(); runFind(ev.shiftKey ? -1 : 1); }
@@ -2272,36 +2411,45 @@
     });
     fNext.addEventListener("click", function () { fIn.focus(); runFind(1); });
     fPrev.addEventListener("click", function () { fIn.focus(); runFind(-1); });
-    ta.addEventListener("focus", function () { markFindLine(0); });
-    rOne.addEventListener("click", function () {
+    function replaceTarget() {
       var t = curTab();
-      if (!t || !t.editing || !fIn.value) return;
+      if (!t || !fIn.value) return null;
+      if (t.editing) return t;
+      setMtStatus("✏ 편집을 누른 뒤 바꿀 수 있습니다.", "Press Edit first to replace.");
+      return null;
+    }
+    rOne.addEventListener("click", function () {
+      if (!replaceTarget()) return;
       var s = ta.selectionStart, e = ta.selectionEnd;
-      if (ta.value.substring(s, e).toLowerCase() === fIn.value.toLowerCase()) {
-        ta.value = ta.value.substring(0, s) + rIn.value + ta.value.substring(e);
-        t.content = ta.value;
-        t.dirty = t.content !== t.origContent;
-        renderActiveTabUi();
+      if (findHits(ta.value).some(function (hit) { return hit[0] === s && hit[1] === e; })) {
+        var top = ta.scrollTop;
+        I.replaceRange(ta, s, e, rIn.value);
+        ta.scrollTop = top;
+        // 바꾼 글 뒤의 것부터 — 바꾼 글에 찾는 말이 들어 있어도 같은 자리를 다시 고르지 않는다.
+        var after = s + rIn.value.length;
+        findMatchIdx = findHits(ta.value).filter(function (hit) { return hit[0] < after; }).length - 1;
+        rOne.focus();
       }
       runFind(1);
     });
     rAll.addEventListener("click", function () {
-      var t = curTab();
-      if (!t || !t.editing || !fIn.value) return;
-      // 찾기와 같이 대소문자를 구분하지 않는다. 바꿀 글의 `$` 는 그대로 넣는다(함수 치환).
+      if (!replaceTarget()) return;
+      // 바꿀 글의 `$` 는 그대로 넣는다(함수 치환).
       var count = 0;
-      var next = ta.value.replace(new RegExp(fIn.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), function () {
+      var next = ta.value.replace(findPattern(), function () {
         count++;
         return rIn.value;
       });
-      if (!count) return;
+      if (!count) {
+        setMtStatus("바꿀 곳이 없습니다.", "Nothing to replace.");
+        return;
+      }
       markFindLine(0);
-      ta.value = next;
-      t.content = ta.value;
-      t.dirty = t.content !== t.origContent;
-      setMtStatus(count + "곳을 바꿨습니다.", count + " replaced.");
-      updateGutterAndCursor();
-      renderActiveTabUi();
+      I.replaceText(ta, next);
+      // 이어서 Ctrl+Z 를 누를 수 있게 초점은 편집 칸에 둔다.
+      ta.focus({ preventScroll: true });
+      countFind();
+      setMtStatus(count + "곳을 바꿨습니다. (Ctrl+Z 로 되돌립니다)", count + " replaced. (Ctrl+Z undoes it)");
     });
     fClose.addEventListener("click", closeFind);
     findBtn.addEventListener("click", function () {
@@ -2321,24 +2469,16 @@
         if (!t || !t.editing) return;
         ev.preventDefault();
         doSave(false);
+      } else if ((ev.code === "KeyZ" || ev.code === "KeyY") && !/^(INPUT|TEXTAREA)$/.test(ev.target.tagName)) {
+        // 초점이 단추에 있을 때의 Ctrl+Z 도 보고 있는 파일의 것이다.
+        var shown = curTab();
+        if (!shown || !shown.editing || !ta.__connectUndo) return;
+        ev.preventDefault();
+        ta.__connectUndo(ev.code === "KeyZ" && !ev.shiftKey);
       }
     });
     // 미리보기를 누르면 초점이 창 안에 남아 Ctrl+F 가 닿는다.
     hlPre.setAttribute("tabindex", "-1");
-
-    ta.addEventListener("keydown", function (ev) {
-      var t = curTab();
-      if (!t || !t.editing) return;
-      if (ev.key === "Tab") {
-        ev.preventDefault();
-        var s = ta.selectionStart, e = ta.selectionEnd;
-        ta.value = ta.value.substring(0, s) + "  " + ta.value.substring(e);
-        ta.selectionStart = ta.selectionEnd = s + 2;
-        t.content = ta.value;
-        t.dirty = t.content !== t.origContent;
-        renderActiveTabUi();
-      }
-    });
 
     hlBtn.addEventListener("click", function () {
       var t = curTab();
@@ -2346,13 +2486,16 @@
       t.highlight = !t.highlight;
       renderActiveTabUi();
     });
+    // AI 작업 "되돌리기"와 다른 일이라 이름을 달리하고, 버리기 전에 묻는다 (49차 BUG-059).
     revertBtn.addEventListener("click", function () {
       var t = curTab();
-      if (!t) return;
-      t.content = t.origContent;
-      t.dirty = false;
+      if (!t || !t.editing) return;
+      if (!window.confirm(ko
+        ? "'" + t.name + "' 의 저장하지 않은 수정을 버리고 저장된 내용으로 바꿀까요?\n(바꾼 뒤에도 Ctrl+Z 로 다시 살릴 수 있습니다.)"
+        : "Discard unsaved changes to '" + t.name + "' and go back to the saved text?\n(Ctrl+Z brings them back.)")) return;
       t.conflict = false;
-      setMtStatus("원래 내용으로 되돌렸습니다.", "Reverted.");
+      I.replaceText(ta, t.origContent);
+      setMtStatus("저장된 내용으로 바꿨습니다.", "Restored the saved text.");
       renderActiveTabUi();
     });
     modeBtn.addEventListener("click", function () {
@@ -2431,7 +2574,10 @@
       extReload.textContent = ko ? "↻ 다시 불러오기" : "↻ Reload";
       extDismiss.textContent = ko ? "무시" : "Dismiss";
       hlBtn.textContent = ko ? "🎨 강조" : "🎨 Highlight";
-      revertBtn.textContent = ko ? "↩ 되돌리기" : "↩ Revert";
+      revertBtn.textContent = ko ? "↩ 저장된 내용으로" : "↩ Saved text";
+      fCase.title = ko ? "대소문자 구분" : "Match case";
+      fWord.title = ko ? "단어 단위로만" : "Whole word";
+      fWord.textContent = ko ? "단어" : "Word";
       forceBtn.textContent = ko ? "강제 덮어쓰기" : "Force Overwrite";
       saveBtn.textContent = ko ? "💾 저장 (Ctrl+S)" : "💾 Save (Ctrl+S)";
       insBtn.textContent = ko ? "💬 경로 넣기" : "💬 Insert Path";
@@ -2441,15 +2587,31 @@
       rAll.textContent = ko ? "모두" : "All";
     }
 
+    // 다시 그려도 탭 줄의 위치를 지키고, 다른 탭을 고르면 그 탭이 보이게 굴린다 (49차 BUG-094).
+    var shownActiveId = null;
+    function showActiveTab(scrollLeft) {
+      tabBar.scrollLeft = scrollLeft;
+      var tab = tabBar.querySelector(".is-active");
+      if (!tab || shownActiveId === mtActiveId) return;
+      shownActiveId = mtActiveId;
+      var bar = tabBar.getBoundingClientRect(), box = tab.getBoundingClientRect();
+      if (box.left < bar.left) tabBar.scrollLeft -= bar.left - box.left + 8;
+      else if (box.right > bar.right) tabBar.scrollLeft += box.right - bar.right + 8;
+    }
+
     var tabNotice = false;
     var shownTab = null; // 본문에 그려져 있는 탭 — 다시 그리기 전에 보던 자리와 커서를 여기 적어 둔다.
     function renderActiveTabUi() {
       // 최소화한 동안에는 스크롤 자리가 0 으로 읽힌다 — 보일 때만 적는다.
-      if (shownTab && visibleView().offsetParent) shownTab.viewTop = visibleView().scrollTop;
+      if (shownTab && visibleView().offsetParent) {
+        shownTab.viewTop = visibleView().scrollTop;
+        shownTab.viewLeft = visibleView().scrollLeft;
+      }
       if (shownTab) shownTab.caret = ta.selectionStart;
       shownTab = null;
       reportUnsaved();
       relabelEditor();
+      var tabScroll = tabBar.scrollLeft;
       tabBar.innerHTML = "";
       mtTabs.forEach(function (t) {
         var tab = el("div", { class: "connect-mt-tab" + (t.id === mtActiveId ? " is-active" : "") + (t.dirty ? " is-dirty" : ""), title: t.relPath || t.path });
@@ -2461,6 +2623,7 @@
         tab.addEventListener("click", function () { mtActiveId = t.id; renderActiveTabUi(); });
         tabBar.appendChild(tab);
       });
+      showActiveTab(tabScroll);
 
       var t = curTab();
       if (!t) return;
@@ -2478,6 +2641,7 @@
       if (!t.ok) {
         imgWrap.style.display = "none";
         edWrap.style.display = "";
+        showArea(blankArea);
         ta.value = "";
         ta.readOnly = true;
         ta.style.display = "block";
@@ -2513,12 +2677,7 @@
       edWrap.style.display = "";
       findBtn.style.display = "inline-flex";
 
-      // 글을 통째로 넣으면 커서가 파일 끝으로 간다 — 이 탭에서 쓰던 자리로 되돌린다.
-      if (ta.value !== t.content) {
-        markFindLine(0);
-        ta.value = t.content;
-        ta.setSelectionRange(t.caret || 0, t.caret || 0);
-      }
+      showArea(areaFor(t));
       ta.readOnly = !t.editing;
       ta.classList.toggle("is-editing", t.editing);
       var why = "";
@@ -2570,6 +2729,7 @@
       }
       // 미리보기 ↔ 편집, 탭을 오가도 보던 줄을 지킨다.
       if (visibleView().scrollTop !== (t.viewTop || 0)) visibleView().scrollTop = t.viewTop || 0;
+      if (visibleView().scrollLeft !== (t.viewLeft || 0)) visibleView().scrollLeft = t.viewLeft || 0;
       shownTab = t;
       updateGutterAndCursor();
     }
@@ -2741,8 +2901,10 @@
     if (!banner) return;
     info = info || {};
     var files = Array.isArray(info.conflictedFiles) ? info.conflictedFiles : [];
-    // 잠긴 파일 등 복원 실패 — 강제로도 되지 않으니 "건너뛰기" 만 보인다.
+    // 잠긴 파일 등 복원 실패 — 강제로도 되지 않으니 "다시 시도" · "건너뛰기" 만 보인다 (49차 BUG-087).
     var restoreFailed = info.restoreFailed === true;
+    var redo = info.action === "redo";
+    var action = redo ? "desktop:runRedo" : "desktop:runUndo";
     var msg = info.message || (ko ? "외부 변경 충돌로 되돌릴 수 없습니다." : "Undo blocked by external changes.");
     banner.innerHTML = "";
     banner.style.display = "flex";
@@ -2755,11 +2917,15 @@
       banner.style.display = "none";
       banner.innerHTML = "";
     });
+    var retryB = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "다시 시도" : "Retry");
+    retryB.addEventListener("click", function () {
+      post({ type: action, checkpointId: info.checkpointId || "", keepDiffOpen: true });
+    });
     var skipB = el("button", { type: "button", class: "connect-desktop-btn" },
-      restoreFailed ? (ko ? "건너뛰기" : "Skip") : (ko ? "충돌 파일 건너뛰기" : "Skip Conflicted")
+      restoreFailed || redo ? (ko ? "건너뛰기" : "Skip") : (ko ? "충돌 파일 건너뛰기" : "Skip Conflicted")
     );
     skipB.addEventListener("click", function () {
-      post({ type: "desktop:runUndo", checkpointId: info.checkpointId || "", skip: true, keepDiffOpen: true });
+      post({ type: action, checkpointId: info.checkpointId || "", skip: true, keepDiffOpen: true });
     });
     var forceB = el("button", { type: "button", class: "connect-desktop-btn danger" },
       ko ? "강제 되돌리기 (수정본 백업 후 덮어쓰기)" : "Force Rewind (backup user edits)"
@@ -2772,10 +2938,10 @@
       post({ type: "desktop:runUndo", checkpointId: info.checkpointId || "", force: true, keepDiffOpen: true });
     });
     actRow.appendChild(cancelB);
-    // Y-16: "건너뛰기 · 강제" 는 Undo 체크포인트 전용(`desktop:runUndo`)이다 — Redo 충돌에 눌러도 Redo 는 되지 않고
-    // "건너뛰었습니다" 라는 거짓 성공만 나왔다. Redo 충돌은 안내만 하고 닫는다.
-    if (info.action !== "redo") {
-      actRow.appendChild(skipB);
+    if (restoreFailed) actRow.appendChild(retryB);
+    // Y-16: Redo 에는 Redo 를 건너뛰는 버튼을 보낸다(`/redo --skip`). "강제" 는 Undo 체크포인트 전용이다.
+    actRow.appendChild(skipB);
+    if (!redo) {
       if (!restoreFailed) actRow.appendChild(forceB);
     }
     banner.appendChild(txt);
@@ -2801,7 +2967,7 @@
       cps.forEach(function (cp, idx) {
         var rawSt = String(cp.status || "");
         var stText = ko
-          ? (rawSt === "committed" ? "기록됨" : (rawSt === "open" ? "진행 중" : rawSt))
+          ? ({ committed: "기록됨", open: "진행 중", redone: "다시 적용됨", undone: "되돌림됨", aborted: "중지됨" }[rawSt] || rawSt)
           : rawSt;
         var label = "#" + (cps.length - idx) + " · " + (cp.fileCount || 0) + (ko ? "개 파일" : " files") + (stText ? (" (" + stText + ")") : "");
         var opt = el("option", { value: cp.id }, label);
@@ -2818,7 +2984,8 @@
     cpSel.addEventListener("change", function () {
       post({ type: "desktop:getUndoDiff", checkpointId: cpSel.value });
     });
-    var btnRow = el("div", { style: "display:flex;gap:6px" });
+    // 좁은 옆 막대(VS Code)에서는 "다시 적용"이 다음 줄로 내려가야 잘리지 않는다.
+    var btnRow = el("div", { style: "display:flex;flex-wrap:wrap;gap:6px" });
     var uBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "↩ 최근 변경 되돌리기 (Undo)" : "↩ Undo");
     uBtn.disabled = !(state.undoStatus.undoCount > 0);
     uBtn.addEventListener("click", function () {
@@ -3023,13 +3190,9 @@
     }, ko ? "🤖 AI에게 오류 수정 요청" : "🤖 Ask AI to Fix Error");
     termAskFixBtn.addEventListener("click", function () {
       if (!lastTermFailure) return;
-      var inp = document.getElementById("input");
-      if (!inp) return;
-      inp.value = "터미널에서 `" + lastTermFailure.command + "` 실행이 종료 코드 " + lastTermFailure.exitCode +
+      putIntoChatInput("터미널에서 `" + lastTermFailure.command + "` 실행이 종료 코드 " + lastTermFailure.exitCode +
         " 로 실패했습니다. 아래 오류 로그를 분석하고 수정해줘:\n\n```\n" +
-        (lastTermFailure.stderr || lastTermFailure.stdout || "").slice(0, 3500) + "\n```";
-      inp.dispatchEvent(new Event("input", { bubbles: true }));
-      inp.focus();
+        (lastTermFailure.stderr || lastTermFailure.stdout || "").slice(0, 3500) + "\n```");
     });
     var clearBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:2px 8px;font-size:11.5px" }, ko ? "지우기" : "Clear");
     clearBtn.addEventListener("click", function () {
@@ -3144,8 +3307,8 @@
     var shell = I.createModalShell(ko ? "권한 신뢰 규칙 관리 (trust.json)" : "Trust Rules Manager");
     var wrap = el("div", { class: "connect-desktop-form" });
     wrap.appendChild(el("div", { class: "connect-desktop-hint" },
-      ko ? "Allow Always 로 승인된 도구 범위 목록입니다. 삭제 명령과 작업공간 밖 읽기/쓰기는 규칙과 무관하게 항상 확인합니다."
-         : "Tool scopes remembered via Allow Always. Destructive commands and outside-workspace reads/writes always ask."
+      ko ? "'항상 허용' 으로 기억한 도구 목록입니다. 삭제 명령과 작업공간 밖 읽기/쓰기는 규칙과 무관하게 항상 확인합니다."
+         : "Tools remembered with 'Always allow'. Destructive commands and outside-workspace reads/writes always ask."
     ));
     if (!rules.length) {
       wrap.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:18px;text-align:center" },
@@ -3156,8 +3319,12 @@
         var card = el("div", { class: "connect-desktop-card" });
         var top = el("div", { class: "connect-desktop-card-top" });
         var info = el("div", { class: "connect-desktop-card-info" });
-        info.appendChild(el("strong", { style: "font-family:ui-monospace,Consolas,monospace" }, r.scope));
-        if (r.trustedAt) info.appendChild(el("div", { class: "connect-desktop-hint" }, "trustedAt: " + r.trustedAt));
+        // `tool:<도구>` 는 그 도구 전체, `tool:<도구>:<대상>` 은 그 대상만이다.
+        var scope = /^tool:([^:]+)(?::([\s\S]+))?$/.exec(String(r.scope || ""));
+        info.appendChild(el("strong", { style: "font-family:ui-monospace,Consolas,monospace", title: r.scope }, scope ? scope[1] + " — " + (scope[2] || (ko ? "모든 대상" : "any target")) : r.scope));
+        // 기록은 초 단위 숫자 글이다.
+        var allowedAt = new Date(/^\d+$/.test(String(r.trustedAt)) ? Number(r.trustedAt) * 1000 : r.trustedAt || NaN);
+        if (!isNaN(allowedAt)) info.appendChild(el("div", { class: "connect-desktop-hint" }, (ko ? "허용한 때: " : "Allowed at: ") + allowedAt.toLocaleString(ko ? "ko-KR" : "en-US")));
         var del = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "제거" : "Remove");
         del.addEventListener("click", function () { post({ type: "desktop:removeTrustRule", scope: r.scope }); });
         top.appendChild(info);
@@ -3181,6 +3348,30 @@
     wrap.appendChild(acts);
     shell.box.appendChild(wrap);
     I.mountModal(shell);
+  }
+
+  /** 실행 이력의 끝난 이유. 모르는 값은 그대로 보인다. */
+  function stopReasonLabel(reason) {
+    var labels = {
+      "completed": ["완료", "completed"],
+      "aborted": ["중지됨", "stopped"],
+      "error": ["오류", "error"],
+      "max-iterations": ["반복 한도", "iteration limit"],
+      "incomplete": ["덜 끝남", "incomplete"],
+      "empty-response": ["빈 답", "empty reply"],
+      "tool-loop": ["도구 반복", "tool loop"],
+      "context-blocked": ["대화가 너무 긺", "conversation too long"],
+      "budget-exceeded": ["예산 초과", "budget exceeded"],
+      "sub-agent-failed": ["하위 에이전트 실패", "sub-agent failed"],
+      "workflow-failed": ["작업 흐름 실패", "workflow failed"],
+      "command-failed": ["명령 실패", "command failed"],
+      "stagnated": ["진전 없음", "no progress"],
+      "plan-not-executed": ["계획을 실행하지 않음", "plan not carried out"],
+      "failed": ["실패", "failed"],
+      "unknown-command": ["없는 명령", "unknown command"]
+    };
+    var label = labels[reason];
+    return label ? label[ko ? 0 : 1] : reason || (ko ? "끝나지 않음" : "unfinished");
   }
 
   // ── B-5: 커맨드 팔레트 (Ctrl+K) & 빠른 파일 열기 (Ctrl+P) ────────────────────
@@ -3263,7 +3454,8 @@
         kbd: "slash",
         run: function () {
           var inp = document.getElementById("input");
-          if (inp) { inp.value = c.name + " "; inp.focus(); }
+          if (inp && inp.value.trim() && !window.confirm(ko ? "입력창에 작성 중인 내용이 있습니다. 이 명령으로 덮어쓸까요?" : "Composer already has text. Replace it with this command?")) return;
+          putIntoChatInput(c.name + " ", true);
         }
       });
     });
@@ -3335,9 +3527,11 @@
   }
 
   // 전역 단축키 (Ctrl+K, Ctrl+Shift+P, Ctrl+P, Ctrl+`, Ctrl+Shift+F)
+  // VS Code 안에서는 Ctrl+P · Ctrl+Shift+P 가 VS Code 의 창도 함께 연다 — 그 키는 VS Code 에 맡긴다.
+  var inVsCode = window.location.protocol === "vscode-webview:";
   document.addEventListener("keydown", function (ev) {
     var k = String(ev.key || "").toLowerCase();
-    if (!(ev.ctrlKey || ev.metaKey)) return;
+    if (!(ev.ctrlKey || ev.metaKey) || inVsCode && k === "p") return;
     if ((k === "k" || k === "p" || k === "f" || ev.key === "`" || ev.code === "Backquote") && hasBlockingModalOpen()) {
       return;
     }
@@ -3548,7 +3742,7 @@
       var delBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
       delBtn.addEventListener("click", function () {
         if (!confirmDiscardMcpForm()) return;
-        if (!window.confirm(ko ? "MCP 서버 '" + srv.name + "' 을(를) 삭제할까요?" : "Delete MCP server?")) return;
+        if (!window.confirm(ko ? "'" + srv.name + "' MCP 서버를 삭제할까요?" : "Delete the MCP server '" + srv.name + "'?")) return;
         post({ type: "desktop:deleteMcpServer", name: srv.name });
       });
       // B-4: `.mcp.json` · Claude 호환 서버(`readOnly`)는 이 화면에서 고치거나 지울 수 없다 — 눌러도 아무 일도 없는
@@ -3800,7 +3994,7 @@
     report = report || {};
     var shell = I.createModalShell(ko ? "🧠 Second Brain 지식 베이스 브라우저" : "🧠 Second Brain Note Browser");
     shell.box.classList.add("connect-vsc-modal");
-    var body = el("div", { style: "display:flex;flex-direction:column;flex:1 1 auto;min-height:0;padding:12px 16px;gap:10px;overflow:hidden" });
+    var body = el("div", { style: "display:flex;flex-direction:column;flex:1 1 auto;min-height:0;padding:12px 16px;gap:10px;overflow-x:hidden;overflow-y:auto" });
 
     // 상단 볼트 경로 설정 바
     var pathForm = el("form", { class: "connect-desktop-row-inline" });
@@ -3849,15 +4043,26 @@
     var editorPane = el("div", { style: "display:flex;flex-direction:column;gap:6px;min-height:0" });
     var noteTitleIn = textInput("");
     noteTitleIn.placeholder = ko ? "노트 제목 또는 상대 경로 (예: architecture.md)" : "Note title / filename";
-    var noteBody = el("textarea", { class: "connect-desktop-input", style: "flex:1 1 auto;min-height:220px;resize:none" });
+    var noteBody = el("textarea", { class: "connect-desktop-input", style: "flex:1 1 auto;min-height:40px;resize:none" });
     noteBody.placeholder = ko ? "좌측 노트를 선택하거나 '+ 새 노트' 로 지식 노트를 작성하세요…" : "Select a note or create a new one…";
     var edFoot = el("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:8px" });
     var bStatus = el("div", { class: "connect-desktop-status" });
     var saveNoteBtn = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "💾 노트 저장" : "💾 Save Note");
+    var delNoteBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "🗑 삭제" : "🗑 Delete");
     edFoot.appendChild(bStatus);
+    edFoot.appendChild(delNoteBtn);
     edFoot.appendChild(saveNoteBtn);
+    // 다른 곳에서 바뀐 노트를 저장하려 할 때의 선택(49차 BUG-004).
+    var conflictBar = el("div", { class: "connect-desktop-actions", role: "alert", style: "display:none;margin-top:0" });
+    var keepMineBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "내 내용으로 덮어쓰기" : "Keep mine");
+    var loadOtherBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "바뀐 내용 불러오기" : "Load the other");
+    var cancelSaveBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "취소" : "Cancel");
+    conflictBar.appendChild(keepMineBtn);
+    conflictBar.appendChild(loadOtherBtn);
+    conflictBar.appendChild(cancelSaveBtn);
     editorPane.appendChild(noteTitleIn);
     editorPane.appendChild(noteBody);
+    editorPane.appendChild(conflictBar);
     editorPane.appendChild(edFoot);
     split.appendChild(listEl);
     split.appendChild(editorPane);
@@ -3915,12 +4120,15 @@
           var opened = openedNote(n.relPath || "", noteTitleIn.value, typeof n.body === "string");
           note = opened;
           noteBody.value = opened.loaded ? n.body : "";
+          opened.base = opened.loaded ? noteBody.value : null;
+          conflictBar.style.display = "none";
           setStatus("", false);
           if (!opened.loaded) {
             state.brainReadCb = function (r) {
               if (note !== opened || (r && r.relPath && r.relPath !== opened.relPath)) return;
               if (r && r.ok) {
                 noteBody.value = r.content || "";
+                opened.base = noteBody.value;
                 opened.loaded = true;
               } else {
                 setStatus((r && r.error) || "Read error", true);
@@ -3954,12 +4162,13 @@
       }
       noteDirty = false;
       note = openedNote("", "", true);
+      conflictBar.style.display = "none";
       setStatus("", false);
       noteTitleIn.value = "";
       noteBody.value = "# \n\n";
       noteTitleIn.focus();
     });
-    function saveNote() {
+    function saveNote(overwrite) {
       var target = note;
       var sentTitle = noteTitleIn.value;
       var sentEdits = edits;
@@ -3985,11 +4194,31 @@
           setStatus((ko ? "저장하지 못했습니다: " : "Not saved: ") + r.saveError, true);
           return;
         }
+        if (r.conflict) {
+          target.saveAgain = false;
+          if (note !== target) return;
+          conflictBar.style.display = "flex";
+          loadOtherBtn.textContent = r.gone ? (ko ? "목록으로 돌아가기" : "Discard mine") : (ko ? "바뀐 내용 불러오기" : "Load the other");
+          keepMineBtn.textContent = r.gone ? (ko ? "내 내용으로 다시 만들기" : "Create it again") : (ko ? "내 내용으로 덮어쓰기" : "Keep mine");
+          setStatus(r.gone
+            ? (ko ? "저장하지 않았습니다. 연 뒤에 이 노트가 지워졌습니다." : "Not saved: this note was deleted after you opened it.")
+            : (ko ? "저장하지 않았습니다. 연 뒤에 다른 곳에서 이 노트가 바뀌었습니다." : "Not saved: this note was changed elsewhere after you opened it."), true);
+          target.other = r.gone ? null : r.current;
+          return;
+        }
+        conflictBar.style.display = "none";
         target.relPath = r.savedRelPath || target.relPath;
+        // 호스트는 제목 줄을 붙이거나 고쳐 적을 수 있다 — 편집 칸과 비교 기준을 실제로 적은 글에 맞춘다.
+        if (note === target && edits === sentEdits) {
+          if (typeof r.savedContent === "string" && noteBody.value !== r.savedContent.replace(/\r\n?/g, "\n")) noteBody.value = r.savedContent;
+          if (moving) noteTitleIn.value = sentTitle = r.savedRelPath;
+        }
+        target.base = typeof r.savedContent === "string" ? r.savedContent : sentContent;
         target.savedTitle = sentTitle;
         // 보낸 뒤에 더 고쳤으면 아직 저장하지 않은 글이 있다.
         if (note === target) noteDirty = edits !== sentEdits;
-        setStatus((ko ? "노트를 저장했습니다: " : "Note saved: ") + target.relPath, false);
+        setStatus((ko ? "노트를 저장했습니다: " : "Note saved: ") + target.relPath +
+          (r.linked ? (ko ? (" — 다른 노트 " + r.linked + "개의 링크는 예전 이름을 가리킵니다. 직접 고쳐 주세요.") : (" — " + r.linked + " other note(s) still link to the old name; please update them.")) : ""), false);
         // 그 사이 검색했으면 검색 결과를 전체 목록으로 덮지 않는다.
         if (searches === sentSearches) {
           lastTruncated = r;
@@ -3999,22 +4228,81 @@
         target.saveAgain = false;
         if (again) saveNote();
       };
+      var sentContent = noteBody.value;
       // RD5-2: vault 노트는 제목 칸이 제목이다 — 경로는 고르던 노트의 `vault:<id>` 그대로 보낸다.
       var editingVault = target.relPath.indexOf("vault:") === 0;
       // M-6 · DT-05: 고치는 노트는 `target.relPath` 를 그대로 보낸다. "+ 새 노트" 와 제목을 바꾼 저장은 제목만
       // 보낸다 — 경로를 함께 보내면 "이 파일을 고친다" 로 보고 같은 이름의 노트를 번호 보호 없이 덮어쓴다.
-      // 대소문자만 바꾼 제목이나 이 노트의 파일 이름을 적은 제목은 같은 노트다 — 새 이름으로 보면 사본이 생긴다.
-      var stem = function (s) { return s.trim().replace(/\\/g, "/").replace(/\.md$/i, "").toLowerCase(); };
+      // 이 노트의 파일 이름을 적은 제목은 같은 노트다 — 새 이름으로 보면 사본이 생긴다. 대소문자만 바꾼 것은 이름 바꾸기다.
+      var stem = function (s) { return s.trim().replace(/\\/g, "/").replace(/\.md$/i, ""); };
       var renamed = rel !== "" && stem(rel) !== stem(target.savedTitle) && stem(rel) !== stem(target.relPath);
+      // 연 노트의 제목을 바꾼 저장은 사본이 아니라 파일 이름 바꾸기다(49차 BUG-092).
+      var moving = renamed && !editingVault && target.relPath !== "";
+      if (moving && !overwrite && !window.confirm(ko
+        ? "제목을 바꿨습니다. 노트 '" + target.relPath + "' 의 이름을 '" + rel + "' (으)로 바꿀까요?"
+        : "The title changed. Rename the note '" + target.relPath + "' to '" + rel + "'?")) {
+        target.saving = false;
+        delete state.brainSaveCbs[reqId];
+        setStatus(ko ? "저장하지 않았습니다." : "Not saved.", false);
+        return;
+      }
       post({
         type: "desktop:saveBrainNote",
         reqId: reqId,
         relPath: editingVault || !renamed ? target.relPath : "",
-        title: editingVault ? rel : rel.replace(/\.md$/i, ""),
-        content: noteBody.value
+        renameFrom: moving ? target.relPath : "",
+        base: target.base,
+        overwrite: overwrite === true,
+        // 사용자가 본 다른 쪽 내용(지워졌으면 null) — 그 뒤에 또 바뀌었으면 호스트가 다시 묻는다.
+        seen: overwrite === true ? target.other : undefined,
+        title: editingVault || moving ? rel : rel.replace(/\.md$/i, ""),
+        content: sentContent
       });
     }
-    saveNoteBtn.addEventListener("click", saveNote);
+    saveNoteBtn.addEventListener("click", function () { saveNote(false); });
+    keepMineBtn.addEventListener("click", function () { conflictBar.style.display = "none"; saveNote(true); });
+    cancelSaveBtn.addEventListener("click", function () { conflictBar.style.display = "none"; setStatus(ko ? "저장하지 않았습니다. 편집 중인 글은 그대로입니다." : "Not saved. Your text is still here.", false); });
+    loadOtherBtn.addEventListener("click", function () {
+      conflictBar.style.display = "none";
+      noteDirty = false;
+      if (typeof note.other === "string") {
+        noteBody.value = note.other;
+        note.base = noteBody.value;
+        setStatus(ko ? "바뀐 내용을 불러왔습니다." : "Loaded the changed text.", false);
+      } else {
+        note = openedNote("", "", true);
+        noteTitleIn.value = "";
+        noteBody.value = "";
+        setStatus("", false);
+        doSearch();
+      }
+    });
+    delNoteBtn.addEventListener("click", function () {
+      var target = note;
+      if (!target.relPath) {
+        setStatus(ko ? "지울 노트를 목록에서 먼저 고르세요." : "Pick the note to delete in the list first.", true);
+        return;
+      }
+      if (!window.confirm(ko ? "이 노트를 지울까요? " + (noteTitleIn.value || target.relPath) : "Delete the note '" + (noteTitleIn.value || target.relPath) + "'?")) return;
+      var reqId = ++state.brainSaveSeq;
+      state.brainSaveCbs[reqId] = function (r) {
+        if (r.saveError) {
+          setStatus((ko ? "지우지 못했습니다: " : "Not deleted: ") + r.saveError, true);
+          return;
+        }
+        if (note === target) {
+          note = openedNote("", "", true);
+          noteDirty = false;
+          conflictBar.style.display = "none";
+          noteTitleIn.value = "";
+          noteBody.value = "";
+        }
+        setStatus(r.deleted, false);
+        lastTruncated = r;
+        renderNotes(r.notes || []);
+      };
+      post({ type: "desktop:deleteBrainNote", reqId: reqId, relPath: target.relPath });
+    });
 
     var foot = el("div", { class: "connect-desktop-actions" });
     var closeB = el("button", { type: "button" }, I.TEXT.close);
@@ -4071,8 +4359,9 @@
         if (r.model) meta.push(r.model);
         if (r.tokensPerSec) meta.push("⚡ " + r.tokensPerSec + " tok/s");
         if (typeof r.ttftMs === "number") meta.push("TTFT " + (r.ttftMs / 1000).toFixed(2) + "s");
-        if (r.iterations) meta.push(r.iterations + " turns");
-        meta.push(r.stop_reason || "ok");
+        if (r.iterations) meta.push(ko ? r.iterations + "턴" : r.iterations + (r.iterations === 1 ? " turn" : " turns"));
+        // 멈춘 실행은 멈췄다고 말한다. 이유 없는 기록은 끝을 적지 못한 실행이다(49차 BUG-057).
+        meta.push(stopReasonLabel(r.stop_reason));
         head.appendChild(el("span", { class: "connect-desktop-badge is-muted", style: "font-size:10.5px" }, meta.join(" · ")));
         card.appendChild(head);
         if (r.final_text) {
@@ -4254,6 +4543,7 @@
     lastEnhLocale = locale;
     ko = String(locale).toLowerCase().indexOf("ko") === 0;
     if (I.applyLanguage) I.applyLanguage(locale);
+    if (document.getElementById("connectEnhPromptBar")) renderPromptLibraryBar(); // 템플릿 단추도 바로 새 언어로 (49차 BUG-085).
     if (toolbarRefs) {
       toolbarRefs.undoBtn.title = ko ? "최근 AI 파일 변경 되돌리기 (Undo) — 작업 폴더 기준이라 대화를 바꿔도 유지됩니다" : "Undo last AI file changes (per work folder; kept across chats)";
       toolbarRefs.undoBtn.setAttribute("aria-label", toolbarRefs.undoBtn.title);
@@ -4361,6 +4651,7 @@
           hideUsageCheckCards();
         } else if (peek.type === "streamStart") {
           state.dropStreamAfterStop = false;
+          state.lastUsageMetrics = null; // 새 실행의 답에 앞 실행의 속도를 붙이지 않는다 (49차 BUG-080).
           hideEmergencyBanner();
           setRunningIndicator(true);
         } else if (peek.type === "clearChat" || peek.type === "sessionRestored" || peek.type === "restoreMessages") {
@@ -4441,6 +4732,7 @@
           var mcount = Array.isArray(obj.value) ? obj.value.length : (Array.isArray(obj.models) ? obj.models.length : 0);
           state.connection.modelsCount = mcount;
           if (mcount > 0) state.connection.ok = true;
+          keepUnlistedModel(obj.value, obj.selected);
           syncEmptyModelPlaceholder();
         } else if (obj && obj.type === "desktopSession") {
           setDesktopSession(Boolean(obj.active), obj.background);
@@ -4726,7 +5018,7 @@
       if (card.querySelector(".allow-run")) return;
       var actions = card.querySelector(".permission-actions");
       if (!actions) return;
-      var labelText = String(request.allowForRunLabel || (ko ? "이번 실행만 허용" : "Allow for this run"));
+      var labelText = String(request.allowForRunLabel || (ko ? "이번 실행 동안 모두 허용" : "Allow everything for this run"));
       var allowRunBtn = el("button", { type: "button", class: "permission-button allow-run" }, labelText);
       var allowOnceBtn = actions.querySelector(".allow-once");
       if (allowOnceBtn && allowOnceBtn.nextSibling) {

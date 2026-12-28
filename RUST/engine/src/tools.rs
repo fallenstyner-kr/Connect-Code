@@ -352,7 +352,7 @@ pub fn run_log_specs() -> Vec<ToolSpec> {
         // G-03 — 원본 EXTRA_TOOL_SPECS 의 apply_agent_merge (write-light).
         ToolSpec {
             name: "apply_agent_merge".into(),
-            description: "Main-agent mode: integrate completed sub-agent work into the working tree. Safety-gated: only merges when the working tree is clean and the merge is conflict-free; otherwise it reports the branches for manual merge and changes nothing. Use { all: true } to merge every completed task.".into(),
+            description: "Main-agent mode: integrate completed sub-agent work into the working tree. Safety-gated: only merges when nothing is staged, uncommitted changes do not touch the files being merged, and the merge is conflict-free; otherwise it says why and changes nothing. Merge before you edit files yourself. Pass the taskIds that delegate_task returned; { all: true } covers only the tasks of the current request.".into(),
             permission: "write".into(),
             aliases: vec!["applyAgentMerge".into()],
             required: vec![],
@@ -399,28 +399,28 @@ pub fn office_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "excel_read".into(),
-            description: "Read cell values from one sheet of a workspace .xlsx file (A1 range). Omit sheet to read the first one; the result lists all sheet names.".into(),
+            description: "Read cell values from one sheet of a workspace .xlsx file (A1 range). Omit sheet to read the first one; the result lists all sheet names. Dates and times come back as 2026-12-27 / 13:45 with the stored number in `raw`; a formula that has not been calculated yet comes back without a value.".into(),
             permission: "read".into(),
             aliases: vec!["excelRead".into()],
             required: vec!["path".into()],
         },
         ToolSpec {
             name: "excel_create".into(),
-            description: "Create a NEW .xlsx workbook in the workspace (refuses to overwrite).".into(),
+            description: "Create a NEW .xlsx workbook in the workspace (refuses to overwrite). For a real date or time pass a cell like {\"type\":\"date\",\"value\":\"2026-12-27\"} (also \"time\": \"13:45\", \"datetime\").".into(),
             permission: "write".into(),
             aliases: vec!["excelCreate".into()],
             required: vec!["path".into(), "sheets".into()],
         },
         ToolSpec {
             name: "excel_edit_cells".into(),
-            description: "Change specific cells in an EXISTING workspace .xlsx file, preserving every other part.".into(),
+            description: "Change specific cells in an EXISTING workspace .xlsx file, preserving every other part. For a real date or time use type \"date\" (value \"2026-12-27\"), \"time\" (\"13:45\") or \"datetime\".".into(),
             permission: "write".into(),
             aliases: vec!["excelEditCells".into()],
             required: vec!["path".into(), "sheet".into(), "edits".into()],
         },
         ToolSpec {
             name: "ppt_create".into(),
-            description: "Create a NEW .pptx presentation in the workspace (refuses to overwrite).".into(),
+            description: "Create a NEW .pptx presentation in the workspace (refuses to overwrite). Content that does not fit a slide continues on further slides.".into(),
             permission: "write".into(),
             aliases: vec!["pptCreate".into()],
             required: vec!["path".into(), "slides".into()],
@@ -454,7 +454,7 @@ pub fn cowork_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "docx_read".into(),
-            description: "Read the paragraph text of a workspace .docx file.".into(),
+            description: "Read the text of a workspace .docx file: paragraphs, table rows as | cell | cell |, plus headers, footers, footnotes and text boxes.".into(),
             permission: "read".into(),
             aliases: vec!["docxRead".into()],
             required: vec!["path".into()],
@@ -608,7 +608,7 @@ fn spec_to_definition(spec: &ToolSpec) -> Value {
                         "type": "object",
                         "properties": {
                             "cell": { "type": "string" },
-                            "type": { "type": "string", "enum": ["string", "number", "boolean", "blank"] },
+                            "type": { "type": "string", "enum": ["string", "number", "boolean", "blank", "date", "time", "datetime"] },
                             "value": {}
                         },
                         "required": ["cell"]
@@ -784,29 +784,41 @@ pub fn tool_definitions() -> Vec<Value> {
 
 /// 도구 가시성 정책 — 원본 `ToolVisibilityPolicy` 핵심.
 /// 모드(권한)에 따라 모델을 위해 노출할 도구를 걸러낸다.
-/// - `readOnly` — 읽기 도구만.
+/// - `readOnly` — 읽기 도구와 할 일 목록(모델의 내부 메모).
+/// - PLAN — 위에 더해 질문(`ask_user_question`). PLAN 이 거절하는 도구는 처음부터 보이지 않는다 (49차 BUG-025).
 /// - 그 외 — 전부(쓰기·인터랙티브 포함).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisibilityMode {
     ReadOnly,
+    Plan,
     Full,
+}
+
+/// `mode` 에서 모델에게 줄 도구인가.
+fn tool_offered(mode: VisibilityMode, reg: &ToolRegistry, name: &str) -> bool {
+    if mode == VisibilityMode::Full || name == "todo_write" {
+        return true;
+    }
+    reg.get(name).is_some_and(|s| s.permission == "read" || (mode == VisibilityMode::Plan && s.permission == "interactive"))
 }
 
 /// `mode` 에 맞는 도구 정의만 반환 — 원본 `ToolVisibilityPolicy`.
 pub fn visible_definitions(mode: VisibilityMode) -> Vec<Value> {
     match mode {
         VisibilityMode::Full => tool_definitions(),
-        VisibilityMode::ReadOnly => {
+        VisibilityMode::ReadOnly | VisibilityMode::Plan => {
             let reg = base_registry();
             tool_definitions()
                 .into_iter()
-                .filter(|d| {
-                    let name = d["function"]["name"].as_str().unwrap_or("");
-                    reg.get(name).map(|s| s.permission == "read").unwrap_or(false)
-                })
+                .filter(|d| tool_offered(mode, &reg, d["function"]["name"].as_str().unwrap_or("")))
                 .collect()
         }
     }
+}
+
+/// "Second Brain 활성화"(`secondBrain.enabled`) — 설정 창처럼 적지 않았으면 꺼짐.
+pub(crate) fn second_brain_on(raw: &Value) -> bool {
+    raw.pointer("/secondBrain/enabled").and_then(Value::as_bool) == Some(true)
 }
 
 /// 설정 상태를 반영해 미구성/비활성 통합 스텁 도구를 스키마에서 숨긴다 (`BUG-027`).
@@ -831,6 +843,8 @@ pub fn visible_definitions_with_settings(mode: VisibilityMode, raw: &Value) -> V
                 "telegram_status" => tg_on,
                 "otel_status" => otel_on,
                 "oauth_status" => oauth_on,
+                // 49차 BUG-121: Second Brain 을 끄면 노트 도구를 주지 않는다.
+                "brain_write" | "brain_query" | "brain_read" => second_brain_on(raw),
                 _ => true,
             }
         })
@@ -875,6 +889,7 @@ pub fn unavailable_tool_names(raw: &Value, cwd: &Path) -> Vec<&'static str> {
 pub type DetachedJob = Box<dyn FnOnce() -> ToolOutcome + Send + 'static>;
 
 /// H-1: 네트워크 · 언어 서버 · 외부 프로세스를 기다려 수십 초 걸릴 수 있는 읽기 전용 도구.
+/// 노트 검색 · 읽기는 볼트 전체를 읽는다(49차 BUG-055) — 큰 볼트 · 느린 드라이브에서 중지가 들어야 한다.
 pub fn is_slow_readonly_tool(name: &str) -> bool {
     matches!(
         name,
@@ -889,6 +904,15 @@ pub fn is_slow_readonly_tool(name: &str) -> bool {
             | "lsp_symbols"
             | "grep"
             | "glob"
+            // 큰 · 망가진 문서는 읽는 데 몇 초가 걸린다 — 그동안에도 중지가 들어야 한다.
+            | "excel_describe"
+            | "excel_read"
+            | "ppt_describe"
+            | "ppt_read_text"
+            | "docx_read"
+            | "pdf_read"
+            | "brain_query"
+            | "brain_read"
     )
 }
 
@@ -968,13 +992,9 @@ pub fn visible_definitions_compact(mode: VisibilityMode) -> Vec<Value> {
         .into_iter()
         .filter(|d| {
             let name = d["function"]["name"].as_str().unwrap_or("");
-            if !CORE_TOOLS.contains(&name) {
-                return false;
-            }
-            match mode {
-                VisibilityMode::ReadOnly => reg.get(name).map(|s| s.permission == "read").unwrap_or(false),
-                VisibilityMode::Full => true,
-            }
+            // 아주 작은 창의 읽기 전용은 읽기 도구만 싣는다(할 일 목록은 불러도 동작한다).
+            let spare = mode == VisibilityMode::ReadOnly && name == "todo_write";
+            CORE_TOOLS.contains(&name) && !spare && tool_offered(mode, &reg, name)
         })
         .map(|mut d| {
             if let Some(desc) = d["function"]["description"].as_str() {
@@ -1472,6 +1492,10 @@ impl ToolExecutor {
     /// 매 호출마다 새 SQLite WAL 커넥션을 여는 대신 세션 동안 하나를 재사용한다. 여는 데
     /// 실패하면(디스크 오류 등) 조용히 생략한다(기존 `ContextStore::open` 호출부와 동일한 동작).
     pub fn store_file_fact(&mut self, cwd: &Path, path: &str, fingerprint: &str, content: &str) {
+        // 저장을 끄면 어느 경로로 불러도 파일 내용을 남기지 않는다.
+        if self.settings.as_ref().is_some_and(|s| !crate::context_store::enabled(&s.raw)) {
+            return;
+        }
         if let Some(store) = self.context_store_for(cwd) {
             let _ = store.store_file_fact(path, fingerprint, content);
         }
@@ -1566,37 +1590,13 @@ impl ToolExecutor {
     /// 설정 경로 목록을 순회하며 manifest 를 찾고, 도구 스펙을 레지스트리에 올리고,
     /// 실행은 플러그인 매니페스트를 통해 샌드박스로 라우팅한다.
     pub fn register_plugin_tools(&mut self, workspace_root: &Path) -> usize {
-        let plugins = self
-            .settings
-            .as_ref()
-            .map(|s| &s.raw)
-            .unwrap_or(&serde_json::Value::Null);
-        let plugins = plugins
-            .pointer("/integrations/plugins")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let plugins_enabled = plugins.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-        let mut paths: Vec<std::path::PathBuf> = if plugins_enabled {
-            plugins
-                .get("paths")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|p| p.as_str())
-                        .map(|p| crate::tools::resolve(workspace_root, p))
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let null = serde_json::Value::Null;
+        let raw = self.settings.as_ref().map(|s| &s.raw).unwrap_or(&null);
+        // 49차 BUG-022: 스위치를 끄거나 `/plugin disable` 한 플러그인의 도구는 등록하지 않는다.
+        let mut paths = crate::claude_compat::active_plugin_paths(workspace_root, raw);
         // Claude Code 호환 계층에서 탐색된 애드온 중 tools 선언이 있는 경로도 합류한다
-        // (전역 ~/.claude 플러그인은 opt-in 설정이 켜졌을 때만 포함; 워크스페이스 로컬·등록 애드온은 항상 허용).
-        let include_global_claude = self
-            .settings
-            .as_ref()
-            .map(|s| crate::claude_compat::auto_load_global_claude_plugins(&s.raw))
-            .unwrap_or(false);
+        // (전역 ~/.claude 플러그인은 opt-in 설정이 켜졌을 때만 포함).
+        let scope = crate::claude_compat::Scope::of(raw);
         // 사용자 것: 설정이 가리키는 작업 폴더 밖 경로와 Claude Code 에 설치된 전역 플러그인.
         // 그 밖(작업 폴더 안, 작업 폴더의 등록 목록)은 작업 폴더에서 온 것이다.
         let mut from_workspace: Vec<std::path::PathBuf> = paths
@@ -1604,12 +1604,8 @@ impl ToolExecutor {
             .filter(|p| crate::exec_trust::is_inside(workspace_root, p))
             .cloned()
             .collect();
-        for addon in crate::claude_compat::discover_claude_addons_scoped(
-            workspace_root,
-            None,
-            include_global_claude,
-        ) {
-            if addon.has_plugin_tools && (plugins_enabled || addon.source == "registered") {
+        for addon in crate::claude_compat::discover_claude_addons_scoped(workspace_root, None, scope) {
+            if addon.has_plugin_tools {
                 let pb = std::path::PathBuf::from(&addon.root_dir);
                 if !addon.source.starts_with("claude-")
                     || crate::exec_trust::is_inside(workspace_root, &pb)
@@ -1686,7 +1682,7 @@ impl ToolExecutor {
     fn record_freshness(&mut self, tool: &str, input: &Value, result: &Value, path: &str, fingerprint: &str) {
         match tool {
             "read_file" => {
-                let start = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
+                let start = whole_number(&input["offset"]).unwrap_or(1).max(1) as usize;
                 let total = result["totalLines"].as_u64().map(|t| t as usize);
                 let truncated = result["truncated"].as_bool().unwrap_or(false);
                 let end = if truncated {
@@ -1794,8 +1790,8 @@ impl ToolExecutor {
         // 건드리지 않는다 — 지난 실제 읽기 때 이미 기록된 지문이 그대로 유효하다.)
         if name == "read_file" {
             let path = input["path"].as_str().unwrap_or("");
-            let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
-            let limit = input["limit"].as_u64().map(|l| l as usize);
+            let offset = whole_number(&input["offset"]).unwrap_or(1).max(1) as usize;
+            let limit = whole_number(&input["limit"]).map(|l| l as usize);
             if !path.is_empty() {
                 if let Some((len, mtime_nanos)) = stat_signature(cwd, path) {
                     if self.file_read_cache.is_unchanged(path, len, mtime_nanos, offset, limit) {
@@ -1850,17 +1846,8 @@ impl ToolExecutor {
                             // plan/02 §B.2: `read_file`이 매번 새 SQLite WAL 커넥션을 열지 않고
                             // 세션에 캐시된 `ToolExecutor::context_store`로 1회만 색인한다.
                             if name == "read_file" {
-                                let cs_enabled = self
-                                    .settings
-                                    .as_ref()
-                                    .and_then(|s| s.raw.get("contextStore"))
-                                    .and_then(|c| c.get("enabled"))
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(true);
-                                if cs_enabled {
-                                    if let Some(body) = outcome.result.get("content").and_then(|v| v.as_str()) {
-                                        self.store_file_fact(cwd, path, fp, body);
-                                    }
+                                if let Some(body) = outcome.result.get("content").and_then(|v| v.as_str()) {
+                                    self.store_file_fact(cwd, path, fp, body);
                                 }
                             }
                         }
@@ -1868,8 +1855,8 @@ impl ToolExecutor {
                     if name == "read_file" {
                         // plan/02 §B.3: 이번 라운드가 실제로 디스크를 읽었으니, 다음 번
                         // 같은 범위 재읽기를 단축할 수 있게 서명을 남긴다.
-                        let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
-                        let limit = input["limit"].as_u64().map(|l| l as usize);
+                        let offset = whole_number(&input["offset"]).unwrap_or(1).max(1) as usize;
+                        let limit = whole_number(&input["limit"]).map(|l| l as usize);
                         if let Some((len, mtime_nanos)) = stat_signature(cwd, path) {
                             self.file_read_cache.mark_read(path, len, mtime_nanos, offset, limit);
                         }
@@ -1884,8 +1871,8 @@ impl ToolExecutor {
     pub(crate) fn try_read_file_cached(&self, cwd: &Path, raw_input: &Value) -> Option<ToolOutcome> {
         let input = normalize_tool_input(raw_input);
         let path = input["path"].as_str().unwrap_or("");
-        let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
-        let limit = input["limit"].as_u64().map(|l| l as usize);
+        let offset = whole_number(&input["offset"]).unwrap_or(1).max(1) as usize;
+        let limit = whole_number(&input["limit"]).map(|l| l as usize);
         if path.is_empty() {
             return None;
         }
@@ -1918,21 +1905,12 @@ impl ToolExecutor {
             .or_else(|| file_fingerprint(cwd, path));
         if let Some(ref fp) = fp {
             self.record_freshness("read_file", &input, &outcome.result, path, fp);
-            let cs_enabled = self
-                .settings
-                .as_ref()
-                .and_then(|s| s.raw.get("contextStore"))
-                .and_then(|c| c.get("enabled"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            if cs_enabled {
-                if let Some(body) = outcome.result.get("content").and_then(|v| v.as_str()) {
-                    self.store_file_fact(cwd, path, fp, body);
-                }
+            if let Some(body) = outcome.result.get("content").and_then(|v| v.as_str()) {
+                self.store_file_fact(cwd, path, fp, body);
             }
         }
-        let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
-        let limit = input["limit"].as_u64().map(|l| l as usize);
+        let offset = whole_number(&input["offset"]).unwrap_or(1).max(1) as usize;
+        let limit = whole_number(&input["limit"]).map(|l| l as usize);
         if let Some((len, mtime_nanos)) = stat_signature(cwd, path) {
             self.file_read_cache.mark_read(path, len, mtime_nanos, offset, limit);
         }
@@ -1981,6 +1959,23 @@ pub(crate) fn todo_items(input: &Value) -> Result<Vec<Value>, String> {
         }
     }
     Err("items must be an array of todo objects (a JSON-encoded array string is also accepted); the todo list was left unchanged".to_string())
+}
+
+/// 0 이상의 정수 인자. 글자로 준 숫자(`"20"`)도 받는다.
+pub(crate) fn whole_number(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())
+}
+
+/// 할 일 항목의 글 — 모델마다 다른 이름을 쓴다 (49차 BUG-074: 화면과 이어 가기 안내에 `?` 가 보였다).
+pub(crate) fn todo_text(item: &Value) -> String {
+    if let Some(s) = item.as_str() {
+        return s.to_string();
+    }
+    ["title", "content", "text", "task", "description", "step", "name", "activeForm"]
+        .iter()
+        .find_map(|k| item[*k].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("(untitled)")
+        .to_string()
 }
 
 /// 스키마 검증 — 필수 파라미터 존재.
@@ -2055,6 +2050,19 @@ fn validate_input(name: &str, input: &Value) -> Option<String> {
     if name == "todo_write" {
         if let Err(e) = todo_items(input) {
             return Some(e);
+        }
+    }
+    // 읽지 못하는 숫자는 말없이 무시되어 다른 구간이 나왔다(BUG-114).
+    let numbers: &[&str] = match name {
+        "read_file" | "glob" => &["offset", "limit"],
+        "grep" => &["offset", "head_limit", "context"],
+        "bash" => &["timeout"],
+        _ => &[],
+    };
+    for k in numbers {
+        let left_out = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+        if input.get(*k).is_some_and(|v| !left_out(v) && whole_number(v).is_none()) {
+            return Some(format!("parameter {k} must be a whole number (0 or more), got {}; nothing was done", input[*k]));
         }
     }
     // 문자열이어야 하는 값에 객체·배열 등이 오면 빈 문자열로 읽혀 파일이 비워졌다(BUG-002).
@@ -2202,8 +2210,8 @@ fn execute_with_options(
     match name {
         "read_file" => {
             let path = input["path"].as_str().unwrap_or("");
-            let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
-            let limit = input["limit"].as_u64().map(|l| l as usize);
+            let offset = whole_number(&input["offset"]).unwrap_or(1).max(1) as usize;
+            let limit = whole_number(&input["limit"]).map(|l| l as usize);
             // B-07: limit 0 은 빈 내용에 `nextOffset` 만 돌려줘 같은 호출을 되풀이하게 만든다.
             if limit == Some(0) {
                 return ToolOutcome::err("limit must be at least 1", json!({ "path": path }));
@@ -2297,7 +2305,7 @@ fn execute_with_options(
                         "lossy": decoded.lossy,
                     });
                     if decoded.lossy {
-                        res["warning"] = json!("일부 바이트를 손실 없이 디코딩할 수 없었습니다(비UTF-8/손상 바이트).");
+                        res["warning"] = json!(damage_warning(path, &decoded.text, decoded.encoding, 1));
                     }
                     // qwen-code 비교조사(2026-12-05, plan/02 §3 B.1): 이미 계산한 지문을 결과에
                     // 실어 보내, `ToolExecutor::execute`의 사후 `record_seen`이 또 디스크를 읽어
@@ -2342,38 +2350,48 @@ fn execute_with_options(
                     return ToolOutcome::err(format!("mkdir failed: {e}"), json!({ "path": path }));
                 }
             }
+            let mut result = json!({ "path": path });
             let out_bytes: Vec<u8> = if p.is_file() {
-                if let Ok(existing) = std::fs::read(&p) {
-                    if let Ok(orig) = decode_file_with_meta(&existing) {
-                        if content.contains('\u{FFFD}') && !orig.lossy {
-                            return ToolOutcome::err(
-                                "refusing to overwrite intact file with U+FFFD replacement characters",
-                                json!({ "path": path }),
-                            );
-                        }
-                        let (text, line_ending) = if keeps_own_line_endings(&orig) {
-                            (restore_line_endings(&orig.text, content), LineEnding::Mixed)
-                        } else {
-                            (content.to_string(), orig.line_ending)
-                        };
-                        match encode_or_refuse(&text, orig.encoding, line_ending, path) {
-                            Ok(b) => b,
-                            Err(refused) => return refused,
-                        }
-                    } else {
-                        content.as_bytes().to_vec()
+                // 지금 내용을 모르면 인코딩과 줄바꿈을 지킬 수 없다.
+                let orig = match std::fs::read(&p).and_then(|existing| decode_file_with_meta(&existing)) {
+                    Ok(orig) => orig,
+                    Err(e) => {
+                        return ToolOutcome::err(
+                            format!("nothing was written: the existing file could not be read — {}", io_error_reason(&e)),
+                            json!({ "path": path }),
+                        )
                     }
+                };
+                let marks = content.matches('\u{FFFD}').count();
+                if orig.lossy {
+                    if orig.encoding == FileEncoding::AnsiCodePage || marks > 0 {
+                        return damaged_file_refusal(&orig, path);
+                    }
+                    let (count, _) = damaged_places(&orig.text);
+                    result["warning"] = json!(crate::i18n::tr(
+                        &format!("'{path}' 에 있던 깨진 글자 {count}곳이 이번 저장으로 없어졌습니다. 원래 파일은 되돌리기로 되살릴 수 있습니다."),
+                        &format!("This save removed the {count} damaged character(s) that '{path}' had. Undo brings the original file back."),
+                    ));
+                } else if marks > orig.text.matches('\u{FFFD}').count() {
+                    return ToolOutcome::err(
+                        "refusing to overwrite intact file with U+FFFD replacement characters",
+                        json!({ "path": path }),
+                    );
+                }
+                let (text, line_ending) = if keeps_own_line_endings(&orig) {
+                    (restore_line_endings(&orig.text, content), LineEnding::Mixed)
                 } else {
-                    content.as_bytes().to_vec()
+                    (content.to_string(), orig.line_ending)
+                };
+                match encode_or_refuse(&text, orig.encoding, line_ending, path) {
+                    Ok(b) => b,
+                    Err(refused) => return refused,
                 }
             } else {
                 content.as_bytes().to_vec()
             };
             match crate::storage::write_user_file(&p, &out_bytes) {
-                Ok(()) => ToolOutcome::ok(
-                    format!("wrote {} bytes", out_bytes.len()),
-                    json!({ "path": path }),
-                ),
+                Ok(()) => ToolOutcome::ok(format!("wrote {} bytes", out_bytes.len()), result),
                 Err(e) => ToolOutcome::err(format!("write failed: {}", io_error_reason(&e)), json!({ "path": path })),
             }
         }
@@ -2401,16 +2419,17 @@ fn execute_with_options(
                 Err(e) => return ToolOutcome::err(format!("decode failed: {e}"), json!({ "path": path })),
             };
             if decoded.lossy {
-                return ToolOutcome::err(
-                    "file bytes could not be decoded losslessly — refusing edit to avoid corruption",
-                    json!({ "path": path }),
-                );
+                return damaged_file_refusal(&decoded, path);
             }
             let original = decoded.text.replace("\r\n", "\n");
             // unified patch 지원 — patch 필드가 있으면 patch_file 로 처리.
             if let Some(patch) = input["patch"].as_str() {
-                if patch_sections(patch).len() > 1 {
+                let sections = patch_sections(patch);
+                if sections.len() > 1 {
                     return ToolOutcome::err("edit_file patches one file — use patch_file for a multi-file patch", json!({ "path": path }));
+                }
+                if sections.first().is_some_and(|s| s.create) && !original.is_empty() {
+                    return create_refusal(path);
                 }
                 let applied = if decoded.line_ending == LineEnding::Mixed {
                     apply_patch_preserving_mixed(&decoded.text, patch)
@@ -2549,9 +2568,9 @@ fn execute_with_options(
             run_patch_file(input["patch"].as_str().unwrap_or(""), cwd)
         }
         "glob" => {
-            let pattern = input["pattern"].as_str().unwrap_or("");
-            let offset = input["offset"].as_u64().unwrap_or(0) as usize;
-            let limit = input["limit"].as_u64().map(|l| l as usize).unwrap_or(1000);
+            let raw_pattern = input["pattern"].as_str().unwrap_or("");
+            let offset = whole_number(&input["offset"]).unwrap_or(0) as usize;
+            let limit = whole_number(&input["limit"]).map(|l| l as usize).unwrap_or(1000);
             let sub_path = input["path"].as_str().map(str::trim).filter(|s| !s.is_empty());
             let search_root = match sub_path {
                 Some(p) => {
@@ -2565,6 +2584,12 @@ fn execute_with_options(
                     resolved
                 }
                 None => cwd.to_path_buf(),
+            };
+            // `path` 안의 상대 패턴과 작업 폴더 기준 패턴을 둘 다 받으므로, 바깥인지도 두 기준으로 본다.
+            let relative = relative_glob(&search_root, raw_pattern).or_else(|why| relative_glob(cwd, raw_pattern).map_err(|_| why));
+            let pattern = match &relative {
+                Ok(p) => p.as_str(),
+                Err(why) => return ToolOutcome::err(why.clone(), json!({ "pattern": raw_pattern })),
             };
             // plan/04 §3.1: 루프 진입 전 `globset::GlobSet`을 1회만 선형 DFA로 컴파일해
             // 매 파일 중괄호 전개 + O(2^n) 백트래킹을 완전히 제거한다.
@@ -2584,25 +2609,16 @@ fn execute_with_options(
             let recent_cutoff = now_nanos.saturating_sub(24 * 3600 * 1_000_000_000);
             let mut matched: Vec<(String, u128)> = Vec::new();
             let mut walk_truncated = false;
+            let relative_to = |base: &Path, f: &Path| {
+                let rel = f.strip_prefix(base).unwrap_or(f).to_string_lossy().replace('\\', "/");
+                rel.trim_start_matches("./").to_string()
+            };
+            let wanted = |f: &Path| {
+                (sub_path.is_some() && glob_set.is_match(relative_to(&search_root, f))) || glob_set.is_match(relative_to(cwd, f))
+            };
             let push_if_match = |f: &Path, meta: Option<std::fs::Metadata>, matched: &mut Vec<(String, u128)>| {
-                let rel_from_cwd = f
-                    .strip_prefix(cwd)
-                    .unwrap_or(f)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let rel_from_cwd_norm = rel_from_cwd.trim_start_matches("./");
-                let rel_match = if sub_path.is_some() {
-                    let rel_from_root = f
-                        .strip_prefix(&search_root)
-                        .unwrap_or(f)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let rel_from_root_norm = rel_from_root.trim_start_matches("./");
-                    glob_set.is_match(rel_from_root_norm) || glob_set.is_match(rel_from_cwd_norm)
-                } else {
-                    glob_set.is_match(rel_from_cwd_norm)
-                };
-                if rel_match {
+                if wanted(f) {
+                    let rel_from_cwd = f.strip_prefix(cwd).unwrap_or(f).to_string_lossy().replace('\\', "/");
                     let mtime = meta
                         .or_else(|| std::fs::metadata(f).ok())
                         .and_then(|m| m.modified().ok())
@@ -2666,15 +2682,21 @@ fn execute_with_options(
             let page: Vec<String> = matched[offset..end].iter().map(|(p, _)| p.clone()).collect();
             let is_truncated = walk_truncated || end < total;
             let next_offset: Value = if end < total { json!(end) } else { Value::Null };
-            ToolOutcome::ok(
-                format!("{} matches", total),
-                json!({
-                    "paths": page,
-                    "total": total,
-                    "truncated": is_truncated,
-                    "nextOffset": next_offset,
-                }),
-            )
+            let mut result = json!({
+                "paths": page,
+                "total": total,
+                "truncated": is_truncated,
+                "nextOffset": next_offset,
+            });
+            let mut message = format!("{total} matches");
+            if total == 0 {
+                let missing = || sub_path.is_none().then(|| missing_folder(cwd, pattern)).flatten();
+                if let Some(note) = missing().or_else(|| why_nothing_matched(&search_root, pattern, wanted)) {
+                    message = format!("{message}; {note}");
+                    result["note"] = json!(note);
+                }
+            }
+            ToolOutcome::ok(message, result)
         }
         "grep" => {
             let pattern = input["pattern"].as_str().unwrap_or("");
@@ -2704,11 +2726,19 @@ fn execute_with_options(
             } else {
                 pattern
             };
-            let number = |key: &str| input[key].as_u64().map(|n| n.min(usize::MAX as u64) as usize);
+            let number = |key: &str| whole_number(&input[key]).map(|n| n.min(usize::MAX as u64) as usize);
+            let mut filter = None;
             let glob = match input["glob"].as_str().or_else(|| input["include"].as_str()).map(str::trim).filter(|g| !g.is_empty()) {
-                Some(g) => match compile_glob_set(g) {
+                Some(g) => match relative_glob(&search_root, g)
+                    .or_else(|why| relative_glob(cwd, g).map_err(|_| why))
+                    .and_then(|g| {
+                        let set = compile_glob_set(&g).map_err(|e| format!("invalid glob pattern: {e}"));
+                        filter = Some(g);
+                        set
+                    })
+                {
                     Ok(set) => Some(set),
-                    Err(e) => return ToolOutcome::err(format!("invalid glob pattern: {e}"), json!({ "glob": g })),
+                    Err(e) => return ToolOutcome::err(e, json!({ "glob": g })),
                 },
                 None => None,
             };
@@ -2724,6 +2754,7 @@ fn execute_with_options(
                 offset: number("offset").unwrap_or(0).min(100_000),
                 limit: number("head_limit").unwrap_or(GREP_DEFAULT_LIMIT).clamp(1, GREP_MAX_LIMIT),
                 glob,
+                secrets: (!may_read_secrets(settings)).then(Default::default),
             };
             match grep_workspace_in(cwd, &search_root, pattern, case_sensitive, &options) {
                 Ok(found) => {
@@ -2736,6 +2767,13 @@ fn execute_with_options(
                     let mut message = format!("{} {noun} in {} files", found.matches.len(), found.scanned);
                     let mut result = json!({ "scannedFiles": found.scanned, "truncated": found.truncated });
                     result[key] = json!(found.matches);
+                    let skipped_secrets = options.secrets.as_ref().and_then(|s| s.lock().ok()).is_some_and(|s| !s.is_empty());
+                    if let Some(filter) = filter.filter(|_| found.scanned == 0 && found.skipped_large.is_empty() && !skipped_secrets && search_root.is_dir()) {
+                        if let Some(note) = why_nothing_matched(&search_root, &filter, |f| glob_wants(f, cwd, &search_root, &options)) {
+                            message = format!("{message}; {note}");
+                            result["note"] = json!(note);
+                        }
+                    }
                     if !found.skipped_large.is_empty() {
                         let shown: Vec<&String> = found.skipped_large.iter().take(20).collect();
                         let note = format!(
@@ -2747,6 +2785,20 @@ fn execute_with_options(
                         result["warning"] = json!(note);
                         result["skippedLargeFiles"] = json!(shown);
                     }
+                    let secrets = options.secrets.as_ref().and_then(|s| s.lock().ok()).map(|s| s.iter().take(20).cloned().collect::<Vec<_>>()).unwrap_or_default();
+                    if !secrets.is_empty() {
+                        let note = format!(
+                            "{} sensitive file(s) (keys, passwords) were NOT searched: {} — pass one as `path` to search it (the user is asked first)",
+                            options.secrets.as_ref().and_then(|s| s.lock().ok()).map_or(0, |s| s.len()),
+                            secrets.join(", ")
+                        );
+                        message = format!("{message}; {note}");
+                        result["warning"] = json!(match result["warning"].as_str() {
+                            Some(earlier) => format!("{earlier}; {note}"),
+                            None => note,
+                        });
+                        result["skippedSensitiveFiles"] = json!(secrets);
+                    }
                     ToolOutcome::ok(message, result)
                 }
                 Err(e) => ToolOutcome::err(format!("invalid regex pattern: {e} (to search plain text, set fixed=true)"), json!({ "pattern": pattern })),
@@ -2757,7 +2809,7 @@ fn execute_with_options(
                 return ToolOutcome::denied("readOnly mode: bash is disabled");
             }
             let command = input["command"].as_str().unwrap_or("");
-            let timeout = clamp_timeout(input["timeout"].as_u64());
+            let timeout = clamp_timeout(whole_number(&input["timeout"]));
             run_bash(command, cwd, Duration::from_secs(timeout))
         }
         "list_dir" => {
@@ -2800,9 +2852,6 @@ fn execute_with_options(
             }
         }
         "todo_write" => {
-            if permission == PermissionMode::ReadOnly {
-                return ToolOutcome::denied("readOnly mode: writes are disabled");
-            }
             let items = match todo_items(input) {
                 Ok(items) => items,
                 Err(e) => return ToolOutcome::err(e, json!({})),
@@ -2877,7 +2926,10 @@ fn execute_with_options(
         },
         // ast-grep 도구 — 원본 `astGrepTools`(ast_grep.rs).
         "ast_grep_search" => {
-            let (ok, v) = crate::ast_grep::ast_grep_search(input, cwd);
+            let (ok, mut v) = crate::ast_grep::ast_grep_search(input, cwd);
+            if !may_read_secrets(settings) {
+                crate::ast_grep::withhold_secret_files(&mut v, input, cwd);
+            }
             ToolOutcome {
                 ok,
                 result: v,
@@ -2887,7 +2939,10 @@ fn execute_with_options(
             }
         }
         "ast_grep_preview" => {
-            let (ok, v) = crate::ast_grep::ast_grep_preview(input, cwd);
+            let (ok, mut v) = crate::ast_grep::ast_grep_preview(input, cwd);
+            if !may_read_secrets(settings) {
+                crate::ast_grep::withhold_secret_files(&mut v, input, cwd);
+            }
             ToolOutcome {
                 ok,
                 result: v,
@@ -2992,10 +3047,10 @@ fn execute_with_options(
                 ),
                 "ppt_create" => crate::office::ppt_create(&path, &input["slides"]),
                 "ppt_describe" => crate::office::ppt_describe(&path),
-                "ppt_read_text" => crate::office::ppt_read_text(
-                    &path,
-                    input["slide"].as_u64().map(|v| v as usize),
-                ),
+                "ppt_read_text" => match crate::office::parse_slide_number(&input["slide"]) {
+                    Ok(slide) => crate::office::ppt_read_text(&path, slide),
+                    Err(e) => crate::office::OfficeResult::err(e),
+                },
                 _ => unreachable!("office tool"),
             };
             ToolOutcome {
@@ -3058,6 +3113,9 @@ fn execute_with_options(
             ToolOutcome { ok, result, message, policy_denied: None, images: Vec::new() }
         }
         "brain_write" | "brain_query" | "brain_read" => {
+            if settings.is_some_and(|s| !second_brain_on(&s.raw)) {
+                return ToolOutcome::denied("Second Brain is turned off (setting secondBrain.enabled), so note tools are unavailable and nothing was saved. Continue without them.");
+            }
             if name == "brain_write" && permission == PermissionMode::ReadOnly {
                 return ToolOutcome::denied("readOnly mode: writes are disabled");
             }
@@ -3223,7 +3281,7 @@ fn execute_with_options(
             let name = input["name"].as_str().unwrap_or("");
             let mut index = build_active_skill_index(cwd, settings);
             index.retain_model_invocable();
-            let r = index.search_input(name, query, input["limit"].as_u64().map(|l| l as usize));
+            let r = index.search_input(name, query, whole_number(&input["limit"]).map(|l| l as usize));
             ToolOutcome::ok(
                 format!("skill lookup ok — {}", r["total"].as_u64().unwrap_or(0)),
                 r,
@@ -3546,16 +3604,8 @@ pub fn build_desktop_skills_index_cached(
             collect_skill_root_stamps(&resolve(cwd, p), 0, &mut stamps);
         }
     }
-    let plugins_enabled = cfg
-        .pointer("/integrations/plugins/enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    if plugins_enabled {
-        if let Some(ppaths) = cfg.pointer("/integrations/plugins/paths").and_then(|a| a.as_array()) {
-            for p in ppaths.iter().filter_map(|v| v.as_str()) {
-                collect_skill_root_stamps(&resolve(cwd, p), 0, &mut stamps);
-            }
-        }
+    for p in crate::claude_compat::active_plugin_paths(cwd, cfg) {
+        collect_skill_root_stamps(&p, 0, &mut stamps);
     }
     let claude_compat_skills_on = cfg.pointer("/integrations/claudeCompat/enabled").and_then(|v| v.as_bool()).unwrap_or(true)
         && cfg.pointer("/integrations/claudeCompat/loadSkills").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -3644,9 +3694,11 @@ pub fn build_desktop_skills_index_cached(
 
     // 엔진 목록과 같게 — 작업 폴더의 `SKILL.md`(바로 아래 한 단계까지)도 보인다.
     if let Ok(entries) = std::fs::read_dir(cwd) {
-        for path in entries.flatten().map(|e| e.path()) {
+        let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
             let file = if path.is_dir() { path.join("SKILL.md") } else { path };
-            if file.is_file() && file.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md")) {
+            if file.is_file() && is_skill_md(&file) {
                 add_file_for_view(&file, &mut seen_paths, &mut index);
             }
         }
@@ -3657,13 +3709,9 @@ pub fn build_desktop_skills_index_cached(
             roots.push(resolve(cwd, p));
         }
     }
-    if plugins_enabled {
-        if let Some(ppaths) = cfg.pointer("/integrations/plugins/paths").and_then(|a| a.as_array()) {
-            let resolved_paths: Vec<PathBuf> = ppaths
-                .iter()
-                .filter_map(|v| v.as_str())
-                .map(|p| resolve(cwd, p))
-                .collect();
+    {
+        let resolved_paths = crate::claude_compat::active_plugin_paths(cwd, cfg);
+        if !resolved_paths.is_empty() {
             let mut loader = crate::plugin::PluginLoader::new();
             for plugin in loader.load(&resolved_paths).loaded {
                 if !plugin.skill_paths.is_empty() {
@@ -3691,7 +3739,8 @@ pub fn build_desktop_skills_index_cached(
             .map(|r| r.name.trim().to_lowercase())
             .filter(|n| !n.is_empty())
             .collect();
-        for rec in crate::claude_compat::discover_claude_skills_scoped(cwd, claude_home, include_global) {
+        let scope = crate::claude_compat::Scope { global_home: include_global, plugins: crate::claude_compat::plugins_enabled(cfg) };
+        for rec in crate::claude_compat::discover_claude_skills_scoped(cwd, claude_home, scope) {
             let p = PathBuf::from(&rec.path);
             let canon = std::fs::canonicalize(&p)
                 .unwrap_or(p)
@@ -3733,6 +3782,7 @@ pub fn build_desktop_skills_index_cached(
 
 /// plan/02 §3 B.1: 2 MiB 초과 대용량 파일의 `offset`/`limit` 구간을 전체 메모리 적재 없이
 /// `BufReader` 단일 패스로 읽어 반환한다. UTF-16 BOM 이 감지되면 `None` 을 돌려 기존 디코더로 폴백한다.
+/// UTF-8 인지 ANSI 코드 페이지인지는 끝까지 읽은 뒤 `decode_file_with_meta` 와 같은 기준으로 정한다.
 #[allow(clippy::too_many_arguments)]
 fn try_read_file_streaming_slice(
     p: &Path,
@@ -3755,7 +3805,6 @@ fn try_read_file_streaming_slice(
         return None;
     }
     let has_utf8_bom = n >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF;
-    let encoding = if has_utf8_bom { "utf-8-bom" } else { "utf-8" };
 
     // 처음으로 되감고 단일 패스로 라인 스킵/수집 + (10MiB 이하일 때만) SHA-256 계산
     let file = std::fs::File::open(p).ok()?;
@@ -3778,10 +3827,11 @@ fn try_read_file_streaming_slice(
     let start_idx = offset.saturating_sub(1);
     let end_idx = limit.map(|l| start_idx.saturating_add(l));
     let mut total_lines: usize = 0;
-    let mut collected: Vec<String> = Vec::new();
+    let mut window: Vec<Vec<u8>> = Vec::new();
     let mut saw_crlf = false;
     let mut saw_lf = false;
-    let mut lossy = false;
+    let mut evidence = (0usize, 0usize);
+    let mut fits_ansi = !has_utf8_bom;
     let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
 
     loop {
@@ -3805,18 +3855,40 @@ fn try_read_file_streaming_slice(
             saw_lf = true;
             slice = &slice[..slice.len() - 1];
         }
+        if !slice.is_ascii() {
+            let (good, broken) = utf8_evidence(slice);
+            evidence = (evidence.0 + good, evidence.1 + broken);
+            fits_ansi = fits_ansi && !decode_acp_bytes(slice).1;
+        }
         let in_window = total_lines >= start_idx && end_idx.map(|e| total_lines < e).unwrap_or(true);
         if in_window {
-            match std::str::from_utf8(slice) {
-                Ok(s) => collected.push(s.to_string()),
-                Err(_) => {
-                    lossy = true;
-                    collected.push(String::from_utf8_lossy(slice).into_owned());
-                }
-            }
+            window.push(slice.to_vec());
         }
         total_lines += 1;
     }
+
+    let encoding = if has_utf8_bom {
+        FileEncoding::Utf8Bom
+    } else if evidence.1 == 0 || is_damaged_utf8(evidence, fits_ansi) {
+        FileEncoding::Utf8
+    } else {
+        FileEncoding::AnsiCodePage
+    };
+    let mut lossy = false;
+    let collected: Vec<String> = window
+        .into_iter()
+        .map(|line| {
+            if encoding == FileEncoding::AnsiCodePage {
+                let (text, line_lossy) = decode_acp_bytes(&line);
+                lossy |= line_lossy;
+                return text;
+            }
+            String::from_utf8(line).unwrap_or_else(|e| {
+                lossy = true;
+                String::from_utf8_lossy(e.as_bytes()).into_owned()
+            })
+        })
+        .collect();
 
     let line_ending = if saw_crlf && !saw_lf { "crlf" } else { "lf" };
     let actual_end = start_idx + collected.len();
@@ -3831,12 +3903,12 @@ fn try_read_file_streaming_slice(
         "totalLines": total_lines,
         "truncated": truncated,
         "nextOffset": next_offset,
-        "encoding": encoding,
+        "encoding": encoding.as_str(),
         "lineEnding": line_ending,
         "lossy": lossy,
     });
     if lossy {
-        res["warning"] = json!("일부 바이트를 손실 없이 디코딩할 수 없었습니다(비UTF-8/손상 바이트).");
+        res["warning"] = json!(damage_warning(path, &content, encoding, start_idx + 1));
     }
     if let Some(ref fp_hex) = fp {
         res["fingerprint"] = json!(fp_hex);
@@ -3896,7 +3968,7 @@ fn agent_branch_risks(cwd: &Path, task_id: &str) -> BranchRisks {
     let Some(out) = out.ok().filter(|o| o.status.success()) else {
         // 바뀌는 내용을 읽지 못한 브랜치가 병합될 수 있으면 "위험 없음" 으로 보지 않는다(확인을 받는다).
         if crate::p13_merge::is_git_repo_in(cwd)
-            && matches!(crate::p13_merge::branch_state(cwd, &branch), crate::p13_merge::BranchState::Open(_))
+            && matches!(crate::p13_merge::branch_state(cwd, &branch), crate::p13_merge::BranchState::Open(_) | crate::p13_merge::BranchState::Unknown)
         {
             risks.opaque.push(format!("(could not inspect {branch})"));
         }
@@ -3932,6 +4004,199 @@ pub fn completed_agent_task_ids(cwd: &Path) -> Vec<String> {
         .collect()
 }
 
+/// 작업 폴더(상태 폴더)별로, 지금 지시가 시작될 때 이미 있던 위임 작업.
+static OLDER_TASKS: std::sync::Mutex<Vec<(PathBuf, std::collections::HashSet<String>)>> = std::sync::Mutex::new(Vec::new());
+
+/// 49차 BUG-026: 지시가 시작될 때 부른다 — `all:true` 가 앞 지시가 남긴 작업을 말없이 합치거나 그것에 걸려 늘 거절되지 않게 한다.
+pub(crate) fn note_prompt_start(cwd: &Path) {
+    let mut ids: std::collections::HashSet<String> =
+        crate::p18_compact::ParallelAgentTaskStore::load(cwd).list().iter().map(|t| t.id.clone()).collect();
+    ids.extend(background_task_ids().lock().unwrap_or_else(|e| e.into_inner()).keys().cloned());
+    let key = crate::storage::root(cwd);
+    let mut older = OLDER_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+    older.retain(|(k, _)| k != &key);
+    older.push((key, ids));
+}
+
+fn older_tasks(cwd: &Path) -> std::collections::HashSet<String> {
+    let key = crate::storage::root(cwd);
+    let older = OLDER_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+    older.iter().find(|(k, _)| k == &key).map(|(_, ids)| ids.clone()).unwrap_or_default()
+}
+
+/// 기록에 있는 위임 작업의 id.
+pub fn agent_task_ids(cwd: &Path) -> std::collections::HashSet<String> {
+    crate::p18_compact::ParallelAgentTaskStore::load(cwd).list().iter().map(|t| t.id.clone()).collect()
+}
+
+/// 하위 에이전트가 바꿨지만 작업 폴더에 들어오지 않은 것 — 어느 브랜치 · 폴더에 있는지 사용자에게 알린다.
+/// `known`(이미 있었거나 알린 작업)에 없는 작업만 보고, 본 것은 `known` 에 넣는다.
+pub fn unmerged_agent_work_notice(cwd: &Path, known: &mut std::collections::HashSet<String>) -> Option<String> {
+    let worktrees = crate::storage::root(cwd).join("worktrees");
+    let (mut lines, mut on_branch, mut stashed) = (Vec::new(), false, false);
+    for t in crate::p18_compact::ParallelAgentTaskStore::load(cwd).list() {
+        if !known.insert(t.id.clone()) {
+            continue;
+        }
+        for name in t.left_elsewhere.iter().filter(|name| !is_taken_over(cwd, name)) {
+            let stash = name.starts_with(crate::multiedit::STASH);
+            *(if stash { &mut stashed } else { &mut on_branch }) = true;
+            lines.push(format!("- {name}"));
+        }
+        if t.status == "merged" {
+            continue;
+        }
+        let unfinished = if t.status == "completed" { String::new() } else { crate::i18n::tr(" (끝내지 못한 작업)", " (unfinished)") };
+        let (branch, dir) = (format!("connect-medit/{}", t.id), worktrees.join(&t.id));
+        if !t.changed_paths.is_empty() {
+            use crate::p13_merge::BranchState::{Open, Unknown};
+            if matches!(crate::p13_merge::branch_state(cwd, &branch), Open(_) | Unknown) {
+                on_branch = true;
+                lines.push(format!("- {branch}: {}{unfinished}", crate::multiedit::short_list(&t.changed_paths, 5)));
+            }
+        } else if non_git_worktree_has_files(&dir) && (t.status != "completed" || !dir.join(".git").exists()) {
+            lines.push(format!("- {}{unfinished}", dir.display()));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let mut message = crate::i18n::tr(
+        "하위 에이전트가 바꾼 것이 작업 폴더에 들어오지 않고 아래에 남아 있습니다.",
+        "Changes made by sub-agents are not in the workspace. They are kept here:",
+    );
+    message.push_str(&format!("\n{}", lines.join("\n")));
+    if on_branch {
+        message.push_str(&crate::i18n::tr(
+            "\n`git diff HEAD...<브랜치>` 로 보고 `git merge <브랜치>` 로 합칠 수 있습니다. 합쳐 달라고 요청해도 됩니다.",
+            "\nLook at a branch with `git diff HEAD...<branch>` and merge it with `git merge <branch>`, or ask for it to be merged.",
+        ));
+    }
+    if stashed {
+        message.push_str(&crate::i18n::tr(
+            "\nstash 는 `git stash show -p -u <번호>` 로 보고 `git stash apply <번호>` 로 가져옵니다.",
+            "\nLook at a stash with `git stash show -p -u <id>` and take it with `git stash apply <id>`.",
+        ));
+    }
+    Some(message)
+}
+
+/// 하위 에이전트가 따로 남긴 것(`left_elsewhere`)이 이미 작업 폴더의 브랜치에 들어왔거나 없어졌는가. git 이 답하지 않으면 아니다.
+fn is_taken_over(cwd: &Path, name: &str) -> bool {
+    let git = |args: &[&str]| {
+        crate::safe_git::output_within(crate::safe_git::SafeGit::new(cwd).command().args(args), crate::safe_git::GIT_QUICK_TIMEOUT).ok()
+    };
+    match name.strip_prefix(crate::multiedit::STASH) {
+        Some(id) => git(&["stash", "list", "--format=%H"])
+            .is_some_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).lines().any(|line| line.starts_with(id))),
+        // 1 은 "들어 있지 않다" 다. 없는 이름은 128 이다.
+        None => git(&["merge-base", "--is-ancestor", name, "HEAD"]).is_some_and(|o| o.status.code() != Some(1)),
+    }
+}
+
+/// 아직 끝을 기록하지 않은 하위 에이전트의 폴더(`since` 뒤에 만들었고 비어 있지 않은 것) — 지금 일하고 있거나, 엔진이
+/// 강제로 끝났다.
+pub fn unrecorded_agent_folders(cwd: &Path, since: std::time::SystemTime) -> Vec<PathBuf> {
+    let known = agent_task_ids(cwd);
+    let Ok(folders) = std::fs::read_dir(crate::storage::root(cwd).join("worktrees")) else { return Vec::new() };
+    folders
+        .flatten()
+        .filter(|e| !known.contains(&*e.file_name().to_string_lossy()))
+        .filter(|e| e.metadata().is_ok_and(|m| m.is_dir() && m.created().is_ok_and(|at| at >= since)))
+        .map(|e| e.path())
+        .filter(|dir| non_git_worktree_has_files(dir))
+        .collect()
+}
+
+/// 엔진이 강제로 끝나 기록되지 못한 하위 에이전트의 작업 — 하던 일이 커밋되지 않은 채 그 폴더에 있다.
+pub fn cut_off_agent_work_notice(cwd: &Path, since: std::time::SystemTime) -> Option<String> {
+    let left: Vec<String> =
+        unrecorded_agent_folders(cwd, since).iter().filter(|dir| !is_untouched_checkout(dir)).map(|dir| format!("- {}", dir.display())).collect();
+    (!left.is_empty()).then(|| {
+        format!(
+            "{}\n{}",
+            crate::i18n::tr(
+                "하위 에이전트가 일을 끝내기 전에 실행이 멈춰, 하던 작업이 병합되지 않고 아래 폴더에 남아 있습니다.",
+                "The run ended before the sub-agents finished, so their unfinished work was not merged. It is kept in:",
+            ),
+            left.join("\n")
+        )
+    })
+}
+
+/// 하위 에이전트가 아무것도 바꾸지 않은 git 워크트리인가(읽기만 하는 에이전트, 아직 쓰기 전에 끊긴 것). git 이 답하지
+/// 않으면 아니다 — 있는 작업을 말하지 않는 것보다 낫다.
+fn is_untouched_checkout(dir: &Path) -> bool {
+    if !dir.join(".git").exists() {
+        return false;
+    }
+    let lines = |args: &[&str]| {
+        crate::safe_git::output_within(crate::safe_git::SafeGit::new(dir).command().args(args), crate::safe_git::GIT_QUICK_TIMEOUT)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|line| !line.trim().is_empty()).count())
+    };
+    // 만들 때 HEAD 기록에 까닭이 적힌 줄은 하나뿐이다(git 에 따라 빈 줄이 하나 더 있다). 커밋·브랜치 바꾸기·stash 는 줄을
+    // 더한다. 기록을 남기지 않는 설정이면 알 수 없다.
+    lines(&["status", "--porcelain", "-uall", "--ignored"]) == Some(0)
+        && lines(&["reflog", "--format=%H", "HEAD"]).is_some_and(|n| n > 0)
+        && lines(&["reflog", "--format=%gs", "HEAD"]).is_some_and(|n| n <= 1)
+}
+
+/// 병합 대상인가 — 이름을 댄 작업이거나, `all` 일 때 이번 지시의 작업.
+fn merge_selects(id: &str, ids: &[String], all: bool, older: &std::collections::HashSet<String>) -> bool {
+    ids.iter().any(|i| i == id) || (all && !older.contains(id))
+}
+
+/// git 이 답한 경로(저장소 맨 위 기준)를 작업 폴더 기준으로 바꾼다 — git 프로세스를 늘리지 않고 맨 위를 찾는다.
+fn workspace_relative(cwd: &Path, files: Vec<String>) -> Vec<String> {
+    let prefix = crate::multiedit::repo_root(cwd)
+        .and_then(|root| cwd.strip_prefix(root).ok())
+        .map(|below| below.components().map(|c| format!("{}/", c.as_os_str().to_string_lossy())).collect::<String>())
+        .unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for file in files {
+        let path = match file.strip_prefix(&prefix) {
+            Some(inside) => inside.to_string(),
+            None => format!("{}{file}", "../".repeat(prefix.matches('/').count())),
+        };
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// 병합하라고 한 작업 가운데 아직 끝나지 않은 것이 있는가(배경 위임).
+pub(crate) fn agent_merge_is_waiting(input: &Value, cwd: &Path) -> bool {
+    let ids = merge_task_ids(input);
+    if ids.is_empty() || running_background_jobs() == 0 {
+        return false;
+    }
+    let store = crate::p18_compact::ParallelAgentTaskStore::load(cwd);
+    ids.iter().any(|id| !store.list().iter().any(|t| &t.id == id) && dependency_state(cwd, id) != DependencyState::Unknown)
+}
+
+/// `apply_agent_merge` 가 바꿀 파일(작업 폴더 기준 경로) — 병합 전 상태를 되돌리기에 남긴다 (49차 BUG-026).
+pub(crate) fn agent_merge_changed_files(input: &Value, cwd: &Path) -> Vec<String> {
+    let (ids, all) = (merge_task_ids(input), input["all"].as_bool().unwrap_or(false));
+    let older = older_tasks(cwd);
+    let mut out: Vec<String> = Vec::new();
+    for t in crate::p18_compact::ParallelAgentTaskStore::load(cwd).list() {
+        if t.status != "completed" || !merge_selects(&t.id, &ids, all, &older) {
+            continue;
+        }
+        // 병합이 실제로 바꿀 것 — HEAD 가 이름을 바꾼 파일은 새 이름이다. 이미 합친 브랜치는 빈 목록이 나온다.
+        // git 이 답하지 못하면 작업 기록의 목록을 쓴다.
+        match crate::p13_merge::merge_changes(cwd, &format!("connect-medit/{}", t.id)) {
+            Some((_, changes)) => out.extend(changes.into_iter().map(|(_, path)| path)),
+            None => out.extend(t.effective_changed_paths().to_vec()),
+        }
+    }
+    // 지금 폴더인 자리도 담는다 — 병합이 폴더를 파일로 바꾸면 되돌리기가 그 파일을 지워야 한다.
+    workspace_relative(cwd, out)
+}
+
 /// `apply_agent_merge` 의 입력에는 파일이 없어 확인 규칙(삭제 · 민감 파일)이 걸리지 않는다 — 병합될 브랜치의 그런
 /// 파일을 권한 판정(과 승인 카드)용 입력에만 채운다.
 pub fn agent_merge_permission_input(input: &Value, cwd: &Path) -> Value {
@@ -3941,8 +4206,9 @@ pub fn agent_merge_permission_input(input: &Value, cwd: &Path) -> Value {
     }
     let (ids, all) = (merge_task_ids(input), input["all"].as_bool().unwrap_or(false));
     let (mut sensitive, mut deleted, mut opaque) = (Vec::new(), Vec::new(), Vec::new());
+    let older = older_tasks(cwd);
     for t in crate::p18_compact::ParallelAgentTaskStore::load(cwd).list() {
-        if t.status == "completed" && (all || ids.contains(&t.id)) {
+        if t.status == "completed" && merge_selects(&t.id, &ids, all, &older) {
             let r = agent_branch_risks(cwd, &t.id);
             sensitive.extend(r.sensitive);
             deleted.extend(r.deleted);
@@ -3984,12 +4250,35 @@ pub fn dispatch_apply_agent_merge_with_cancel(
             json!({}),
         );
     }
+    let older = older_tasks(cwd);
+    // 앞 지시가 남긴 미병합 작업 — `all` 에는 넣지 않고 이름을 알린다.
+    let left_out: Vec<String> = if all {
+        crate::p18_compact::ParallelAgentTaskStore::load(cwd)
+            .list()
+            .iter()
+            .filter(|t| t.status == "completed" && !t.changed_paths.is_empty() && !merge_selects(&t.id, &ids, all, &older))
+            // git 이 답하지 못한 것도 이름을 알린다 — 없는 셈 치면 아직 남은 작업을 말하지 않는다.
+            .filter(|t| {
+                let state = crate::p13_merge::branch_state(cwd, &format!("connect-medit/{}", t.id));
+                matches!(state, crate::p13_merge::BranchState::Open(_) | crate::p13_merge::BranchState::Unknown)
+            })
+            .map(|t| format!("{} ({})", t.id, t.title))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let left_note = (!left_out.is_empty()).then(|| {
+        format!(
+            "Not included — left from an earlier request: {}. Merge them only if the user wants that, by passing these taskIds.",
+            left_out.join(", ")
+        )
+    });
     let load_records = |ids: &[String]| -> Vec<crate::p18_compact::ParallelAgentTask> {
         crate::p18_compact::ParallelAgentTaskStore::load(cwd)
             .list()
             .iter()
             .filter(|t| matches!(t.status.as_str(), "completed" | "merged"))
-            .filter(|t| all || ids.iter().any(|i| i == &t.id))
+            .filter(|t| merge_selects(&t.id, ids, all, &older))
             .cloned()
             .collect()
     };
@@ -4023,7 +4312,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
             let deadline = Instant::now() + Duration::from_secs(20);
             while !pending.is_empty() && running_background_jobs() > 0 && Instant::now() < deadline {
                 if cancel_rx.map(|rx| *rx.borrow()).unwrap_or(false) {
-                    return ToolOutcome::err("사용자가 실행을 중지했습니다.", json!({ "aborted": true, "pending": pending }));
+                    return ToolOutcome::err(&crate::i18n::stopped_by_user(), json!({ "aborted": true, "pending": pending }));
                 }
                 std::thread::sleep(Duration::from_millis(300));
                 records = load_records(&ids);
@@ -4049,6 +4338,8 @@ pub fn dispatch_apply_agent_merge_with_cancel(
     // 병합할 것만 고른다 — 이미 들어간 작업·바꾼 것이 없는 작업·브랜치가 사라진 작업은 충돌 판정에 넣지 않는다.
     let in_repo = crate::p13_merge::is_git_repo_in(cwd);
     let mut branches: Vec<crate::p13_merge::BranchChanges> = Vec::new();
+    // 병합이 바꿀 파일을 git 에서 못 읽은 브랜치가 있으면 커밋 안 한 변경과 겹치는지 판단할 수 없다.
+    let mut files_unknown = false;
     let (mut already, mut no_changes, mut missing): (Vec<String>, Vec<String>, Vec<String>) = Default::default();
     let mut landed: Vec<String> = Vec::new();
     for t in &records {
@@ -4075,14 +4366,47 @@ pub fn dispatch_apply_agent_merge_with_cancel(
                     already.push(t.id.clone());
                     continue;
                 }
-                crate::p13_merge::BranchState::Open(actual) => files = actual.unwrap_or(files),
+                crate::p13_merge::BranchState::Open(actual) => {
+                    files_unknown |= actual.is_none();
+                    files = actual.unwrap_or(files);
+                }
+                crate::p13_merge::BranchState::Unknown => files_unknown = true,
             }
         }
         branches.push(crate::p13_merge::BranchChanges { branch, task_id: t.id.clone(), files, depends_on: t.depends_on.clone() });
     }
     mark_tasks_merged(cwd, &landed);
+    // 49차 BUG-026: 무시되는 이름으로 쓴 파일은 병합해도 오지 않는다 — 남겨 둔 워크트리에서 읽어 결과에도 적는다.
+    let not_arrived = || -> Option<String> {
+        let worktrees = crate::storage::root(cwd).join("worktrees");
+        let notes: Vec<String> = crate::p18_compact::ParallelAgentTaskStore::load(cwd)
+            .list()
+            .iter()
+            .filter(|t| merge_selects(&t.id, &ids, all, &older))
+            .map(|t| worktrees.join(&t.id))
+            .filter(|dir| dir.join(".git").exists())
+            .filter_map(|dir| match crate::multiedit::ignored_new_files(&dir) {
+                Some(files) if files.is_empty() => None,
+                Some(files) => Some(format!("{} (in {})", crate::multiedit::short_list(&files, 10), dir.display())),
+                None => Some(format!("git did not answer, so look for such files in {}", dir.display())),
+            })
+            .collect();
+        (!notes.is_empty()).then(|| format!("NOT merged, because git ignores these names: {}. Copy the ones that are needed into the workspace.", notes.join("; ")))
+    };
     if branches.is_empty() {
         let mut result = json!({ "merged": [], "failed": [] });
+        let ignored_note = not_arrived();
+        if let Some(note) = &ignored_note {
+            result["not_merged_ignored_files"] = json!(note);
+        }
+        let noted = |message: String| match &left_note {
+            Some(note) => format!("{message} {note}"),
+            None => message,
+        };
+        if let Some(note) = &left_note {
+            result["left_from_earlier_requests"] = json!(left_out);
+            result["note"] = json!(note);
+        }
         for (key, list) in [("unknown", &unknown), ("pending", &pending), ("failed_tasks", &failed_tasks), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
             if !list.is_empty() {
                 result[key] = json!(list);
@@ -4100,8 +4424,8 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         if pending.is_empty() && deferred.is_empty() && unknown.is_empty() && !records.is_empty() {
             let message = "apply_agent_merge: nothing to merge — every matching task is already merged or changed no files.";
             // 성공한 도구는 모델에게 `result` 만 간다 — 왜 비었는지 거기에도 적는다.
-            result["note"] = json!(message);
-            return ToolOutcome::ok(message.to_string(), result);
+            result["note"] = json!(noted(message.to_string()));
+            return ToolOutcome::ok(noted(message.to_string()), result);
         }
         let mut waiting = Vec::new();
         if !deferred.is_empty() {
@@ -4114,7 +4438,10 @@ pub fn dispatch_apply_agent_merge_with_cancel(
             waiting.push(format!("still running: {} — call apply_agent_merge again once it finishes", pending.join(", ")));
         }
         if !failed_tasks.is_empty() {
-            waiting.push(format!("failed, so there is nothing to merge: {}", failed_tasks.join(", ")));
+            waiting.push(format!(
+                "failed, so not merged: {} (work it did before failing, if any, is on branch connect-medit/<taskId>)",
+                failed_tasks.join(", ")
+            ));
         }
         if !unknown.is_empty() {
             waiting.push(unknown_task_note(&unknown));
@@ -4124,9 +4451,13 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         } else {
             format!("No matching completed agent tasks to merge yet. {}.", waiting.join("; "))
         };
-        return ToolOutcome::ok(message, result);
+        let message = match &ignored_note {
+            Some(note) => format!("{message} {note}"),
+            None => message,
+        };
+        return ToolOutcome::ok(noted(message), result);
     }
-    let tree = if in_repo {
+    let mut tree = if in_repo {
         match crate::p13_merge::execute_git_status_in(Some(cwd)) {
             Ok(files) => crate::p13_merge::TreeStatus { modified_files: files },
             Err(e) => return ToolOutcome::err(e, json!({})),
@@ -4134,6 +4465,30 @@ pub fn dispatch_apply_agent_merge_with_cancel(
     } else {
         crate::p13_merge::TreeStatus { modified_files: vec![] }
     };
+    if !tree.is_clean() && files_unknown {
+        // 겹치는지 모르는 채로 사용자의 변경을 탓하지 않는다.
+        let again: Vec<&str> = branches.iter().map(|b| b.task_id.as_str()).collect();
+        return ToolOutcome::err(
+            &format!(
+                "apply_agent_merge: nothing merged — git did not say which files the sub-agents changed, so it is not known whether they overlap the uncommitted changes in the workspace. Call apply_agent_merge again with taskIds [{}]. Do not redo the sub-agents' work.",
+                again.join(", ")
+            ),
+            json!({ "merged": [], "failed": branches.iter().map(|b| b.branch.as_str()).collect::<Vec<_>>() }),
+        );
+    }
+    // 49차 BUG-026: 같은 턴에 메인이 다른 파일을 고쳤다고 합치지 못하면 위임한 일이 버려진다. 겹치지 않으면 그대로 두고 합친다.
+    let mut kept_changes = false;
+    if !tree.is_clean() {
+        let merging: Vec<String> = branches.iter().flat_map(|b| b.files.iter().cloned()).collect();
+        match crate::p13_merge::blocking_changes(cwd, &merging) {
+            Ok(blocking) if blocking.is_empty() => {
+                kept_changes = true;
+                tree.modified_files.clear();
+            }
+            Ok(blocking) => tree.modified_files = blocking,
+            Err(e) => return ToolOutcome::err(e, json!({})),
+        }
+    }
     let mut r = crate::p13_merge::apply_agent_merge_in(Some(cwd), &tree, &branches, &ids, all);
     let ok = r["ok"].as_bool().unwrap_or(false);
     let merged_ids: Vec<String> = r["merged"]
@@ -4141,18 +4496,37 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         .map(|a| a.iter().filter_map(|b| b.as_str()?.strip_prefix("connect-medit/").map(str::to_string)).collect())
         .unwrap_or_default();
     mark_tasks_merged(cwd, &merged_ids);
-    for (key, list) in [("unknown", &unknown), ("pending", &pending), ("failed_tasks", &failed_tasks), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
+    missing.extend(r["missing"].as_array().into_iter().flatten().filter_map(|b| b.as_str().map(str::to_string)));
+    for (key, list) in [("unknown", &unknown), ("pending", &pending), ("failed_tasks", &failed_tasks), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing), ("left_from_earlier_requests", &left_out)] {
         if !list.is_empty() {
             r[key] = json!(list);
         }
+    }
+    // 병합이 실제로 바꾼 파일(HEAD 가 이름을 바꿨으면 새 이름). 모르면 브랜치의 목록.
+    let merged_paths: Vec<String> = match r.as_object_mut().and_then(|o| o.remove("changed")) {
+        Some(list) => serde_json::from_value(list).unwrap_or_default(),
+        None => branches.iter().filter(|b| merged_ids.contains(&b.task_id)).flat_map(|b| b.files.iter().cloned()).collect(),
+    };
+    let changed_files = workspace_relative(cwd, merged_paths);
+    if !changed_files.is_empty() {
+        r["changed_files"] = json!(changed_files);
     }
     if r["reason"].as_str() == Some("working tree not clean") {
         let shown: Vec<&str> = tree.modified_files.iter().take(5).map(|l| l.trim()).collect();
         let more = tree.modified_files.len().saturating_sub(shown.len());
         let tail = if more > 0 { format!(" (+{more} more)") } else { String::new() };
-        r["reason"] = json!(format!("working tree not clean — commit or stash first: {}{tail}", shown.join(", ")));
+        let again: Vec<&str> = branches.iter().map(|b| b.task_id.as_str()).collect();
+        r["reason"] = json!(format!(
+            "working tree not clean — these uncommitted changes are staged or touch files the sub-agents changed: {}{tail}. Commit or stash exactly those, then call apply_agent_merge again with taskIds [{}]. Do not redo the sub-agents' work.",
+            shown.join(", "),
+            again.join(", ")
+        ));
     }
-    let skipped_non_git = r["skipped"].as_str() == Some("workspace is not a git repo");
+    let mut skipped_non_git = r["skipped"].as_str() == Some("workspace is not a git repo");
+    if skipped_non_git && crate::multiedit::repo_root(cwd).is_some() {
+        skipped_non_git = false;
+        r["reason"] = json!("git did not answer in time — call apply_agent_merge again. Do not redo the sub-agents' work.");
+    }
     if skipped_non_git {
         let dir = crate::storage::root(&cwd).join("worktrees");
         r["warning"] = json!(non_git_delegate_warning(&dir.to_string_lossy()));
@@ -4173,15 +4547,39 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         if failed > 0 {
             message = format!("{message} — {}", r["reason"].as_str().unwrap_or(""));
         }
+        if !changed_files.is_empty() {
+            let shown: Vec<&str> = changed_files.iter().take(20).map(String::as_str).collect();
+            let more = changed_files.len() - shown.len();
+            let tail = if more > 0 { format!(" (+{more} more)") } else { String::new() };
+            message.push_str(&format!(". Changed files: {}{tail}", shown.join(", ")));
+        }
+        if kept_changes {
+            message.push_str(". Your other uncommitted changes were left as they are");
+        }
         if !merged_ids.is_empty() {
             // `/undo` 는 파일 체크포인트만 되돌린다 — 병합 커밋은 git 으로 되돌려야 한다.
-            let note = "/undo does not revert merge commits (use `git revert -m 1 <commit>`).";
+            let note = "/undo restores the merged files; the merge commit itself stays (use `git revert -m 1 <commit>` to remove it).";
             r["note"] = json!(note);
             message.push_str(&format!(". Note: {note}"));
         }
         message
     } else {
-        format!("apply_agent_merge 거절: {}", r["reason"].as_str().unwrap_or(""))
+        let reason = r["reason"].as_str().unwrap_or("");
+        crate::i18n::tr(&format!("apply_agent_merge 거절: {reason}"), &format!("apply_agent_merge refused: {reason}"))
+    };
+    let message = match &left_note {
+        Some(note) => {
+            r["earlier_note"] = json!(note);
+            format!("{message} {note}")
+        }
+        None => message,
+    };
+    let message = match not_arrived() {
+        Some(note) => {
+            r["not_merged_ignored_files"] = json!(note);
+            format!("{message} {note}")
+        }
+        None => message,
     };
     ToolOutcome { ok, result: r, message, policy_denied: None, images: Vec::new() }
 }
@@ -4248,22 +4646,9 @@ fn build_active_skill_index_uncached(
     }
     if let Some(s) = settings {
         // integrations.plugins.paths 에 지정된 모든 플러그인(Claude plugin · marketplace.json · Codex · 표준)의 스킬 경로 병합.
-        let plugins_enabled = s
-            .raw
-            .pointer("/integrations/plugins/enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if plugins_enabled {
-            if let Some(ppaths) = s
-                .raw
-                .pointer("/integrations/plugins/paths")
-                .and_then(|a| a.as_array())
-            {
-                let resolved_paths: Vec<std::path::PathBuf> = ppaths
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .map(|p| resolve(cwd, p))
-                    .collect();
+        {
+            let resolved_paths = crate::claude_compat::active_plugin_paths(cwd, &s.raw);
+            if !resolved_paths.is_empty() {
                 let mut loader = crate::plugin::PluginLoader::new();
                 let res = loader.load(&resolved_paths);
                 for plugin in res.loaded {
@@ -4313,7 +4698,11 @@ fn build_active_skill_index_uncached(
         .filter(|n| !n.is_empty())
         .collect();
     if claude_compat_skills_on {
-        for rec in crate::claude_compat::discover_claude_skills_scoped(cwd, None, include_global_claude) {
+        let scope = crate::claude_compat::Scope {
+            global_home: include_global_claude,
+            plugins: settings.map_or(true, |s| crate::claude_compat::plugins_enabled(&s.raw)),
+        };
+        for rec in crate::claude_compat::discover_claude_skills_scoped(cwd, None, scope) {
             let key = rec.name.trim().to_lowercase();
             if !key.is_empty() && !existing_names.insert(key) {
                 continue;
@@ -4377,13 +4766,15 @@ pub fn outside_read_roots(cwd: &Path, settings: &crate::config::Settings) -> Vec
 
 /// 작업 폴더가 `<사용자 폴더>/workspaces/<프로젝트>/worktrees/<id>` 이면 그 프로젝트 —
 /// 사용자 폴더의 `workspace.json` 에 적어 둔 원래 작업 폴더를 돌려준다.
-fn worktree_project(cwd: &Path) -> Option<PathBuf> {
-    let worktrees = cwd.parent()?;
-    let state = worktrees.parent()?;
-    if !worktrees.file_name().is_some_and(|n| n == "worktrees") {
-        return None;
-    }
-    crate::storage::recorded_workspace_root(state)
+pub(crate) fn worktree_project(cwd: &Path) -> Option<PathBuf> {
+    // 작업 폴더가 저장소 아래이면 하위 에이전트는 워크트리 안의 같은 하위 폴더에서 일한다.
+    cwd.ancestors().find_map(|dir| {
+        let worktrees = dir.parent()?;
+        if !worktrees.file_name().is_some_and(|n| n == "worktrees") {
+            return None;
+        }
+        crate::storage::recorded_workspace_root(worktrees.parent()?)
+    })
 }
 
 /// 번들 스킬 루트(`<root>/<skill>/SKILL.md`)를 인덱스에 더한다. 이미 같은 이름(대소문자 무시)의 스킬이
@@ -4399,40 +4790,105 @@ pub fn add_bundled_skills(index: &mut crate::p11_runtime::SkillIndex, root: &Pat
     }
 }
 
-/// 앱이 관리하는 스킬 폴더(`storage::root/skills`)에서 **목록에 오르지 못한** `SKILL.md` 와 그 사유
-/// (`(경로, 사유)`) — 본문이 없거나 읽을 수 없는 파일. 화면이 "건너뛴 스킬" 로 보여 준다(plan/16 SM-5).
-pub fn unloadable_skill_files(cwd: &Path) -> Vec<(String, String)> {
-    fn walk(dir: &Path, depth: usize, out: &mut Vec<(String, String)>) {
-        if depth > 3 {
+/// 스킬 목록이 읽는 곳의 `SKILL.md` 가운데 **목록에 오르지 못한** 것과 그 사유(`(경로, 사유)`) — 본문이
+/// 없거나 너무 크거나 읽을 수 없는 파일. 화면이 "건너뛴 스킬" 로 보여 준다(plan/16 SM-5).
+/// 읽는 곳은 `build_desktop_skills_index_cached` 와 같아야 한다.
+pub fn unloadable_skill_files(cwd: &Path, cfg: &Value) -> Vec<(String, String)> {
+    fn check(path: &Path, seen: &mut std::collections::HashSet<String>, out: &mut Vec<(String, String)>) {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !seen.insert(canon.to_string_lossy().to_lowercase()) {
             return;
         }
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, depth + 1, out);
-            } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md")) {
-                let shown = path.to_string_lossy().into_owned();
-                match crate::p11_runtime::read_skill_text(&path) {
-                    Err(e) => out.push((shown, crate::i18n::tr(&format!("읽을 수 없습니다: {e}"), &format!("Cannot be read: {e}")))),
-                    Ok(raw) => {
-                        if crate::p11_runtime::parse_skill(&raw, &shown).is_none() {
-                            out.push((
-                                shown,
-                                crate::i18n::tr(
-                                    "본문이 비어 있어 목록에서 제외되었습니다 — 본문을 채워 저장하세요.",
-                                    "Left out because the body is empty — add some instructions and save.",
-                                ),
-                            ));
-                        }
-                    }
+        let shown = path.to_string_lossy().into_owned();
+        match crate::p11_runtime::read_skill_text(path) {
+            Err(e) => out.push((shown, crate::i18n::tr(&format!("읽을 수 없습니다: {e}"), &format!("Cannot be read: {e}")))),
+            Ok(raw) => {
+                if crate::p11_runtime::parse_skill(&raw, &shown).is_none() {
+                    out.push((
+                        shown,
+                        crate::i18n::tr(
+                            "본문이 비어 있어 목록에서 제외되었습니다 — 본문을 채워 저장하세요.",
+                            "Left out because the body is empty — add some instructions and save.",
+                        ),
+                    ));
                 }
             }
         }
     }
+    fn walk(dir: &Path, depth: usize, seen: &mut std::collections::HashSet<String>, out: &mut Vec<(String, String)>) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for path in entries.flatten().map(|e| e.path()) {
+            if path.is_dir() && !skips_skill_dir(&path) {
+                walk(&path, depth + 1, seen, out);
+            } else if path.is_file() && is_skill_md(&path) {
+                check(&path, seen, out);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    walk(&crate::storage::settings_root(cwd).join("skills"), 0, &mut out);
+    // 작업 폴더의 `SKILL.md` 는 바로 아래 한 단계까지만 읽는다.
+    if let Ok(entries) = std::fs::read_dir(cwd) {
+        for path in entries.flatten().map(|e| e.path()) {
+            let file = if path.is_dir() { path.join("SKILL.md") } else { path };
+            if file.is_file() && is_skill_md(&file) {
+                check(&file, &mut seen, &mut out);
+            }
+        }
+    }
+    let mut roots = vec![crate::storage::settings_root(cwd).join("skills")];
+    if let Some(paths) = cfg.pointer("/skills/paths").and_then(|a| a.as_array()) {
+        roots.extend(paths.iter().filter_map(|v| v.as_str()).map(|p| resolve(cwd, p)));
+    }
+    let plugin_paths = crate::claude_compat::active_plugin_paths(cwd, cfg);
+    if !plugin_paths.is_empty() {
+        for plugin in crate::plugin::PluginLoader::new().load(&plugin_paths).loaded {
+            if !plugin.skill_paths.is_empty() {
+                roots.extend(plugin.skill_paths.into_iter().map(PathBuf::from));
+            } else if let Some(root) = plugin.root_directory {
+                roots.push(Path::new(&root).join("skills"));
+            }
+        }
+    }
+    let on = |key: &str| cfg.pointer(key).and_then(|v| v.as_bool()).unwrap_or(true);
+    if on("/integrations/claudeCompat/enabled") && on("/integrations/claudeCompat/loadSkills") {
+        roots.push(cwd.join(".claude").join("skills"));
+        if crate::claude_compat::auto_load_global_claude_plugins(cfg) {
+            roots.extend(crate::claude_compat::user_home_dir().map(|h| h.join(".claude").join("skills")));
+        }
+    }
+    for root in roots {
+        if root.is_file() {
+            check(&root, &mut seen, &mut out);
+        } else {
+            walk(&root, 0, &mut seen, &mut out);
+        }
+    }
+    out.sort();
     out
+}
+
+fn is_skill_md(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"))
+}
+
+/// 사용자의 스킬(공용 스킬 폴더 · 작업 폴더의 `SKILL.md`) 가운데 이름이 `name` 인 파일.
+/// 이름이 같은 스킬은 먼저 읽힌 하나만 쓰이므로, 새로 만들거나 이름을 바꿀 때 거절한다.
+pub fn user_skill_named(cwd: &Path, name: &str, except: Option<&Path>) -> Option<PathBuf> {
+    let mut index = crate::p11_runtime::SkillIndex::new();
+    load_skills_directory(&mut index, cwd);
+    load_skills_recursive(&mut index, &crate::storage::settings_root(cwd).join("skills"), 0);
+    let wanted = name.trim().to_lowercase();
+    let except = except.and_then(|p| std::fs::canonicalize(p).ok());
+    index
+        .list()
+        .iter()
+        .filter(|r| r.name.trim().to_lowercase() == wanted)
+        .map(|r| PathBuf::from(&r.path))
+        .find(|p| except.is_none() || std::fs::canonicalize(p).ok() != except)
 }
 
 fn load_skills_recursive(index: &mut crate::p11_runtime::SkillIndex, dir: &Path, depth: usize) {
@@ -4442,8 +4898,10 @@ fn load_skills_recursive(index: &mut crate::p11_runtime::SkillIndex, dir: &Path,
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    // 이름이 같으면 먼저 읽은 것이 쓰인다 — 화면 목록과 같은 순서로 읽는다.
+    let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
         if path.is_file()
             && path
                 .file_name()
@@ -4469,8 +4927,9 @@ fn load_skills_directory(index: &mut crate::p11_runtime::SkillIndex, dir: &Path)
         return 0;
     };
     let mut count = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
+    let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
         let file = if path.is_dir() { path.join("SKILL.md") } else { path.clone() };
         let fname = file.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
         if fname != "skill.md" {
@@ -4576,37 +5035,108 @@ pub fn text_prefix(data: &[u8], max: usize) -> &[u8] {
     }
 }
 
+/// (여러 바이트 UTF-8 글자 수, 깨진 조각 수).
+pub(crate) fn utf8_evidence(data: &[u8]) -> (usize, usize) {
+    data.utf8_chunks().fold((0, 0), |(good, broken), chunk| {
+        (
+            good + chunk.valid().chars().filter(|c| !c.is_ascii()).count(),
+            broken + usize::from(!chunk.invalid().is_empty()),
+        )
+    })
+}
+
+/// 올바른 UTF-8 이 아닌 글이 깨진 UTF-8 인가, ANSI 코드 페이지(예: CP949)인가.
+///
+/// 짧은 CP949 글에도 UTF-8 로 맞는 글자가 우연히 섞이므로, 코드 페이지로 온전히 읽히면(`fits_ansi`)
+/// 증거가 더 뚜렷해야 한다.
+fn is_damaged_utf8((good, broken): (usize, usize), fits_ansi: bool) -> bool {
+    if fits_ansi {
+        good > broken * 2
+    } else {
+        good > 0 && good >= broken
+    }
+}
+
+/// 한 바이트가 깨졌다고 파일 전체를 코드 페이지로 읽으면 한글이 모두 깨져 보이고, 그 글을 다시
+/// 저장하면 원문을 잃는다(BUG-003). 그런 파일은 UTF-8 로 읽고 깨진 자리만 U+FFFD 로 보인다.
+fn decode_non_utf8(data: &[u8]) -> (String, FileEncoding, bool) {
+    let (ansi, ansi_lossy) = decode_acp_bytes(data);
+    if is_damaged_utf8(utf8_evidence(data), !ansi_lossy) {
+        (String::from_utf8_lossy(data).into_owned(), FileEncoding::Utf8, true)
+    } else {
+        (ansi, FileEncoding::AnsiCodePage, ansi_lossy)
+    }
+}
+
+/// (글, 손실 여부). 짝 잃은 서로게이트와 홀로 남은 마지막 바이트도 손실이다.
+fn decode_utf16(data: &[u8], unit: fn([u8; 2]) -> u16) -> (String, bool) {
+    let mut pairs = data.chunks_exact(2);
+    let units: Vec<u16> = pairs.by_ref().map(|c| unit([c[0], c[1]])).collect();
+    let (mut text, mut lossy) = match String::from_utf16(&units) {
+        Ok(text) => (text, false),
+        Err(_) => (String::from_utf16_lossy(&units), true),
+    };
+    if !pairs.remainder().is_empty() {
+        text.push('\u{FFFD}');
+        lossy = true;
+    }
+    (text, lossy)
+}
+
+/// 손실 있게 읽은 글의 (깨진 자리 수, 첫 자리의 줄 번호).
+fn damaged_places(text: &str) -> (usize, usize) {
+    let first_line = text.find('\u{FFFD}').map_or(0, |at| text[..at].matches('\n').count() + 1);
+    (text.matches('\u{FFFD}').count(), first_line)
+}
+
+/// 손실 있게 읽었다는 안내. 모델과 사용자에게 같은 글이 간다. `line_base` 는 `text` 첫 줄의 번호.
+fn damage_warning(path: &str, text: &str, encoding: FileEncoding, line_base: usize) -> String {
+    if encoding == FileEncoding::AnsiCodePage {
+        return crate::i18n::tr(
+            &format!("'{path}': UTF-8 도 이 PC 의 문자표(예: CP949)도 아닌 글자가 있어 내용을 제대로 읽지 못했습니다."),
+            &format!("'{path}' is neither UTF-8 nor text in this PC's code page, so it was not read correctly."),
+        );
+    }
+    let (count, line) = damaged_places(text);
+    let line = line + line_base - 1;
+    crate::i18n::tr(
+        &format!("'{path}' 에 깨진 글자가 {count}곳 있습니다(첫 자리: {line}줄). 그 자리는 U+FFFD(\u{FFFD})로 보입니다."),
+        &format!("'{path}' has {count} damaged character(s), first on line {line}. They are shown as U+FFFD (\u{FFFD})."),
+    )
+}
+
+/// 손실 있게 읽히는 파일은 고치지 않는다 — 다시 저장하면 깨진 자리의 원래 바이트가 사라진다.
+fn damaged_file_refusal(file: &DecodedTextFile, path: &str) -> ToolOutcome {
+    let message = if file.encoding == FileEncoding::AnsiCodePage {
+        format!("nothing was changed: {path} is neither UTF-8 nor text in the system code page, so its real characters cannot be shown. Saving the text you read would destroy the file. Tell the user; to replace the file on purpose, delete it first.")
+    } else {
+        let (count, line) = damaged_places(&file.text);
+        format!("nothing was changed: {path} has {count} damaged character(s) (shown as U+FFFD, first on line {line}), and saving would destroy the original bytes there. Tell the user. To repair the file, write its complete text with write_file and without U+FFFD.")
+    };
+    ToolOutcome::err(message, json!({ "path": path }))
+}
+
 /// 바이트 배열을 인코딩 · BOM · 줄바꿈 메타데이터와 함께 디코딩한다.
 pub fn decode_file_with_meta(data: &[u8]) -> Result<DecodedTextFile, std::io::Error> {
     let (raw_text, encoding, lossy) = if data.starts_with(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = data[2..]
-            .chunks(2)
-            .filter(|c| c.len() == 2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        (String::from_utf16_lossy(&units), FileEncoding::Utf16LeBom, false)
+        let (text, lossy) = decode_utf16(&data[2..], u16::from_le_bytes);
+        (text, FileEncoding::Utf16LeBom, lossy)
     } else if data.starts_with(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = data[2..]
-            .chunks(2)
-            .filter(|c| c.len() == 2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        (String::from_utf16_lossy(&units), FileEncoding::Utf16BeBom, false)
+        let (text, lossy) = decode_utf16(&data[2..], u16::from_be_bytes);
+        (text, FileEncoding::Utf16BeBom, lossy)
     } else if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
         match std::str::from_utf8(&data[3..]) {
             Ok(s) => (s.to_string(), FileEncoding::Utf8Bom, false),
+            // BOM 뒤를 코드 페이지로 이어 쓴 파일(PowerShell 5.1 의 `Add-Content`)도 있다.
             Err(_) => {
-                let (s, l) = decode_acp_bytes(&data[3..]);
-                (s, FileEncoding::Utf8Bom, l)
+                let (text, _, lossy) = decode_non_utf8(&data[3..]);
+                (text, FileEncoding::Utf8Bom, lossy)
             }
         }
     } else {
         match std::str::from_utf8(data) {
             Ok(s) => (s.to_string(), FileEncoding::Utf8, false),
-            Err(_) => {
-                let (s, l) = decode_acp_bytes(data);
-                (s, FileEncoding::AnsiCodePage, l)
-            }
+            Err(_) => decode_non_utf8(data),
         }
     };
     let clean = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text).to_string();
@@ -4770,7 +5300,7 @@ pub fn restore_line_endings(original: &str, edited: &str) -> String {
 fn encode_or_refuse(text: &str, encoding: FileEncoding, line_ending: LineEnding, path: &str) -> Result<Vec<u8>, ToolOutcome> {
     encode_file_with_meta(text, encoding, line_ending).map_err(|e| {
         let message = if encoding == FileEncoding::AnsiCodePage {
-            format!("nothing was written: the file uses the ANSI code page (for example CP949) and the new text has characters it cannot store ({e}). Remove those characters, or ask the user before converting the file to UTF-8.")
+            format!("nothing was written: the file uses the ANSI code page (for example CP949) and the new text has characters it cannot store: {e}. Remove those characters, or ask the user before converting the file to UTF-8.")
         } else {
             format!("encode failed: {e}")
         };
@@ -4822,7 +5352,7 @@ pub fn decode_file_bytes(data: &[u8]) -> Result<String, std::io::Error> {
 }
 
 #[cfg(windows)]
-fn decode_acp_bytes(data: &[u8]) -> (String, bool) {
+pub(crate) fn decode_acp_bytes(data: &[u8]) -> (String, bool) {
     #[link(name = "kernel32")]
     extern "system" {
         fn MultiByteToWideChar(
@@ -4872,15 +5402,15 @@ fn decode_acp_bytes(data: &[u8]) -> (String, bool) {
 }
 
 #[cfg(not(windows))]
-fn decode_acp_bytes(data: &[u8]) -> (String, bool) {
+pub(crate) fn decode_acp_bytes(data: &[u8]) -> (String, bool) {
     (String::from_utf8_lossy(data).into_owned(), true)
 }
 
+/// (바이트, 코드 페이지에 없는 글자가 있었는가).
 #[cfg(windows)]
-fn encode_acp_bytes(text: &str) -> Result<Vec<u8>, std::io::Error> {
+fn text_to_acp(text: &str) -> std::io::Result<(Vec<u8>, bool)> {
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetACP() -> u32;
         fn WideCharToMultiByte(
             code_page: u32,
             flags: u32,
@@ -4892,63 +5422,82 @@ fn encode_acp_bytes(text: &str) -> Result<Vec<u8>, std::io::Error> {
             used_default_char: *mut i32,
         ) -> i32;
     }
+    const CP_ACP: u32 = 0;
+    /// 없으면 Windows 가 `é` 를 `e` 로, `₩` 를 `\` 로 말없이 바꾼다(BUG-002).
+    const WC_NO_BEST_FIT_CHARS: u32 = 0x0000_0400;
     if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    let acp = unsafe { GetACP() };
-    if acp == 65001 {
-        return Ok(text.as_bytes().to_vec());
+        return Ok((Vec::new(), false));
     }
     let wide: Vec<u16> = text.encode_utf16().collect();
-    let Ok(wlen) = i32::try_from(wide.len()) else {
+    let Ok(wide_len) = i32::try_from(wide.len()) else {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "text too large"));
     };
-    let mut used_default: i32 = 0;
-    let need = unsafe {
-        WideCharToMultiByte(
-            0,
-            0,
-            wide.as_ptr(),
-            wlen,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-            &mut used_default,
-        )
+    let convert = |dst: *mut u8, dst_len: i32, replaced: &mut i32| unsafe {
+        WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, wide.as_ptr(), wide_len, dst, dst_len, std::ptr::null(), replaced)
     };
-    if need <= 0 || used_default != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "text contains characters not representable in system ANSI code page",
-        ));
+    let mut replaced: i32 = 0;
+    let need = convert(std::ptr::null_mut(), 0, &mut replaced);
+    if need <= 0 {
+        return Err(std::io::Error::last_os_error());
     }
     let mut out = vec![0u8; need as usize];
-    let mut used2: i32 = 0;
-    let got = unsafe {
-        WideCharToMultiByte(
-            0,
-            0,
-            wide.as_ptr(),
-            wlen,
-            out.as_mut_ptr(),
-            need,
-            std::ptr::null(),
-            &mut used2,
-        )
-    };
-    if got <= 0 || used2 != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "failed to encode text to system ANSI code page",
-        ));
+    let got = convert(out.as_mut_ptr(), need, &mut replaced);
+    if got <= 0 {
+        return Err(std::io::Error::last_os_error());
     }
     out.truncate(got as usize);
-    Ok(out)
+    Ok((out, replaced != 0))
+}
+
+#[cfg(windows)]
+pub(crate) fn code_page_number() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetACP() -> u32;
+    }
+    unsafe { GetACP() }
 }
 
 #[cfg(not(windows))]
+pub(crate) fn code_page_number() -> u32 {
+    65001
+}
+
+/// 시스템 코드 페이지의 바이트. 거기 없는 글자는 `?` 가 되고, 어떤 글자였는지 함께 돌려준다.
+#[cfg(windows)]
+pub(crate) fn encode_code_page(text: &str) -> Result<(Vec<u8>, Option<String>), std::io::Error> {
+    if code_page_number() == 65001 {
+        return Ok((text.as_bytes().to_vec(), None));
+    }
+    let (bytes, replaced) = text_to_acp(text)?;
+    if !replaced {
+        return Ok((bytes, None));
+    }
+    // 무엇을 빼야 하는지 알 수 있게 앞의 몇 글자를 적는다.
+    const SHOWN: usize = 5;
+    let mut seen = std::collections::HashSet::new();
+    let mut outside = text
+        .chars()
+        .filter(|c| !c.is_ascii() && seen.insert(*c))
+        .filter(|c| !matches!(text_to_acp(c.encode_utf8(&mut [0; 4])), Ok((_, false))));
+    let mut names: Vec<String> = outside.by_ref().take(SHOWN).map(|c| format!("{c} (U+{:04X})", c as u32)).collect();
+    if outside.next().is_some() {
+        names.push("…".to_string());
+    }
+    Ok((bytes, Some(names.join(", "))))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn encode_code_page(text: &str) -> Result<(Vec<u8>, Option<String>), std::io::Error> {
+    Ok((text.as_bytes().to_vec(), None))
+}
+
+/// 시스템 코드 페이지의 바이트. 거기 없는 글자가 있으면 그 글자들을 적은 오류.
 fn encode_acp_bytes(text: &str) -> Result<Vec<u8>, std::io::Error> {
-    Ok(text.as_bytes().to_vec())
+    match encode_code_page(text)? {
+        (bytes, None) => Ok(bytes),
+        (_, Some(missing)) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, missing)),
+    }
 }
 
 /// `delegate_task` 의 sub-agent 실행 seam — 테스트는 `set_delegate_runner` 로 fake 주입.
@@ -5158,8 +5707,9 @@ pub async fn dispatch_delegate_task_async(
             // RC5-4(실행 QA 5차): git 저장소가 아닌 작업 폴더에서는 위임 결과가 작업 폴더로 옮겨지지
             // 않는다(원본도 non-git 은 디렉터리 폴백뿐이고 되옮기는 단계가 없다). 그 사실을 숨기지 않는다.
             let wt = Path::new(&r.worktree_path);
-            if !crate::p13_merge::is_git_repo_in(cwd) && wt.is_dir() && non_git_worktree_has_files(wt) {
-                value["warning"] = json!(non_git_delegate_warning(&r.worktree_path));
+            // git 이 제때 답하지 않은 것을 "저장소가 아니다" 로 알리지 않는다 — `.git` 이 없을 때만 그렇게 말한다.
+            if wt.is_dir() && (crate::multiedit::repo_root(cwd).is_none() || !wt.join(".git").exists()) && non_git_worktree_has_files(wt) {
+                value["warning"] = json!(plain_folder_warning(cwd, &r.worktree_path));
             }
             if let Some(note) = &unseen_note {
                 value["note"] = json!(note);
@@ -5184,8 +5734,19 @@ pub async fn dispatch_delegate_task_async(
 /// 설정 없는 호출(시험용 fake 실행기)은 실제 하위 에이전트가 없어 막지 않는다.
 fn sandbox_refusal(cwd: &Path, settings: Option<&crate::config::Settings>) -> Option<String> {
     let allow = settings.map(|s| s.raw_bool("parallelAgents.allowNonGit", false)).unwrap_or(true);
-    if allow || crate::multiedit::rev_parse(cwd, "HEAD").is_some() {
+    if allow {
         return None;
+    }
+    match crate::multiedit::head_state(cwd) {
+        crate::multiedit::HeadState::Commit => return None,
+        crate::multiedit::HeadState::NoCommit => {}
+        crate::multiedit::HeadState::Refused(why) => return Some(crate::multiedit::refused_text(&why)),
+        crate::multiedit::HeadState::NoAnswer => {
+            return Some(crate::i18n::tr(
+                "git 이 제때 답하지 않아 위임하지 않았습니다. 잠시 뒤 다시 시도하거나 직접 작업하세요.",
+                "git did not answer in time, so nothing was delegated. Try again in a moment or do the work yourself.",
+            ));
+        }
     }
     Some(crate::i18n::tr(
         "위임하려면 커밋이 하나 이상 있는 git 저장소가 필요합니다. 하위 에이전트는 git 워크트리에서 일하므로, 없으면 빈 폴더에서 시작해 프로젝트 파일을 하나도 보지 못합니다. `git init` 후 커밋하거나 설정 parallelAgents.allowNonGit 을 켜세요.",
@@ -5225,6 +5786,16 @@ fn non_git_worktree_has_files(wt: &Path) -> bool {
 fn non_git_delegate_warning(worktree: &str) -> String {
     format!(
         "This workspace is not a git repository, so the delegated changes were NOT applied to the workspace. They remain in {worktree} — copy them over manually, or initialize git (`git init` + an initial commit) so delegated work can be merged."
+    )
+}
+
+/// 워크트리가 아닌 폴더에서 일한 결과가 작업 폴더에 오지 않았다는 안내 — 저장소 안이면 git 이 워크트리를 만들지 못한 것이다.
+fn plain_folder_warning(cwd: &Path, worktree: &str) -> String {
+    if crate::multiedit::repo_root(cwd).is_none() {
+        return non_git_delegate_warning(worktree);
+    }
+    format!(
+        "git did not make a worktree for this task, so the delegated changes are on no branch and were NOT applied to the workspace. They remain in {worktree} — copy the ones that are needed into the workspace."
     )
 }
 
@@ -5273,15 +5844,24 @@ async fn delegate_run_with_meta_async(
         [one] => Some(format!("connect-medit/{one}")),
         _ => None,
     };
-    let (wt_dir, branch, start, has_head) = await_blocking(move || {
+    let (wt_dir, work_dir, branch, start, has_head) = await_blocking(move || {
         // 선행 작업이 하나이고 아직 병합 전이면 그 결과에서 이어서 시작한다.
         let base = single_dep.filter(|b| {
-            matches!(crate::p13_merge::branch_state(&cwd_o, b), crate::p13_merge::BranchState::Open(_))
+            // 모르면 그 브랜치에서 시작해 본다 — 선행 작업의 결과 없이 시작하는 것보다 만들지 못했다고 알리는 편이 낫다.
+            matches!(crate::p13_merge::branch_state(&cwd_o, b), crate::p13_merge::BranchState::Open(_) | crate::p13_merge::BranchState::Unknown)
         });
-        let (dir, branch) = crate::multiedit::WorktreeManager::new(&cwd_o).create_git_checked(&task_o, base.as_deref());
+        let (dir, mut branch) = crate::multiedit::WorktreeManager::new(&cwd_o).create_git_checked(&task_o, base.as_deref());
+        // 49차 BUG-026: 작업 폴더가 저장소 아래(repo/app)면 하위 에이전트도 워크트리의 같은 폴더에서 일한다 —
+        // 맨 위에서 일하면 `a.txt` 가 사용자의 폴더 밖(repo/a.txt)에 생긴다.
+        let below = crate::multiedit::repo_root(&cwd_o).and_then(|root| cwd_o.strip_prefix(root).ok()).filter(|_| branch.is_ok());
+        let work = below.map_or_else(|| dir.clone(), |below| dir.join(below));
+        if let Err(e) = std::fs::create_dir_all(&work) {
+            branch = Err(format!("cannot create {}: {e}", work.display()));
+        }
         let start = branch.as_ref().ok().and_then(|_| crate::multiedit::rev_parse(&dir, "HEAD"));
-        let has_head = branch.is_ok() || crate::multiedit::rev_parse(&cwd_o, "HEAD").is_some();
-        (dir, branch, start, has_head)
+        // git 이 늦게 답하거나 거절한 것은 "커밋 없음" 이 아니다 — 그렇게 보면 빈 폴더에서 일한 결과가 말없이 버려진다.
+        let has_head = branch.is_ok() || crate::multiedit::head_state(&cwd_o) != crate::multiedit::HeadState::NoCommit;
+        (dir, work, branch, start, has_head)
     })
     .await;
     // git 저장소인데 워크트리를 못 만들면 빈 폴더에서 일을 시키지 않는다.
@@ -5313,7 +5893,7 @@ async fn delegate_run_with_meta_async(
                     read_only = Some(s);
                 }
                 let st = read_only.as_ref().unwrap_or(st);
-                let run = crate::agent::run_subagent(st, &wt_dir, objective, cancel_rx);
+                let run = crate::agent::run_subagent(st, &work_dir, objective, cancel_rx);
                 match std::panic::AssertUnwindSafe(run).catch_unwind().await {
                     // 중지해도 `Ok` 로 돌아온다 — 완료로 적으면 반쯤 한 작업이 병합·후속 작업 대상이 된다.
                     Ok(Ok(text)) if cancelled.as_ref().is_some_and(|rx| *rx.borrow()) => (false, format!("stopped by the user before finishing. {text}")),
@@ -5366,12 +5946,25 @@ fn finish_delegate_run(
     ok: bool,
     out: String,
 ) -> Option<crate::multiedit::SubagentResult> {
-    let (mut ok, mut out) = (ok, out);
-    let changed_paths = if branch_opt.is_some() {
-        match crate::multiedit::WorktreeManager::commit_worktree(
-            &wt_dir,
-            &format!("connect-medit: {agent} ({task_id})"),
-        ) {
+    let (mut ok, mut out, mut left_elsewhere) = (ok, out, Vec::new());
+    // 폴더와 빈 브랜치는 작업 기록을 적은 **뒤에** 지운다 — 그사이 엔진이 강제로 끝나면 폴더도 기록도 없는 브랜치만 남아
+    // 어디에 있는지 아무도 말하지 못한다.
+    let (mut folder_done, mut empty_branch) = (false, None);
+    let changed_paths = if let Some(branch) = &branch_opt {
+        let committed = crate::multiedit::WorktreeManager::return_to_branch(&wt_dir, branch)
+            .and_then(|()| crate::multiedit::WorktreeManager::commit_worktree(&wt_dir, &format!("connect-medit: {agent} ({task_id})")));
+        left_elsewhere = crate::multiedit::WorktreeManager::work_left_elsewhere(&wt_dir, branch);
+        if !left_elsewhere.is_empty() {
+            let names = left_elsewhere.join(", ");
+            out = format!(
+                "{}\n\n{out}",
+                crate::i18n::tr(
+                    &format!("[delegate] 하위 에이전트가 따로 남긴 것은 이 작업의 결과에 들어 있지 않아 병합되지 않습니다: {names}. 커밋은 `git log HEAD..<이름>` 으로 보고 `git merge <이름>` 으로, stash 는 `git stash show -p -u <번호>` 로 보고 `git stash apply <번호>` 로 가져오세요."),
+                    &format!("[delegate] NOT part of this task's result, so not merged: work the sub-agent put elsewhere ({names}). Look at commits with `git log HEAD..<name>` and take them with `git merge <name>`; look at a stash with `git stash show -p -u <id>` and take it with `git stash apply <id>`."),
+                )
+            );
+        }
+        match committed {
             Ok(committed) => {
                 // 시작 커밋부터의 전체 변경 — 하위 에이전트가 직접 커밋한 것도 빠뜨리지 않는다.
                 let since_start = start.as_ref().and_then(|s| crate::p13_merge::changed_files(&wt_dir, &format!("{s}..HEAD")));
@@ -5379,19 +5972,49 @@ fn finish_delegate_run(
                 let paths = since_start.unwrap_or(committed);
                 // QA14-10: git 워크트리는 커밋이 끝나면 브랜치 ref(`connect-medit/<task_id>`)만 있으면 병합할 수
                 // 있으므로 작업 디렉터리를 정리해 디스크 누수를 막고, 변경이 없으면 빈 브랜치도 삭제한다.
-                wm.remove(task_id);
-                if paths.is_empty() {
-                    let branch = format!("connect-medit/{task_id}");
-                    if knows_start {
-                        // 시작점과 내용이 같다 — 선행 작업에서 이어 시작한 브랜치도 잃을 것이 없다.
-                        let _ = crate::safe_git::output_within(
-                            crate::safe_git::SafeGit::new(cwd).command().args(["branch", "-D", branch.as_str()]),
-                            crate::safe_git::GIT_QUICK_TIMEOUT,
-                        );
-                    } else {
-                        crate::p13_merge::delete_merged_branch(cwd, &branch);
+                // 49차 BUG-026: 하위 모듈 폴더에 쓴 파일은 커밋되지 않는다 — 말없이 지우지 않고 남기고 알린다.
+                let stray: Vec<String> = crate::multiedit::submodule_paths(&wt_dir)
+                    .into_iter()
+                    .filter(|p| std::fs::read_dir(wt_dir.join(p)).is_ok_and(|mut it| it.next().is_some()))
+                    .collect();
+                // 무시되는 이름으로 쓴 파일도 커밋되지 않는다 — 말없이 지우면 "완료" 인데 파일이 없다.
+                let ignored = crate::multiedit::ignored_new_files(&wt_dir);
+                if stray.is_empty() && ignored.as_ref().is_some_and(|files| files.is_empty()) {
+                    folder_done = true;
+                } else {
+                    // 남긴 워크트리가 브랜치를 붙들면 병합 뒤에 브랜치를 지우지 못한다.
+                    let _ = crate::safe_git::output_within(
+                        crate::safe_git::SafeGit::new(&wt_dir).command().args(["checkout", "-q", "--detach"]),
+                        crate::safe_git::GIT_QUICK_TIMEOUT,
+                    );
+                    // 무시되는 파일만 남긴 작업(시험을 돌려 보기만 한 경우 등)은 실패가 아니다 — 안내만 붙인다.
+                    ok &= stray.is_empty() || !paths.is_empty();
+                    let kept = wt_dir.display().to_string();
+                    let mut notes = Vec::new();
+                    if !stray.is_empty() {
+                        let folders = stray.join(", ");
+                        notes.push(crate::i18n::tr(
+                            &format!("[delegate] git 하위 모듈 폴더({folders})에 쓴 파일은 병합되지 않습니다. {kept} 에 남겨 두었으니 작업 폴더에서 직접 고쳐 주세요."),
+                            &format!("[delegate] NOT merged: files written in git submodule folder(s) {folders} cannot be committed. They are kept in {kept}; make those changes directly in the workspace."),
+                        ));
                     }
+                    match ignored {
+                        Some(files) if files.is_empty() => {}
+                        Some(files) => {
+                            let files = crate::multiedit::short_list(&files, 10);
+                            notes.push(crate::i18n::tr(
+                                &format!("[delegate] git 이 무시하는 이름의 파일은 병합되지 않습니다: {files}. {kept} 에 남겨 두었으니 필요한 것은 작업 폴더로 옮겨 주세요."),
+                                &format!("[delegate] NOT merged, because git ignores these names: {files}. They are kept in {kept}; copy the ones that are needed into the workspace."),
+                            ));
+                        }
+                        None => notes.push(crate::i18n::tr(
+                            &format!("[delegate] git 이 답하지 않아 병합되지 않는 파일(git 이 무시하는 이름)이 있는지 확인하지 못했습니다. 작업한 폴더를 {kept} 에 남겨 두었습니다."),
+                            &format!("[delegate] git did not answer, so it is not known whether the sub-agent also wrote files that git ignores (those are not merged). Its folder is kept in {kept}."),
+                        )),
+                    }
+                    out = format!("{}\n\n{out}", notes.join("\n"));
                 }
+                empty_branch = paths.is_empty().then_some(knows_start);
                 paths
             }
             Err(why) => {
@@ -5414,10 +6037,20 @@ fn finish_delegate_run(
             let _ = std::fs::remove_dir_all(&wt_dir);
         } else if non_git_worktree_has_files(&wt_dir) {
             // RC5-4: 백그라운드(worker_task) 기록에도 남도록 결과 문구에 싣는다.
-            out = format!("{out}\n\n[delegate] {}", non_git_delegate_warning(&wt_dir.to_string_lossy()));
+            out = format!("{out}\n\n[delegate] {}", plain_folder_warning(cwd, &wt_dir.to_string_lossy()));
         }
         Vec::new()
     };
+
+    let branch = if changed_paths.is_empty() { String::new() } else { format!("connect-medit/{task_id}") };
+    if !ok && !branch.is_empty() {
+        // `apply_agent_merge` 는 실패한 작업을 합치지 않는다 — 하던 일이 어디 있는지 알려야 다시 하지 않는다.
+        let files = crate::multiedit::short_list(&changed_paths, 10);
+        out = crate::i18n::tr(
+            &format!("{out}\n\n[delegate] 끝내지 못한 변경은 브랜치 {branch} 에 있습니다({files}). `git diff HEAD...{branch}` 로 보고, 쓸 만하면 `git merge {branch}` 로 합치세요."),
+            &format!("{out}\n\n[delegate] Its unfinished changes are on branch {branch} ({files}). Look at them with `git diff HEAD...{branch}`; if they are useful, merge them with `git merge {branch}`."),
+        );
+    }
 
     // RC-8(실행 QA 4차): 읽기·추가·저장을 한 잠금 안에서 — 동시에 끝난 다른 위임의 기록을 덮지 않는다.
     crate::p18_compact::ParallelAgentTaskStore::update(cwd, |store| {
@@ -5430,14 +6063,31 @@ fn finish_delegate_run(
             changed_paths,
             depends_on: depends_on.to_vec(),
             blocked_on_deps: Vec::new(),
+            left_elsewhere,
         });
     });
+    if folder_done {
+        wm.remove(task_id);
+    }
+    if let Some(knows_start) = empty_branch {
+        let branch = format!("connect-medit/{task_id}");
+        if knows_start {
+            // 시작점과 내용이 같다 — 선행 작업에서 이어 시작한 브랜치도 잃을 것이 없다.
+            let _ = crate::safe_git::output_within(
+                crate::safe_git::SafeGit::new(cwd).command().args(["branch", "-D", branch.as_str()]),
+                crate::safe_git::GIT_QUICK_TIMEOUT,
+            );
+        } else {
+            crate::p13_merge::delete_merged_branch(cwd, &branch);
+        }
+    }
 
     Some(crate::multiedit::SubagentResult {
         agent: agent.to_string(),
         task_id: task_id.to_string(),
         status: if ok { "completed" } else { "failed" }.to_string(),
-        worktree_path: wt_dir.to_string_lossy().into_owned(),
+        worktree_path: if wt_dir.is_dir() { wt_dir.to_string_lossy().into_owned() } else { String::new() },
+        branch,
         message: out.clone(),
         error: if ok { None } else { Some(out) },
         rounds: 1,
@@ -5759,6 +6409,7 @@ fn spawn_background_delegate(
                                 changed_paths: Vec::new(),
                                 depends_on: deps_bg.clone(),
                                 blocked_on_deps: deps_bg.clone(),
+                                left_elsewhere: Vec::new(),
                             });
                         });
                         return Some(crate::multiedit::SubagentResult {
@@ -5766,6 +6417,7 @@ fn spawn_background_delegate(
                             task_id: task_bg.clone(),
                             status: "failed".to_string(),
                             worktree_path: String::new(),
+                            branch: String::new(),
                             message: why.clone(),
                             error: Some(why),
                             rounds: 0,
@@ -6170,13 +6822,24 @@ pub struct BashStream {
     pub full_output: Option<String>,
     /// 셸이 끝났는데도 남아 있어 함께 종료한 프로세스 수 (Windows 작업 객체).
     pub background_processes: u32,
+    /// 명령이 쓴 파일의 글 형식에 대해 알릴 것 (`shell_text`).
+    pub warnings: Vec<String>,
 }
 
 /// Windows PowerShell 5.1 의 파일 cmdlet 은 인코딩을 **파일마다 보지 않는다**(읽기·쓰기는 ANSI,
 /// `>`·`Out-File` 은 UTF-16LE). 하나로 강제하면 한쪽 파일이 깨진다 — UTF-8 강제는 CP949 파일의
 /// 한글을 파괴했다 (`BUG-004`). 머리말은 `Get/Set/Add-Content` · `Import/Export-Csv` 가 대상 파일의
 /// 인코딩을 판별해 그대로 읽고 쓰게 하고, 새 파일은 UTF-8 로 만든다 (`BUG-011`).
-pub const POWERSHELL_PRELUDE: &str = include_str!("ps_prelude.ps1");
+const POWERSHELL_PRELUDE: &str = include_str!("ps_prelude.ps1");
+
+/// 명령줄에 실을 머리말 — 명령줄은 32,767자까지라 설명 줄과 들여쓰기를 뺀다.
+fn powershell_prelude() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        let code = POWERSHELL_PRELUDE.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+        code.collect::<Vec<_>>().join("\n")
+    })
+}
 
 /// Windows PowerShell 5.1 의 절대 경로 — PATH 에 그 폴더가 없어도(IDE · 서비스 · 정리된 환경) 셸 도구가 돈다(B-08).
 /// 파일이 없으면 종전처럼 이름만 돌려줘 PATH 탐색에 맡긴다. 데스크톱 터미널·설치기와 같은 규칙이다.
@@ -6190,11 +6853,48 @@ pub(crate) fn windows_powershell() -> std::path::PathBuf {
 /// PowerShell `-Command` 에 넘길 스크립트 — 머리말 + 사용자 명령 + 종료 코드 보존(`$LASTEXITCODE` ·
 /// `$?`, `BUG-020`). 마지막 명령의 성공 여부를 머리말 함수 호출이 가리지 않도록 명령은 그대로 둔다.
 pub fn powershell_script(command: &str) -> String {
-    let prelude = POWERSHELL_PRELUDE.replace('\r', "");
+    powershell_script_then(command, "")
+}
+
+/// `powershell_script` + 명령이 끝난 뒤 종료 코드를 정하기 전에 돌릴 줄(내장 터미널의 위치 기록).
+///
+/// `$?` 는 바로 앞 문장의 것이라 명령 직후에 잡는다. PowerShell 5.1 은 stderr 를 돌리면(`2>&1`·`2>$null`) 종료 코드
+/// 0 인 프로그램에도 `$?` 를 거짓으로 둔다 — 그 문장에 남은 오류가 프로그램의 stderr 뿐이면 성공이다
+/// (`Get-Content 없는파일 | python p.py 2>&1` 은 실패다).
+pub fn powershell_script_then(command: &str, after: &str) -> String {
+    let prelude = powershell_prelude();
+    let tail = PS_SCRIPT_TAIL;
+    // 이것들은 값 안에 CRLF 를 넣는다. 명령이 CR 을 직접 다루면 일부러 넣은 것이고, 이것들이 없으면 읽어 온 글의 것이다.
+    let lower = command.to_ascii_lowercase();
+    let adds_crlf = ["convertto-json", "convertto-xml", "out-string", "appendline"].iter().any(|name| lower.contains(name));
+    let own_line_ends = lower.contains("`r") || crate::shell_text::names_carriage_return(&lower) || has_cr_escape(&lower);
+    let any_crlf = if adds_crlf && !own_line_ends { ";$global:__ccAny=1" } else { "" };
     format!(
-        "{prelude}\n$global:LASTEXITCODE=0\n{command}\nif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nif (-not $?) {{ exit 1 }}"
+        "{prelude}\n$global:LASTEXITCODE=0{any_crlf}\n{command}\n$ccOk=$?; $ccCode=$LASTEXITCODE\n{PS_NATIVE_STDERR_IS_NOT_FAILURE}\n{after}\nif ($null -ne $ccCode -and $ccCode -ne 0) {{ exit $ccCode }}\n{tail}"
     )
 }
+
+/// 정규식이나 다른 언어의 `\r` 이 있는가. 글자가 이어지면 경로다(`.\report.json`).
+fn has_cr_escape(command: &str) -> bool {
+    command.match_indices("\\r").any(|(at, _)| !command[at + 2..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
+}
+
+/// 같은 줄에서 프로그램보다 앞에 있고 사이에 `;` 가 없는 cmdlet 의 오류는 같은 문장의 것이다.
+const PS_NATIVE_STDERR_IS_NOT_FAILURE: &str = "$ccE=@($Error|%{[pscustomobject]@{N=$_.FullyQualifiedErrorId -like 'NativeCommandError*';I=$_.InvocationInfo}})
+if (-not $ccOk -and $ccE.Count -and $ccE[0].N) { $n=$ccE[0].I; $ccOk=-not @($ccE|?{-not $_.N -and $_.I.ScriptLineNumber -eq $n.ScriptLineNumber -and $_.I.OffsetInLine -lt $n.OffsetInLine -and $n.Line.Substring($_.I.OffsetInLine,$n.OffsetInLine-$_.I.OffsetInLine) -notmatch ';'}).Count }";
+
+/// 한 번에 넘길 수 있는 명령의 길이. Windows 의 한도는 명령줄 전체(32,767자)라 래퍼와 따옴표 앞에 붙는 `\` 를 뺀다.
+fn command_length_limit() -> usize {
+    if cfg!(windows) {
+        let wrapper = powershell_script("");
+        (32_600 - wrapper.chars().count() - wrapper.matches('"').count()) / 1_000 * 1_000
+    } else {
+        120_000
+    }
+}
+
+/// 래퍼 스크립트의 마지막 줄 — `ScriptEchoFilter` 가 이 줄로 에코의 끝을 안다.
+const PS_SCRIPT_TAIL: &str = "if (-not $ccOk) { exit 1 }";
 
 /// `list_dir` 한 응답에 싣는 항목 수 상한.
 const LIST_DIR_MAX_ENTRIES: usize = 500;
@@ -6239,9 +6939,6 @@ pub struct ScriptEchoFilter {
 }
 
 impl ScriptEchoFilter {
-    /// 래퍼 스크립트의 마지막 줄 — 에이전트 셸 · 내장 터미널.
-    const TAILS: [&'static str; 2] = ["if (-not $?) { exit 1 }", "if (-not $ccOk) { exit 1 }"];
-
     pub fn new(command: &str) -> Self {
         let first = command.trim().lines().next().unwrap_or("");
         ScriptEchoFilter { command: first.chars().take(200).collect(), held: Vec::new() }
@@ -6250,14 +6947,14 @@ impl ScriptEchoFilter {
     /// 한 줄을 받아 내보낼 줄을 돌려준다. 에코 구간 안이면 `None`.
     pub fn push(&mut self, line: String) -> Option<String> {
         if self.held.is_empty() {
-            if Some(line.trim_end()) != POWERSHELL_PRELUDE.lines().next().map(str::trim_end) {
+            if Some(line.trim_end()) != powershell_prelude().lines().next() {
                 // BUG-007: "위치 줄:122 문자:1" 의 줄 번호는 머리말이 붙은 래퍼 스크립트 기준이라 사용자 명령과 무관하다.
                 return if is_ps_position_line(&line) { None } else { Some(line) };
             }
             self.held.push(line);
             return None;
         }
-        if let Some(rest) = Self::TAILS.iter().find_map(|tail| line.strip_prefix(tail)) {
+        if let Some(rest) = line.strip_prefix(PS_SCRIPT_TAIL) {
             self.held.clear();
             return Some(format!("{}{rest}", self.command));
         }
@@ -6482,13 +7179,14 @@ pub fn run_bash_streamed_cancellable_env(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    let formats = crate::shell_text::FileFormats::watch(command, cwd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             // Windows 206(ERROR_FILENAME_EXCED_RANGE)·Unix E2BIG: 명령 줄 한도(Windows 약 32K자)를 넘은 긴 명령 — 모델이 원인을 알고 파일로 나누게 한다.
             let too_long = (cfg!(windows) && e.raw_os_error() == Some(206)) || e.kind() == std::io::ErrorKind::ArgumentListTooLong;
             let msg = if too_long {
-                format!("launch failed: the command is too long for the operating system ({} chars; limit is about 30000). Save the script to a file with write_file and run that file instead. ({e})", command.chars().count())
+                format!("launch failed: the command is too long for the operating system ({} chars; limit is about {}). Save the script to a file with write_file and run that file instead. ({e})", command.chars().count(), command_length_limit())
             } else {
                 format!("launch failed: {e}")
             };
@@ -6503,6 +7201,7 @@ pub fn run_bash_streamed_cancellable_env(
                 aborted: false,
                 full_output: None,
                 background_processes: 0,
+                warnings: Vec::new(),
             };
         }
     };
@@ -6696,19 +7395,23 @@ pub fn run_bash_streamed_cancellable_env(
     } else {
         status.and_then(|s| s.code()).unwrap_or(-1)
     };
-    let full_output = (stdout_col.truncated || stderr_col.truncated).then_some(full);
     // 작업 객체를 닫기 전에 센다 — 닫으면 남은 프로세스가 함께 끝난다.
     #[cfg(target_os = "windows")]
     let background_processes = match &job_guard {
         Some(job) if !timed_out && !aborted => job.lingering(),
         _ => 0,
     };
+    #[cfg(target_os = "windows")]
+    drop(job_guard);
     #[cfg(not(target_os = "windows"))]
     let background_processes = 0;
+    let truncated = stdout_col.truncated || stderr_col.truncated;
     let stdout = stdout_col.into_vec();
     let stderr = stderr_col.into_vec();
     let early_stop = !timed_out && !aborted && stopped_by_select_first(command, code, stdout.len(), stderr.is_empty());
     let code = if early_stop { 0 } else { code };
+    let warnings = formats.keep();
+    let full_output = truncated.then_some(full);
     BashStream {
         stdout,
         stderr,
@@ -6719,6 +7422,7 @@ pub fn run_bash_streamed_cancellable_env(
         aborted,
         full_output,
         background_processes,
+        warnings,
     }
 }
 
@@ -6845,6 +7549,9 @@ fn run_bash_collected(
             "Processes this command left running in the background were stopped when the call ended. Do not start long work in the background; run it in the foreground with timeout (seconds, up to 600).",
         ));
     }
+    if !stream.warnings.is_empty() {
+        outcome.result["warning"] = json!(stream.warnings.join(" "));
+    }
     if let Some(id) = saved {
         outcome.result["fullOutputArtifactId"] = json!(id);
         let mut note = "The middle was cut. Read it with context_restore(artifactId, lineStart, lineEnd) instead of running the command again.".to_string();
@@ -6895,7 +7602,10 @@ const WALK_MAX_FILES: usize = 200_000;
 const WALK_MAX_VISITED: usize = 2_000_000;
 const WALK_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 
-fn workspace_walk_builder(root: &Path) -> ignore::WalkBuilder {
+/// 검색이 늘 건너뛰는 폴더 이름.
+const UNSEARCHED_FOLDERS: [&str; 6] = [".git", "target", "node_modules", "dist", "out", ".connect-code"];
+
+pub(crate) fn workspace_walk_builder(root: &Path) -> ignore::WalkBuilder {
     let mut b = ignore::WalkBuilder::new(root);
     b.hidden(false)
         .git_ignore(true)
@@ -6908,10 +7618,7 @@ fn workspace_walk_builder(root: &Path) -> ignore::WalkBuilder {
         .max_depth(Some(WALK_MAX_DEPTH))
         .filter_entry(|e| {
             e.depth() == 0
-                || !matches!(
-                    e.file_name().to_string_lossy().as_ref(),
-                    ".git" | "target" | "node_modules" | "dist" | "out" | ".connect-code"
-                )
+                || !UNSEARCHED_FOLDERS.contains(&e.file_name().to_string_lossy().as_ref())
         });
     b
 }
@@ -6919,28 +7626,140 @@ fn workspace_walk_builder(root: &Path) -> ignore::WalkBuilder {
 /// plan/04 §3.1: `globset` 선형 DFA 기반 글롭 세트 컴파일러 (`O(2^n)` 재귀 백트래킹 및
 /// 지수 중괄호 전개 제거 — 중첩 `{a,{b,c}}` 포함 `globset` 네이티브 DFA가 직접 처리).
 /// 패턴에 `/` 나 `**` 가 없으면 파일명 또는 전체 경로(`*.txt` → `sub/b.txt`)를 매칭해 기존 규약과 호환한다.
+/// `/` 로 시작하면 찾는 폴더 바로 아래만 본다(`relative_glob`).
 fn compile_glob_set(pattern: &str) -> Result<globset::GlobSet, String> {
     let pat = pattern.trim().replace('\\', "/");
-    let pat = pat.trim_start_matches("./");
-    let mut builder = globset::GlobSetBuilder::new();
-    let mut add = |p: &str| -> Result<(), String> {
-        let g = globset::GlobBuilder::new(p)
+    let anchored = pat.starts_with('/');
+    let pat = pat.trim_start_matches("./").trim_start_matches('/');
+    let build = |p: &str| {
+        globset::GlobBuilder::new(p)
             .literal_separator(true)
+            // 파일 이름의 대소문자를 가리지 않는 Windows 에서 `*.txt` 는 `A.TXT` 도 찾는다(BUG-039).
+            .case_insensitive(cfg!(windows))
             .build()
-            .map_err(|e| e.to_string())?;
-        builder.add(g);
+            .map_err(|e| e.to_string())
+    };
+    let mut builder = globset::GlobSetBuilder::new();
+    let mut add = |pat: &str| -> Result<(), String> {
+        builder.add(build(pat)?);
+        if !anchored && !pat.contains('/') && !pat.contains("**") {
+            builder.add(build(&format!("**/{pat}"))?);
+        } else if let Some(stripped) = pat.strip_prefix("**/") {
+            builder.add(build(stripped)?);
+        }
         Ok(())
     };
-    if !pat.contains('/') && !pat.contains("**") {
-        add(pat)?;
-        add(&format!("**/{pat}"))?;
-    } else {
-        add(pat)?;
-        if let Some(stripped) = pat.strip_prefix("**/") {
-            add(stripped)?;
+    let as_written = add(pat);
+    if pat.contains('[') && pat.matches('[').count() == pat.matches(']').count() {
+        // `[id]` 는 글자 모음이면서 폴더 이름일 수도 있다 — 이름 그대로 읽은 패턴도 함께 찾는다(BUG-039).
+        let mut literal = String::with_capacity(pat.len() + 8);
+        for c in pat.chars() {
+            match c {
+                '[' | ']' => literal.extend(['[', c, ']']),
+                _ => literal.push(c),
+            }
         }
+        add(&literal)?;
+    } else {
+        as_written?;
     }
     builder.build().map_err(|e| e.to_string())
+}
+
+/// `root` 아래의 상대 패턴으로 바꾼다. 절대 경로와 `..` 는 그대로 두면 어떤 파일과도 맞지 않아
+/// "0개"로만 답했다(BUG-039). `root` 밖을 가리키면 이유를 돌려준다.
+fn relative_glob(root: &Path, pattern: &str) -> Result<String, String> {
+    let pat = pattern.trim().replace('\\', "/");
+    if pat == "~" || pat.starts_with("~/") {
+        return Err(format!("`~` is not expanded, so nothing was searched: {pattern}. Give the full folder as `path` and a pattern relative to it."));
+    }
+    let absolute = pat.starts_with('/') || pat.as_bytes().get(1) == Some(&b':');
+    if !absolute && !pat.split('/').any(|part| part == "..") {
+        return Ok(pat);
+    }
+    // `--cwd .` 이면 `root` 자체가 상대 경로다.
+    let root_text = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()).to_string_lossy().replace('\\', "/");
+    let root_parts: Vec<&str> = root_text.split('/').filter(|part| !part.is_empty()).collect();
+    let mut parts = if absolute { Vec::new() } else { root_parts.clone() };
+    for part in pat.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_some_and(|last| last.contains(['*', '?', '{'])) {
+                    return Err(format!("`..` after a wildcard is not supported: {pattern}"));
+                }
+            }
+            name => parts.push(name),
+        }
+    }
+    let same = |a: &str, b: &str| if cfg!(windows) { a.to_lowercase() == b.to_lowercase() } else { a == b };
+    if parts.len() > root_parts.len() && root_parts.iter().zip(&parts).all(|(a, b)| same(a, b)) {
+        return Ok(format!("/{}", parts[root_parts.len()..].join("/")));
+    }
+    Err(format!(
+        "the pattern does not point below the searched folder {root_text}, so nothing was searched: {pattern}. Give the folder as `path` and a pattern relative to it."
+    ))
+}
+
+/// 패턴에 적힌 폴더가 없으면 그렇게 말한다 — "0개" 만으로는 폴더 이름을 잘못 적은 것을 모른다.
+fn missing_folder(cwd: &Path, pattern: &str) -> Option<String> {
+    let pat = pattern.trim_start_matches("./").trim_start_matches('/');
+    let fixed = &pat[..pat[..pat.find(['*', '?', '[', '{'])?].rfind('/')?];
+    (!cwd.join(fixed).exists()).then(|| format!("the folder {fixed} does not exist"))
+}
+
+/// 맞는 파일이 없을 때, 검색에서 빼서 못 찾은 것이면 그 까닭 — "0개"가 "없다"로 읽히지 않게 한다.
+fn why_nothing_matched(root: &Path, pattern: &str, matches: impl Fn(&Path) -> bool) -> Option<String> {
+    let pat = pattern.trim_start_matches("./").trim_start_matches('/');
+    let wildcard = pat.find(['*', '?', '[', '{']).unwrap_or(pat.len());
+    if let Some(end) = pat[..wildcard].rfind('/') {
+        let fixed = &pat[..end];
+        let mut dir = root.to_path_buf();
+        for part in fixed.split('/') {
+            dir.push(part);
+            if is_symlink_or_junction(&dir) {
+                let link = dir.strip_prefix(root).unwrap_or(&dir).to_string_lossy().replace('\\', "/");
+                return Some(format!("the folder {link} is a link and links are not followed — pass it as `path`"));
+            }
+        }
+        if let Some(folder) = unsearched_folder(root, fixed) {
+            return Some(format!("the folder {folder} exists but is not searched (build output, or excluded by an ignore file) — pass it as `path`, or use list_dir"));
+        }
+    }
+    let excluded = excluded_matches(root, matches);
+    (!excluded.is_empty()).then(|| {
+        format!("matching files exist but are not searched, because an ignore file (.gitignore, .connectignore) or the built-in list (target, node_modules, dist, out) excludes them: {} — read them by their path, or use list_dir", excluded.join(", "))
+    })
+}
+
+/// 무시 규칙을 끄고 잠깐 다시 돌아 맞는 파일을 몇 개만 찾는다.
+fn excluded_matches(root: &Path, matches: impl Fn(&Path) -> bool) -> Vec<String> {
+    const SHOWN: usize = 5;
+    const MAX_VISITED: usize = 100_000;
+    const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+    let started = std::time::Instant::now();
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder.standard_filters(false).follow_links(false).max_depth(Some(WALK_MAX_DEPTH));
+    builder.filter_entry(|e| e.depth() == 0 || ![".git", ".connect-code"].contains(&e.file_name().to_string_lossy().as_ref()));
+    builder
+        .build()
+        .take(MAX_VISITED)
+        .take_while(|_| started.elapsed() < MAX_TIME)
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && matches(e.path()))
+        .take(SHOWN)
+        .map(|e| e.path().strip_prefix(root).unwrap_or(e.path()).to_string_lossy().replace('\\', "/"))
+        .collect()
+}
+
+/// 패턴의 고정 폴더 `fixed` 가 있는데도 순회에서 빠지면 그 이름.
+fn unsearched_folder(root: &Path, fixed: &str) -> Option<String> {
+    // 대소문자까지 실제 이름으로 맞춘 경로로 견준다.
+    let root = std::fs::canonicalize(root).ok()?;
+    let dir = std::fs::canonicalize(root.join(fixed)).ok().filter(|d| d.is_dir())?;
+    let relative = dir.strip_prefix(&root).ok()?;
+    let built = relative.components().any(|c| UNSEARCHED_FOLDERS.contains(&c.as_os_str().to_string_lossy().as_ref()));
+    (built || !walk_reaches(&root, &dir)).then(|| fixed.to_string())
 }
 
 /// 평소 순회가 `dir` 까지 내려가는가 — `.gitignore`·`.connectignore` 로 빠지는 폴더를 가린다.
@@ -6961,7 +7780,7 @@ fn glob_base_dir(cwd: &Path, pattern: &str) -> Option<PathBuf> {
     let fixed = &pat[..pat[..meta].rfind('/')?];
     let mut dir = cwd.to_path_buf();
     for part in fixed.split('/') {
-        if part.is_empty() || part == "." || part == ".." || part.contains(':') || matches!(part, ".git" | "target" | "node_modules" | "dist" | "out" | ".connect-code") {
+        if part.is_empty() || part == "." || part == ".." || part.contains(':') || UNSEARCHED_FOLDERS.contains(&part) {
             return None;
         }
         dir.push(part);
@@ -7036,11 +7855,13 @@ struct GrepOptions {
     offset: usize,
     limit: usize,
     glob: Option<globset::GlobSet>,
+    /// 폴더 검색에서 뺀 비밀값 파일을 모은다. `None` 이면 빼지 않는다(AUTO · 전체 권한 · `--yes`).
+    secrets: Option<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl Default for GrepOptions {
     fn default() -> Self {
-        GrepOptions { mode: GrepMode::Content, context: 0, offset: 0, limit: GREP_DEFAULT_LIMIT, glob: None }
+        GrepOptions { mode: GrepMode::Content, context: 0, offset: 0, limit: GREP_DEFAULT_LIMIT, glob: None, secrets: Some(Default::default()) }
     }
 }
 
@@ -7286,6 +8107,30 @@ fn grep_wants(entry: &ignore::DirEntry, cwd: &Path, root: &Path, options: &GrepO
     if entry.depth() == 0 || entry.path_is_symlink() || is_symlink_or_junction(path) || !entry.file_type().is_some_and(|t| t.is_file()) {
         return false;
     }
+    if !glob_wants(path, cwd, root, options) {
+        return false;
+    }
+    let relative = path.strip_prefix(cwd).unwrap_or(path).to_string_lossy().replace('\\', "/");
+    // 키 · 비밀번호 파일은 폴더 검색으로 읽지 않는다 — 하나를 `path` 로 지정하면 승인을 받고 읽는다 (49차 BUG-018).
+    let case = crate::permissions::SensitivePathOptions { case_insensitive: cfg!(any(windows, target_os = "macos")) };
+    if let Some(secrets) = &options.secrets {
+        if crate::permissions::is_secret_relative_path(&relative, case) {
+            if let Ok(mut secrets) = secrets.lock() {
+                secrets.insert(relative);
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// 폴더 검색이 키 · 비밀번호 파일까지 읽어도 되는 실행인가 — 아니면 그 파일은 빼고 이름만 알린다.
+fn may_read_secrets(settings: Option<&crate::config::Settings>) -> bool {
+    settings.is_some_and(|s| s.mode.grants_all_permissions() || s.permission_mode == PermissionMode::DangerFullAccess || s.assume_yes)
+}
+
+/// `glob` 에 맞는 이름인가.
+fn glob_wants(path: &Path, cwd: &Path, root: &Path, options: &GrepOptions) -> bool {
     let Some(glob) = &options.glob else { return true };
     let relative = |base: &Path| path.strip_prefix(base).unwrap_or(path).to_string_lossy().replace('\\', "/");
     glob.is_match(relative(root)) || glob.is_match(relative(cwd))
@@ -7363,6 +8208,8 @@ pub(crate) struct PatchSection<'a> {
     /// 대상 경로. 삭제면 `---` 쪽 경로.
     pub(crate) target: String,
     pub(crate) delete: bool,
+    /// 옛 쪽이 `/dev/null` — 없던 파일을 만드는 패치.
+    create: bool,
     body: &'a str,
 }
 
@@ -7395,21 +8242,25 @@ pub(crate) fn patch_sections(patch: &str) -> Vec<PatchSection<'_>> {
         lines.push((offset, line.trim_end_matches(['\n', '\r'])));
         offset += line.len();
     }
-    // (구간 시작 위치, 대상, 삭제 여부)
-    let mut heads: Vec<(usize, String, bool)> = Vec::new();
+    let mut heads: Vec<PatchSection> = Vec::new();
+    // git 의 `new file mode` 줄은 머리말보다 앞에 온다.
+    let mut new_file = false;
     let mut i = 0usize;
     while i < lines.len() {
         let (at, line) = lines[i];
+        new_file = line.starts_with("new file mode ") || (new_file && !line.starts_with("diff --git "));
         if let (Some(old_raw), Some(new_raw)) = (
             line.strip_prefix("--- "),
             lines.get(i + 1).and_then(|(_, l)| l.strip_prefix("+++ ")),
         ) {
-            heads.push(section_head(at, Some(old_raw), new_raw));
+            let mut head = section_head(&patch[at..], Some(old_raw), new_raw);
+            head.create |= std::mem::take(&mut new_file);
+            heads.push(head);
             i += 2;
             continue;
         }
         if let Some(new_raw) = line.strip_prefix("+++ ") {
-            heads.push(section_head(at, None, new_raw));
+            heads.push(section_head(&patch[at..], None, new_raw));
             i += 1;
             continue;
         }
@@ -7432,34 +8283,46 @@ pub(crate) fn patch_sections(patch: &str) -> Vec<PatchSection<'_>> {
         }
         i += 1;
     }
+    // 각 본문은 다음 파일의 머리말 앞에서 끝난다.
+    for i in 1..heads.len() {
+        let next = heads[i].body.len();
+        let body = heads[i - 1].body;
+        heads[i - 1].body = &body[..body.len() - next];
+    }
     heads
-        .iter()
-        .enumerate()
-        .map(|(i, (start, target, delete))| {
-            let end = heads.get(i + 1).map(|h| h.0).unwrap_or(patch.len());
-            PatchSection { target: target.clone(), delete: *delete, body: &patch[*start..end] }
-        })
-        .collect()
 }
 
-/// 머리말 한 쌍 → (시작 위치, 대상, 삭제 여부). `a/` · `b/` 는 git 형식(양쪽이 `a/` · `b/` 이거나 `/dev/null`)일 때만 뗀다.
-fn section_head(at: usize, old_raw: Option<&str>, new_raw: &str) -> (usize, String, bool) {
+/// "파일 없음" 을 뜻하는 머리말 경로. 모델은 `a/dev/null` 이나 Windows 의 `NUL` 로도 쓴다.
+fn is_no_file(path: &str) -> bool {
+    matches!(path, "/dev/null" | "a/dev/null" | "b/dev/null") || path.eq_ignore_ascii_case("nul")
+}
+
+/// 머리말 한 쌍 → 구간(`body` 는 패치 끝까지). `a/` · `b/` 는 git 형식(양쪽이 `a/` · `b/` 이거나 `/dev/null`)일 때만 뗀다.
+fn section_head<'a>(body: &'a str, old_raw: Option<&str>, new_raw: &str) -> PatchSection<'a> {
     let new_path = header_path(new_raw);
     let old_path = old_raw.map(header_path);
     let git_style = match old_path {
         Some(old) => {
-            (old == "/dev/null" || old.starts_with("a/")) && (new_path == "/dev/null" || new_path.starts_with("b/"))
+            (is_no_file(old) || old.starts_with("a/")) && (is_no_file(new_path) || new_path.starts_with("b/"))
         }
         None => new_path.starts_with("b/"),
     };
     let strip = |p: &str, prefix: &str| if git_style { p.strip_prefix(prefix).unwrap_or(p).to_string() } else { p.to_string() };
-    let delete = new_path == "/dev/null";
+    let delete = is_no_file(new_path);
     let target = if delete {
         old_path.map(|o| strip(o, "a/")).unwrap_or_default()
     } else {
         strip(new_path, "b/")
     };
-    (at, target, delete)
+    PatchSection { target, delete, create: old_path.is_some_and(is_no_file), body }
+}
+
+/// 새 파일 패치를 이미 있는 파일에 적용하면 새 글이 옛 글 앞에 붙는다(BUG-038).
+fn create_refusal(target: &str) -> ToolOutcome {
+    ToolOutcome::err(
+        format!("the patch creates {target}, but that file already exists — no file was changed. Patch its current text, or replace it with write_file."),
+        json!({ "path": target }),
+    )
 }
 
 /// 같은 파일인지 비교하는 키 — `./a.txt` 와 `a.txt`, 구분자 · (Windows) 대소문자 차이를 없앤다.
@@ -7474,7 +8337,7 @@ fn patch_path_key(target: &str) -> String {
 /// `patch_file` — 모든 파일을 먼저 검증하고, 하나라도 실패하면 아무것도 쓰지 않는다.
 fn run_patch_file(patch: &str, cwd: &Path) -> ToolOutcome {
     let sections = patch_sections(patch);
-    if sections.is_empty() || sections.iter().any(|s| s.target.is_empty() || s.target == "/dev/null") {
+    if sections.is_empty() || sections.iter().any(|s| s.target.is_empty() || is_no_file(&s.target)) {
         return ToolOutcome::err("patch has no target (missing +++ line)", json!({}));
     }
     // (경로, 표시 이름, 새 내용 · `None` 이면 삭제)
@@ -7496,12 +8359,7 @@ fn run_patch_file(patch: &str, cwd: &Path) -> ToolOutcome {
                 Err(e) => return ToolOutcome::err(format!("read failed: {e}"), json!({ "path": target })),
             };
             match decode_file_with_meta(&bytes) {
-                Ok(d) if d.lossy => {
-                    return ToolOutcome::err(
-                        "file bytes could not be decoded losslessly — refusing patch",
-                        json!({ "path": target }),
-                    )
-                }
+                Ok(d) if d.lossy => return damaged_file_refusal(&d, target),
                 Ok(d) => d,
                 Err(e) => return ToolOutcome::err(format!("decode failed: {e}"), json!({ "path": target })),
             }
@@ -7515,12 +8373,15 @@ fn run_patch_file(patch: &str, cwd: &Path) -> ToolOutcome {
                 lossy: false,
             }
         };
+        if section.create && !decoded.text.is_empty() {
+            return create_refusal(target);
+        }
         let applied = if decoded.line_ending == LineEnding::Mixed {
             apply_patch_preserving_mixed(&decoded.text, section.body)
         } else {
             apply_patch(&decoded.text.replace("\r\n", "\n"), section.body)
         };
-        let mut new_content = match applied {
+        let new_content = match applied {
             Ok(c) => c,
             Err(e) => return ToolOutcome::err(format!("{target}: {e} — no file was changed"), json!({ "path": target })),
         };
@@ -7533,10 +8394,6 @@ fn run_patch_file(patch: &str, cwd: &Path) -> ToolOutcome {
             }
             planned.push((p, target.to_string(), None));
             continue;
-        }
-        // 새 파일은 끝 개행을 붙인다 — 패치가 없다고 명시한 경우는 제외.
-        if !existed && !new_content.is_empty() && !new_content.ends_with('\n') && !section.body.contains("\\ No newline") {
-            new_content.push('\n');
         }
         match encode_or_refuse(&new_content, decoded.encoding, decoded.line_ending, target) {
             Ok(bytes) => planned.push((p, target.to_string(), Some(bytes))),
@@ -7712,62 +8569,63 @@ fn hunk_start(old_start: usize, inserts_after: bool, len: usize) -> Option<usize
     (old_start <= len.saturating_add(1)).then(|| old_start.min(len))
 }
 
-fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
-    struct Hunk {
-        zero_old: bool,
-        old_start: usize,
-        old: Vec<String>,
-        new: Vec<String>,
-    }
-    let norm_content = content.replace("\r\n", "\n");
-    let had_trailing_nl = norm_content.ends_with('\n');
-    let norm_patch = patch.replace("\r\n", "\n");
-    let lines: Vec<&str> = norm_patch.lines().collect();
+/// unified diff 의 hunk 하나.
+struct Hunk {
+    /// 옛 줄이 없는 hunk(`-N,0`) — N 번째 줄 뒤에 넣는다.
+    zero_old: bool,
+    old_start: usize,
+    old: Vec<String>,
+    new: Vec<String>,
+    /// `\ No newline at end of file` 이 알려 준, 적용한 뒤의 파일 끝 줄바꿈 유무.
+    final_newline: Option<bool>,
+}
+
+fn parse_hunks(patch: &str) -> Result<Vec<Hunk>, String> {
+    let patch = patch.replace("\r\n", "\n");
     let mut hunks: Vec<Hunk> = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
+    let mut last_mark = ' ';
+    for line in patch.lines() {
         if let Some(header) = line.strip_prefix("@@") {
             // `@@ -<start>,<count> +<start>,<count> @@`
             let old_part = header.split('+').next().unwrap_or("").trim();
-            let start: usize = old_part
-                .trim_start_matches('-')
-                .split(',')
-                .next()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(1);
-            i += 1;
-            let mut old = Vec::new();
-            let mut new = Vec::new();
-            while i < lines.len() && !lines[i].starts_with("@@") {
-                let l = lines[i];
-                match l.chars().next() {
-                    Some(' ') => {
-                        if let Some(c) = l.strip_prefix(' ') {
-                            old.push(c.to_string());
-                            new.push(c.to_string());
-                        }
-                    }
-                    Some('-') => old.push(l[1..].to_string()),
-                    Some('+') => new.push(l[1..].to_string()),
-                    _ => {} // `\ No newline at end of file` 등 — 무시.
-                }
-                i += 1;
-            }
-            hunks.push(Hunk {
-                zero_old: hunk_counts_no_old_lines(old_part),
-                old_start: start,
-                old,
-                new,
-            });
-        } else {
-            i += 1;
+            let old_start = old_part.trim_start_matches('-').split(',').next().and_then(|s| s.trim().parse().ok()).unwrap_or(1);
+            hunks.push(Hunk { zero_old: hunk_counts_no_old_lines(old_part), old_start, old: Vec::new(), new: Vec::new(), final_newline: None });
+            continue;
         }
+        let (Some(hunk), Some(mark)) = (hunks.last_mut(), line.chars().next()) else { continue };
+        match mark {
+            ' ' => {
+                hunk.old.push(line[1..].to_string());
+                hunk.new.push(line[1..].to_string());
+            }
+            '-' => hunk.old.push(line[1..].to_string()),
+            '+' => hunk.new.push(line[1..].to_string()),
+            // 표시는 바로 앞 줄에 붙는다 — 새 파일의 줄이면 끝에 줄바꿈이 없고, 옛 줄만이면 새로 생긴다.
+            '\\' => hunk.final_newline = Some(last_mark == '-' && hunk.final_newline != Some(false)),
+            _ => {}
+        }
+        last_mark = mark;
     }
     if hunks.is_empty() {
         return Err("no hunks in patch".into());
     }
+    Ok(hunks)
+}
+
+/// 적용한 뒤 파일이 줄바꿈으로 끝나는가. 표시는 마지막 hunk 가 파일 끝에 닿을 때만 믿는다 — 모델은 중간 hunk 뒤에도 붙인다.
+fn ends_with_newline(hunks: &[Hunk], file_lines: usize, before: bool) -> bool {
+    let last = hunks.last().filter(|h| {
+        hunk_start(h.old_start, h.zero_old && h.old.is_empty(), file_lines).is_some_and(|start| start + h.old.len() >= file_lines)
+    });
+    // 빈 파일은 새 파일과 같다 — 표시가 없으면 줄바꿈으로 끝난다.
+    last.and_then(|h| h.final_newline).unwrap_or(before || file_lines == 0)
+}
+
+fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
+    let norm_content = content.replace("\r\n", "\n");
+    let hunks = parse_hunks(patch)?;
     let mut file_lines: Vec<String> = norm_content.lines().map(|s| s.to_string()).collect();
+    let final_newline = ends_with_newline(&hunks, file_lines.len(), norm_content.ends_with('\n'));
     // 하단 hunk부터 — 위치 보존.
     for h in hunks.iter().rev() {
         let start = hunk_start(h.old_start, h.zero_old && h.old.is_empty(), file_lines.len())
@@ -7788,7 +8646,7 @@ fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
         }
     }
     let mut out = file_lines.join("\n");
-    if had_trailing_nl && !out.is_empty() {
+    if final_newline && !out.is_empty() {
         out.push('\n');
     }
     Ok(out)
@@ -7862,12 +8720,6 @@ fn apply_patch_preserving_mixed(raw_text: &str, patch: &str) -> Result<String, S
         text: String,
         ending: &'static str,
     }
-    struct Hunk {
-        zero_old: bool,
-        old_start: usize,
-        old: Vec<String>,
-        new: Vec<String>,
-    }
     let mut items: Vec<LineItem> = Vec::new();
     let mut rest = raw_text;
     while !rest.is_empty() {
@@ -7893,46 +8745,8 @@ fn apply_patch_preserving_mixed(raw_text: &str, patch: &str) -> Result<String, S
         }
     }
 
-    let norm_patch = patch.replace("\r\n", "\n");
-    let lines: Vec<&str> = norm_patch.lines().collect();
-    let mut hunks: Vec<Hunk> = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some(header) = line.strip_prefix("@@") {
-            let old_part = header.split('+').next().unwrap_or("").trim();
-            let start: usize = old_part
-                .trim_start_matches('-')
-                .split(',')
-                .next()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(1);
-            i += 1;
-            let mut old = Vec::new();
-            let mut new = Vec::new();
-            while i < lines.len() && !lines[i].starts_with("@@") {
-                let l = lines[i];
-                match l.chars().next() {
-                    Some(' ') => {
-                        if let Some(c) = l.strip_prefix(' ') {
-                            old.push(c.to_string());
-                            new.push(c.to_string());
-                        }
-                    }
-                    Some('-') => old.push(l[1..].to_string()),
-                    Some('+') => new.push(l[1..].to_string()),
-                    _ => {}
-                }
-                i += 1;
-            }
-            hunks.push(Hunk { zero_old: hunk_counts_no_old_lines(old_part), old_start: start, old, new });
-        } else {
-            i += 1;
-        }
-    }
-    if hunks.is_empty() {
-        return Err("no hunks in patch".into());
-    }
+    let hunks = parse_hunks(patch)?;
+    let final_newline = ends_with_newline(&hunks, items.len(), items.last().is_some_and(|it| !it.ending.is_empty()));
     for h in hunks.iter().rev() {
         let start = hunk_start(h.old_start, h.zero_old && h.old.is_empty(), items.len())
             .ok_or_else(|| format!("hunk at line {} does not match file", h.old_start))?;
@@ -7976,12 +8790,13 @@ fn apply_patch_preserving_mixed(raw_text: &str, patch: &str) -> Result<String, S
         items.splice(start..end, rep);
     }
     let mut out = String::with_capacity(raw_text.len() + 64);
+    let mut ending = "\n";
     for (idx, it) in items.iter().enumerate() {
         out.push_str(&it.text);
-        if idx + 1 < items.len() && it.ending.is_empty() {
-            out.push('\n');
-        } else {
-            out.push_str(it.ending);
+        // 줄바꿈이 없던 마지막 줄 뒤에 줄이 생기면 바로 앞 줄의 것을 쓴다.
+        ending = if it.ending.is_empty() { ending } else { it.ending };
+        if idx + 1 < items.len() || final_newline {
+            out.push_str(ending);
         }
     }
     Ok(out)
@@ -8066,6 +8881,472 @@ pub(crate) mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// BUG-002: 코드 페이지에 없는 글자는 비슷한 글자로 바뀌지 않는다 — 그대로 돌아오거나, 거절하며 이름을 댄다.
+    #[cfg(windows)]
+    #[test]
+    fn characters_missing_from_the_code_page_are_refused_by_name() {
+        for c in "éüñçãå«»µ¥₩£¢¦¬©가—…✓😀".chars() {
+            match encode_file_with_meta(&format!("a{c}b"), FileEncoding::AnsiCodePage, LineEnding::Lf) {
+                Ok(bytes) => assert_eq!(decode_file_with_meta(&bytes).unwrap().text, format!("a{c}b")),
+                Err(e) => assert!(e.to_string().contains(&format!("{c} (U+{:04X})", c as u32)), "{c}: {e}"),
+            }
+        }
+        // 한국어 Windows: 파일은 그대로 있고, 무엇을 빼야 하는지 알 수 있다.
+        let dir = ws();
+        let before: &[u8] = &[0xB1, 0xDD, 0xBE, 0xD7, 0x3A, 0x20, 0x31, 0x30, 0x30, 0x0A]; // "금액: 100"
+        if decode_file_with_meta(before).unwrap().text == "금액: 100\n" {
+            for (tool, input) in [
+                ("write_file", json!({ "path": "a.txt", "content": "금액: José ₩500\n" })),
+                ("edit_file", json!({ "path": "a.txt", "search": "100", "replace": "José ₩500" })),
+                ("patch_file", json!({ "patch": "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-금액: 100\n+금액: José ₩500\n" })),
+            ] {
+                std::fs::write(dir.join("a.txt"), before).unwrap();
+                let out = execute(tool, &input, &dir, PermissionMode::WorkspaceWrite, None);
+                assert!(!out.ok, "{tool}");
+                assert!(out.message.contains("é (U+00E9), ₩ (U+20A9)"), "{tool}: {}", out.message);
+                assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), before, "{tool}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUG-003: 한 글자가 깨진 한글 파일은 나머지가 바르게 읽히고, 깨진 글이 그대로 저장되지 않는다.
+    #[test]
+    fn a_damaged_utf8_file_is_read_as_utf8_and_not_overwritten_with_the_damage() {
+        let dir = ws();
+        let run = |tool: &str, input: Value| execute(tool, &input, &dir, PermissionMode::WorkspaceWrite, None);
+        let path = dir.join("a.txt");
+        let text = "이름: 홍길동\n주소: 서울\n비고: 끝";
+        let cut = &text.as_bytes()[..text.len() - 1];
+        std::fs::write(&path, cut).unwrap();
+
+        let read = run("read_file", json!({ "path": "a.txt" }));
+        assert_eq!(read.result["content"], "이름: 홍길동\n주소: 서울\n비고: \u{FFFD}");
+        assert_eq!((&read.result["encoding"], &read.result["lossy"]), (&json!("utf-8"), &json!(true)));
+        let warning = read.result["warning"].as_str().unwrap();
+        assert!(warning.contains("a.txt") && warning.contains('1') && warning.contains('3'), "{warning}");
+
+        for (tool, input) in [
+            ("write_file", json!({ "path": "a.txt", "content": "이름: 홍길동\n주소: 부산\n비고: \u{FFFD}" })),
+            ("edit_file", json!({ "path": "a.txt", "search": "서울", "replace": "부산" })),
+            ("patch_file", json!({ "patch": "--- a/a.txt\n+++ b/a.txt\n@@ -2 +2 @@\n-주소: 서울\n+주소: 부산\n" })),
+        ] {
+            let out = run(tool, input);
+            assert!(!out.ok && out.message.contains("1 damaged character(s) (shown as U+FFFD, first on line 3)"), "{tool}: {}", out.message);
+            assert_eq!(std::fs::read(&path).unwrap(), cut, "{tool}");
+        }
+        // 깨진 자리를 고쳐 쓴 글은 저장하고, 없어진 것을 알린다.
+        let fixed = run("write_file", json!({ "path": "a.txt", "content": "이름: 홍길동\n주소: 부산\n비고: 끝" }));
+        assert!(fixed.ok, "{}", fixed.message);
+        assert!(fixed.result["warning"].is_string(), "{}", fixed.result);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "이름: 홍길동\n주소: 부산\n비고: 끝");
+        // 온전한 파일에는 안내가 없고, 원래 있던 U+FFFD 글자는 다시 써도 된다.
+        std::fs::write(&path, "옛 \u{FFFD} 글\n").unwrap();
+        let same = run("write_file", json!({ "path": "a.txt", "content": "새 \u{FFFD} 글\n" }));
+        assert!(same.ok && same.result["warning"].is_null(), "{} {}", same.message, same.result);
+        assert!(!run("write_file", json!({ "path": "a.txt", "content": "\u{FFFD}\u{FFFD}\n" })).ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUG-003: 깨진 UTF-8 과 코드 페이지 글을 가르고, 다른 인코딩의 손실도 손실로 알린다.
+    #[test]
+    fn damage_is_recognised_in_every_encoding() {
+        let korean = "안녕하세요 반갑습니다";
+        for at in [1, 4, korean.len() - 1] {
+            let mut data = korean.as_bytes().to_vec();
+            data.remove(at);
+            let file = decode_file_with_meta(&data).unwrap();
+            assert!(file.lossy && file.encoding == FileEncoding::Utf8 && file.text.contains("반갑"), "{at}: {:?}", file.text);
+        }
+        let with_bom = [&[0xEF, 0xBB, 0xBF][..], korean.as_bytes(), &[0xFF]].concat();
+        let file = decode_file_with_meta(&with_bom).unwrap();
+        assert_eq!((file.text, file.encoding, file.lossy), (format!("{korean}\u{FFFD}"), FileEncoding::Utf8Bom, true));
+        // BOM 뒤를 통째로 코드 페이지로 쓴 파일은 그 코드 페이지로 읽는다.
+        #[cfg(windows)]
+        if let Some(body) = encode_file_with_meta(korean, FileEncoding::AnsiCodePage, LineEnding::Mixed).ok().filter(|b| std::str::from_utf8(b).is_err()) {
+            let file = decode_file_with_meta(&[&[0xEF, 0xBB, 0xBF][..], &body].concat()).unwrap();
+            assert_eq!((file.text.as_str(), file.encoding, file.lossy), (korean, FileEncoding::Utf8Bom, false));
+        }
+        let utf16 = |units: &[u16]| [vec![0xFF, 0xFE], units.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>()].concat();
+        let odd = [utf16(&[0xAC00]), vec![0x0A]].concat();
+        for (data, text) in [(odd, "가\u{FFFD}"), (utf16(&[0xAC00, 0xD83D]), "가\u{FFFD}"), (utf16(&[0xD83D, 0xAC00]), "\u{FFFD}가")] {
+            let file = decode_file_with_meta(&data).unwrap();
+            assert_eq!((file.text.as_str(), file.lossy), (text, true));
+        }
+        assert!(!decode_file_with_meta(&utf16(&[0xAC00, 0xD83D, 0xDE00])).unwrap().lossy);
+
+        // 코드 페이지 글에도 UTF-8 로 맞는 글자가 우연히 섞인다.
+        assert!(!is_damaged_utf8((1, 2), true) && !is_damaged_utf8((2, 1), true) && is_damaged_utf8((3, 1), true));
+        assert!(is_damaged_utf8((1, 1), false) && !is_damaged_utf8((0, 1), false) && !is_damaged_utf8((1, 2), false));
+    }
+
+    /// BUG-003: 코드 페이지로도 읽히지 않는 파일은 읽은 글로 덮어쓰지 않는다. 읽지 못한 파일도 마찬가지다.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_read_as_text_is_not_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = ws();
+        let write = || execute("write_file", &json!({ "path": "a.txt", "content": "새 내용\n" }), &dir, PermissionMode::WorkspaceWrite, None);
+        let path = dir.join("a.txt");
+        let before: &[u8] = &[0xC7, 0xD1, 0x0A, 0xFF, 0xFF, 0x0A];
+        std::fs::write(&path, before).unwrap();
+        if decode_file_with_meta(before).unwrap().lossy {
+            let out = write();
+            assert!(!out.ok && out.message.contains("neither UTF-8 nor text"), "{}", out.message);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        std::fs::write(&path, "옛 내용\r\n").unwrap();
+        let locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let out = write();
+        drop(locked);
+        assert!(!out.ok && out.message.contains("could not be read"), "{}", out.message);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "옛 내용\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUG-003: 2 MiB 를 넘는 파일의 구간 읽기도 같은 기준으로 인코딩을 가린다.
+    #[test]
+    fn a_window_of_a_large_file_uses_the_encoding_of_the_whole_file() {
+        let dir = ws();
+        let read = |name: &str| execute("read_file", &json!({ "path": name, "offset": 2, "limit": 2 }), &dir, PermissionMode::ReadOnly, None).result;
+        let filler = format!("{}\n", "x".repeat(99)).repeat(22_000);
+        let mut damaged = format!("첫째 줄\n둘째 줄\n셋째 줄\n{filler}").into_bytes();
+        damaged.push(0xEA);
+        std::fs::write(dir.join("damaged.txt"), &damaged).unwrap();
+        let out = read("damaged.txt");
+        assert_eq!((&out["content"], &out["encoding"], &out["lossy"]), (&json!("둘째 줄\n셋째 줄"), &json!("utf-8"), &json!(false)));
+        #[cfg(windows)]
+        if let Ok(ansi) = encode_file_with_meta(&format!("첫째 줄\n둘째 줄\n셋째 줄\n{filler}"), FileEncoding::AnsiCodePage, LineEnding::Lf) {
+            std::fs::write(dir.join("ansi.txt"), &ansi).unwrap();
+            let out = read("ansi.txt");
+            assert_eq!((&out["content"], &out["lossy"]), (&json!("둘째 줄\n셋째 줄"), &json!(false)));
+            assert_eq!(out["encoding"], decode_file_with_meta(&ansi).unwrap().encoding.as_str());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUG-038: 새 파일을 만드는 패치는 이미 있는 파일을 건드리지 않는다.
+    #[test]
+    fn a_patch_that_creates_a_file_is_refused_when_the_file_exists() {
+        let dir = ws();
+        let patch = "--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n";
+        std::fs::write(dir.join("n.txt"), "mine\n").unwrap();
+        for (tool, input) in [("patch_file", json!({ "patch": patch })), ("edit_file", json!({ "path": "n.txt", "patch": patch }))] {
+            let out = execute(tool, &input, &dir, PermissionMode::WorkspaceWrite, None);
+            assert!(!out.ok && out.message.contains("already exists"), "{tool}: {}", out.message);
+            assert_eq!(std::fs::read_to_string(dir.join("n.txt")).unwrap(), "mine\n", "{tool}");
+        }
+        // 새 파일이라는 뜻의 다른 표기도 같다.
+        for head in ["--- a/dev/null\n+++ b/n.txt", "--- NUL\n+++ n.txt", "diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- a/n.txt\n+++ b/n.txt"] {
+            let out = execute("patch_file", &json!({ "patch": format!("{head}\n@@ -0,0 +1 @@\n+hello\n") }), &dir, PermissionMode::WorkspaceWrite, None);
+            assert!(!out.ok && out.message.contains("creates n.txt"), "{head}: {}", out.message);
+        }
+        let two = patch_sections("new file mode 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1 @@\n+x\ndiff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n");
+        assert_eq!(two.iter().map(|s| s.create).collect::<Vec<_>>(), [true, false]);
+        // 빈 파일에는 적용하고, 새 파일처럼 줄바꿈으로 끝낸다.
+        std::fs::write(dir.join("n.txt"), "").unwrap();
+        let out = execute("patch_file", &json!({ "patch": patch }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("n.txt")).unwrap(), "hello\nworld\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUG-117: `\ No newline at end of file` 이 알려 주는 파일 끝 줄바꿈을 따른다.
+    #[test]
+    fn a_patch_can_add_or_remove_the_final_newline() {
+        const NONE: &str = "\\ No newline at end of file\n";
+        for (before, patch, after) in [
+            ("a\nb", format!("@@ -2 +2 @@\n-b\n{NONE}+b\n"), "a\nb\n"),
+            ("a\nb\n", format!("@@ -2 +2 @@\n-b\n+b\n{NONE}"), "a\nb"),
+            // 파일 끝에 닿지 않는 hunk 뒤에 잘못 붙인 표시는 무시한다.
+            ("a\nb\n", format!("@@ -1 +1 @@\n-a\n+A\n{NONE}"), "A\nb\n"),
+            ("a\nb", format!("@@ -2 +2 @@\n-b\n{NONE}+B\n{NONE}"), "a\nB"),
+            ("a\nb", format!("@@ -1,2 +1,2 @@\n-a\n+A\n b\n{NONE}"), "A\nb"),
+            ("a\nb", format!("@@ -1,2 +1 @@\n a\n-b\n{NONE}"), "a\n"),
+            ("a\nb", format!("@@ -2 +2,2 @@\n-b\n{NONE}+b\n+c\n"), "a\nb\nc\n"),
+            // 표시가 없으면 원래대로 둔다.
+            ("a\nb", "@@ -2 +2 @@\n-b\n+B\n".to_string(), "a\nB"),
+            ("a\nb\n", "@@ -2 +2 @@\n-b\n+B\n".to_string(), "a\nB\n"),
+        ] {
+            assert_eq!(apply_patch(before, &patch).unwrap(), after, "{before:?} {patch:?}");
+            // 줄바꿈이 섞인 파일도 같다.
+            let mixed = |s: &str| format!("0\r\n{s}");
+            let shifted = patch.replace("@@ -2", "@@ -3").replace("@@ -1", "@@ -2");
+            assert_eq!(apply_patch_preserving_mixed(&mixed(before), &shifted).unwrap(), mixed(after), "mixed {before:?} {patch:?}");
+        }
+    }
+
+    /// BUG-039: 절대 경로 · `..` · `[ ]` 폴더 · 대문자 확장자에 "0개"라고만 답하지 않는다.
+    #[test]
+    fn glob_understands_absolute_paths_dots_brackets_and_says_when_it_did_not_search() {
+        let dir = ws();
+        for file in ["src/a.txt", "app/[id]/page.tsx", "lib/b.txt", "dist/out.js", "B.TXT"] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "needle\n").unwrap();
+        }
+        let glob = |input: Value| execute("glob", &input, &dir, PermissionMode::ReadOnly, None);
+        let paths = |input: Value| {
+            let out = glob(input);
+            assert!(out.ok, "{}", out.message);
+            let mut found: Vec<String> = out.result["paths"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+            found.sort();
+            found
+        };
+        let root = dir.to_string_lossy().to_string();
+        assert_eq!(paths(json!({ "pattern": format!("{root}/src/*.txt") })), ["src/a.txt"]);
+        assert_eq!(paths(json!({ "pattern": "src/../lib/*.txt" })), ["lib/b.txt"]);
+        assert_eq!(paths(json!({ "pattern": "app/[id]/*" })), ["app/[id]/page.tsx"]);
+        assert_eq!(paths(json!({ "pattern": "**/[id]/page.tsx" })), ["app/[id]/page.tsx"]);
+        assert_eq!(paths(json!({ "pattern": "[sl]*/*.txt" })), ["lib/b.txt", "src/a.txt"], "a character class still works");
+        if cfg!(windows) {
+            assert_eq!(paths(json!({ "pattern": "*.txt" })), ["B.TXT", "lib/b.txt", "src/a.txt"]);
+        }
+        // 바깥을 가리키면 이유와 방법을 말한다.
+        for pattern in ["../*", "src/../../*.txt", "/nowhere/*.txt", "**/../*.txt"] {
+            let out = glob(json!({ "pattern": pattern }));
+            assert!(!out.ok && (out.message.contains("`path`") || out.message.contains("after a wildcard")), "{pattern}: {}", out.message);
+        }
+        assert!(!glob(json!({ "pattern": "../lib/*.txt", "path": "src" })).ok);
+        // 검색에서 빼는 폴더라면 그렇다고 말하고, 폴더를 주면 찾는다.
+        let skipped = glob(json!({ "pattern": "dist/*.js" }));
+        assert!(skipped.ok && skipped.message.contains("not searched"), "{}", skipped.message);
+        assert_eq!(paths(json!({ "pattern": "*.js", "path": "dist" })), ["dist/out.js"]);
+        assert!(!glob(json!({ "pattern": "nope/*.js" })).message.contains("not searched"));
+        // 규칙으로 빠진 파일도, 풀지 않는 `~` 도, 닫히지 않은 `[` 도 이유를 말한다.
+        std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(dir.join("src/x.log"), "needle\n").unwrap();
+        let ignored = glob(json!({ "pattern": "**/*.log" }));
+        assert!(ignored.ok && ignored.message.contains("src/x.log") && ignored.message.contains(".gitignore"), "{}", ignored.message);
+        assert!(glob(json!({ "pattern": "~/*.txt" })).message.contains("not expanded"));
+        assert!(glob(json!({ "pattern": "no-such/deep/*.txt" })).message.contains("no-such/deep does not exist"));
+        assert!(!glob(json!({ "pattern": "app/[id/page.tsx" })).ok);
+        // 절대 경로는 적은 폴더만 본다. 기준 폴더가 `.` 이어도 읽는다.
+        if cfg!(windows) {
+            assert_eq!(paths(json!({ "pattern": format!("{root}/*.txt") })), ["B.TXT"]);
+        }
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(relative_glob(Path::new("."), &format!("{}/src/*.rs", here.display())).unwrap(), "/src/*.rs");
+        // `grep` 의 파일 거르개도 같은 규칙이다.
+        let grep = |filter: &str| execute("grep", &json!({ "pattern": "needle", "glob": filter }), &dir, PermissionMode::ReadOnly, None);
+        assert_eq!(grep(&format!("{root}/src/*.txt")).result["matches"].as_array().unwrap().len(), 1);
+        assert!(!grep("../*.txt").ok);
+        assert!(grep("dist/**").message.contains("not searched") && grep("*.log").message.contains("src/x.log"));
+        assert!(!grep("*.txt").message.contains("not searched"));
+        #[cfg(windows)]
+        {
+            let outside = ws();
+            std::fs::write(outside.join("z.txt"), "needle\n").unwrap();
+            let link = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(dir.join("link")).arg(&outside).output().unwrap();
+            assert!(link.status.success());
+            let out = glob(json!({ "pattern": "link/*.txt" }));
+            assert!(out.message.contains("link") && out.message.contains("not followed"), "{}", out.message);
+            std::fs::remove_dir(dir.join("link")).unwrap();
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUG-112: `~` 는 풀리지 않으므로 그런 이름의 폴더를 만들지 않고 알려 준다.
+    #[test]
+    fn a_home_path_is_refused_instead_of_creating_a_tilde_folder() {
+        let dir = ws();
+        for (tool, input) in [
+            ("write_file", json!({ "path": "~/note.txt", "content": "x" })),
+            ("patch_file", json!({ "patch": "--- /dev/null\n+++ b/~/note.txt\n@@ -0,0 +1 @@\n+x\n" })),
+        ] {
+            let out = execute(tool, &input, &dir, PermissionMode::WorkspaceWrite, None);
+            assert!(!out.ok && out.message.contains("not expanded"), "{tool}: {}", out.message);
+        }
+        for path in ["$HOME/x.txt", "${HOME}/x.txt", "$env:TEMP\\x.txt", "%USERPROFILE%/x.txt", "%ProgramFiles(x86)%\\x.txt"] {
+            let out = execute("write_file", &json!({ "path": path, "content": "x" }), &dir, PermissionMode::WorkspaceWrite, None);
+            assert!(!out.ok && out.message.contains("not expanded"), "{path}: {}", out.message);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().starts_with(['~', '$', '%'])).count(), 0);
+        // 그런 글자로 시작하는 보통 이름은 그대로 쓴다.
+        for name in ["~draft.txt", "$price.txt", "100%.txt", "%a b%/c.txt"] {
+            assert!(execute("write_file", &json!({ "path": name, "content": "x" }), &dir, PermissionMode::WorkspaceWrite, None).ok, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUG-114: 읽지 못하는 숫자를 무시하고 다른 구간을 돌려주지 않는다.
+    #[test]
+    fn a_number_that_is_not_whole_is_refused_and_a_quoted_number_is_used() {
+        let dir = ws();
+        std::fs::write(dir.join("a.txt"), "1\n2\n3\n4\n").unwrap();
+        let mut ex = ToolExecutor::new("session:numbers");
+        let mut read = |input: Value| ex.execute("read_file", &input, &dir, PermissionMode::ReadOnly);
+        assert_eq!(read(json!({ "path": "a.txt", "offset": "2", "limit": "2" })).result["content"], "2\n3");
+        assert_eq!(read(json!({ "path": "a.txt", "offset": 3.0, "limit": null })).result["content"], "3\n4");
+        assert_eq!(read(json!({ "path": "a.txt", "offset": "4", "limit": "" })).result["content"], "4", "an empty text means not given");
+        for (key, value) in [("offset", json!(1.5)), ("offset", json!("two")), ("limit", json!(-1)), ("limit", json!([2]))] {
+            let out = read(json!({ "path": "a.txt", key: value }));
+            assert!(!out.ok && out.message.contains(&format!("parameter {key} must be a whole number")), "{key} {value}: {}", out.message);
+        }
+        for (tool, input) in [("glob", json!({ "pattern": "*", "limit": 1.5 })), ("grep", json!({ "pattern": "1", "head_limit": "all" })), ("bash", json!({ "command": "echo x", "timeout": "soon" }))] {
+            assert!(validate_tool_input(tool, &input).is_some_and(|e| e.contains("whole number")), "{tool}");
+        }
+        assert_eq!(whole_number(&json!(" 300 ")), Some(300));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUG-006: 성공 여부는 프로그램이 돌려준 코드로 판단한다 — 오류 출력으로 쓴 글이 있어도 실패가 아니다.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_writes_to_stderr_and_exits_with_0_is_a_success() {
+        let dir = ws();
+        let code = |command: &str| {
+            let out = execute("bash", &json!({ "command": command }), &dir, PermissionMode::WorkspaceWrite, None);
+            (out.result["exitCode"].as_i64(), out.result.to_string())
+        };
+        for (command, expected) in [
+            ("cmd /c 'echo note 1>&2 & exit 0' 2>&1", 0),
+            ("cmd /c 'echo note 1>&2 & exit 0' 2>$null", 0),
+            ("cmd /c 'echo note 1>&2 & exit 3' 2>&1", 3),
+            // 같은 문장의 cmdlet 이 실패했으면 실패다. 앞 문장의 오류는 상관없다.
+            ("Get-Content nope.txt | cmd /c 'echo note 1>&2 & exit 0' 2>&1", 1),
+            ("Get-Item nope.txt -ErrorAction SilentlyContinue; cmd /c 'echo note 1>&2 & exit 0' 2>&1", 0),
+            ("Get-Item nope.txt", 1),
+            ("cmd /c 'exit 5'; Write-Output done", 5),
+        ] {
+            let (got, result) = code(command);
+            assert_eq!(got, Some(expected), "{command}: {result}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUG-007 · 008 · 037: 셸로 쓴 파일은 원래 형식을 지키고, 저장하지 못하면 실패로 끝난다.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_file_commands_keep_the_format_and_report_a_failed_save() {
+        let dir = ws();
+        let run = |command: &str| execute("bash", &json!({ "command": command }), &dir, PermissionMode::WorkspaceWrite, None).result;
+        std::fs::write(dir.join("lf.txt"), "하나\n둘\n").unwrap();
+        std::fs::write(dir.join("crlf.txt"), "하나\r\n둘\r\n").unwrap();
+        std::fs::write(dir.join("bom.csv"), "\u{FEFF}name,n\r\n가,1\r\n").unwrap();
+        std::fs::write(dir.join("fixed.txt"), "keep\n").unwrap();
+        let mut locked = std::fs::metadata(dir.join("fixed.txt")).unwrap().permissions();
+        locked.set_readonly(true);
+        std::fs::set_permissions(dir.join("fixed.txt"), locked.clone()).unwrap();
+
+        // 값 하나에 CRLF 를 넣어 오는 `ConvertTo-Json` 도 LF 파일은 LF 로 둔다. 명령이 CR 을 직접 넣었으면 그대로 둔다.
+        std::fs::write(dir.join("package.json"), "{\n  \"n\": 1\n}\n").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/routes.json"), "{\n  \"n\": 1\n}\n").unwrap();
+        for name in ["cr.txt", "env.txt", "copy.txt"] {
+            std::fs::write(dir.join(name), "a\nb\n").unwrap();
+        }
+        let result = run("$p = Get-Content package.json -Raw | ConvertFrom-Json; $p.n = 2; $p | ConvertTo-Json | Set-Content package.json; $p | ConvertTo-Json | Set-Content src\\routes.json; $p | ConvertTo-Json | Set-Content tail.json -NoNewline; '[1]' | Set-Content run.cmd");
+        assert_eq!(result["exitCode"], json!(0), "{result}");
+        for name in ["package.json", "src/routes.json"] {
+            let json_text = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert!(json_text.contains("2\n}\n") && !json_text.contains('\r'), "{name}: {json_text:?}");
+        }
+        run("(Get-Content env.txt -Raw).Replace(\"`n\", [Environment]::NewLine) | Set-Content env.txt -NoNewline; Get-Content crlf.txt -Raw | Set-Content copy.txt -NoNewline");
+        assert_eq!(std::fs::read(dir.join("env.txt")).unwrap(), b"a\r\nb\r\n", "a conversion the command asked for stays");
+        assert_eq!(std::fs::read(dir.join("copy.txt")).unwrap(), std::fs::read(dir.join("crlf.txt")).unwrap(), "text read from a file keeps its line ends");
+        assert!(has_cr_escape(r"-replace '\r?\n'") && has_cr_escape(r"'\r'") && !has_cr_escape(r"d:\rust\report.json .\r.txt"));
+        // 이 표현이 들면 백신 검사로 PowerShell 시작이 1초 늦어진다.
+        assert!(!powershell_script("").contains("-bxor"));
+        assert_eq!(std::fs::read(dir.join("run.cmd")).unwrap(), b"[1]\r\n");
+        run("Set-Content cr.txt \"x`r`ny\"");
+        assert_eq!(std::fs::read(dir.join("cr.txt")).unwrap(), b"x\r\ny\r\n");
+
+        let result = run("(Get-Content lf.txt) -replace '둘','셋' | Set-Content lf.txt; Add-Content crlf.txt '셋'; Get-Content bom.csv | findstr /b name; $r = Import-Csv bom.csv; $r[0].n = 2; $r | Export-Csv bom.csv -NoTypeInformation; 'x' | Set-Content fixed.txt; if ($?) { 'saved' } else { 'not saved' }");
+        assert_eq!(std::fs::read_to_string(dir.join("lf.txt")).unwrap(), "하나\n셋\n");
+        assert_eq!(std::fs::read_to_string(dir.join("crlf.txt")).unwrap(), "하나\r\n둘\r\n셋\r\n");
+        let csv = std::fs::read_to_string(dir.join("bom.csv")).unwrap();
+        assert!(csv.starts_with('\u{FEFF}') && csv.contains("\"가\",\"2\"\r\n"), "{csv:?}");
+        let stdout = result["stdout"].as_str().unwrap();
+        assert!(stdout.contains("name,n") && stdout.contains("not saved"), "{result}");
+        assert!(result["stderr"].as_str().unwrap().contains("fixed.txt"), "{result}");
+        assert_eq!(std::fs::read_to_string(dir.join("fixed.txt")).unwrap(), "keep\n");
+
+        assert_ne!(run("'x' | Set-Content fixed.txt")["exitCode"], json!(0), "a failed save is a failed command");
+        #[allow(clippy::permissions_set_readonly_false)]
+        locked.set_readonly(false);
+        std::fs::set_permissions(dir.join("fixed.txt"), locked).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 파일 명령을 감싼 함수가 원래 cmdlet 과 다르게 움직이던 것들 — 셸 한 번에 모아 본다.
+    #[cfg(windows)]
+    #[test]
+    fn wrapped_file_commands_behave_like_the_original_ones() {
+        let dir = ws();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["lf.txt", "sub/a.log", "sub/b.log", "only.txt", "fixed.txt", "keep.txt"] {
+            std::fs::write(dir.join(name), "하나\n둘\n").unwrap();
+        }
+        std::fs::write(dir.join("data.csv"), "name,qty\napple,3\npear,5\n").unwrap();
+        let damaged = ["제목: 매출 보고\n담당: 홍길동".as_bytes(), &[0xEA], b"\n"].concat();
+        std::fs::write(dir.join("damaged.txt"), &damaged).unwrap();
+        let script = concat!(
+            "Set-StrictMode -Version Latest\n",
+            // 파이프 뒤에서 난 오류 · 반복 제어를 삼키지 않는다.
+            "try { Get-Content lf.txt | ForEach-Object { throw 'bad' }; 'swallowed' } catch { \"caught $_\" }\n",
+            "foreach ($i in 1..2) { Import-Csv data.csv | ForEach-Object { continue }; \"after $i\" }\n",
+            "try { Set-ItemProperty fixed.txt IsReadOnly $true; Set-Content fixed.txt 'x'; 'saved' } catch { 'not saved' }\n",
+            "Set-Content fixed.txt '셋' -Force\n",
+            "Get-Content none*.txt -ErrorAction SilentlyContinue; 'no match'\n",
+            "'data.csv' | Import-Csv | ForEach-Object { $_.name }\n",
+            // 파일마다 제 형식으로, 거르기를 지켜 쓴다.
+            "Get-ChildItem sub\\*.log | Add-Content -Value '셋'\n",
+            "Set-Content -Path .\\* -Include only.txt -Value '셋'\n",
+            "Add-Content lf.txt '셋' -Encoding Unicode\n",
+            "@() | Set-Content keep.txt\n",
+            "(Get-Content damaged.txt) -replace '홍','김' | Set-Content damaged.txt\n",
+            "\"last $?\"",
+        );
+        let result = execute("bash", &json!({ "command": script, "timeout": 120 }), &dir, PermissionMode::WorkspaceWrite, None).result;
+        let lines: Vec<&str> = result["stdout"].as_str().unwrap().lines().collect();
+        assert_eq!(lines, ["caught bad", "not saved", "no match", "apple", "pear", "last False"], "{result}");
+        let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!((text("sub/a.log"), text("sub/b.log")), ("하나\n둘\n셋\n".into(), "하나\n둘\n셋\n".into()));
+        assert_eq!((text("only.txt"), text("fixed.txt")), ("셋\n".into(), "셋\n".into()));
+        assert_eq!((text("lf.txt"), text("keep.txt")), ("하나\n둘\n셋\n".into(), "하나\n둘\n".into()));
+        assert_eq!(std::fs::read(dir.join("damaged.txt")).unwrap(), damaged, "saving would have destroyed the damaged bytes");
+        assert!(result["stderr"].as_str().unwrap().contains("U+FFFD"), "{result}");
+        let mut writable = std::fs::metadata(dir.join("fixed.txt")).unwrap().permissions();
+        assert!(writable.readonly(), "-Force keeps the attribute");
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable.set_readonly(false);
+        std::fs::set_permissions(dir.join("fixed.txt"), writable).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 셸(준비 코드)과 엔진이 같은 새 파일에서 BOM 을 뺀다.
+    #[test]
+    fn the_prelude_and_the_engine_agree_on_files_a_bom_breaks() {
+        let line = POWERSHELL_PRELUDE.lines().find(|l| l.contains("$i.NoBom=$full -match '")).unwrap();
+        let rule = regex::RegexBuilder::new(line.split('\'').nth(1).unwrap()).case_insensitive(true).build().unwrap();
+        for ext in ["json", "jsonl", "js", "mjs", "cjs", "ts", "tsx", "jsx", "yml", "yaml", "toml", "sh", "env", "gitignore", "gitattributes", "dockerfile", "ini", "cfg", "conf", "rs", "go", "java", "txt", "csv", "ps1", "md", "json5", "cts", "html", "py", "bat", "cmd"] {
+            for name in [format!("a.{ext}"), format!(".{ext}"), ext.to_string()] {
+                assert_eq!(rule.is_match(&format!("C:\\work\\{name}")), crate::undo::bom_breaks_new_file(&format!("work/{name}")), "{name}");
+            }
+        }
+    }
+
+    /// 준비 코드가 명령줄 한도(32,767자)를 넘기지 않게 한다 — 인코딩한 뒤 글자 수가 2.7배가 된다.
+    #[cfg(windows)]
+    #[test]
+    fn the_powershell_prelude_leaves_room_for_the_command() {
+        let script = powershell_script("echo x");
+        assert!(script.len() < 12_000, "{}", script.len());
+        assert!(script.is_ascii(), "comments are removed before sending");
+        // 함수 밖에서 도는 줄은 cmdlet 을 부르지 않는다 — 부르면 그 모듈을 읽느라 모든 명령이 1초쯤 늦어진다.
+        let mut depth = 0i32;
+        for line in powershell_prelude().lines() {
+            if depth == 0 && !line.starts_with("function ") {
+                let value = line.split_once('=').map_or("", |(_, value)| value);
+                assert!(value.starts_with(['$', '[', '\'']), "runs a cmdlet for every command: {line}");
+            }
+            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        }
+        assert_eq!(depth, 0);
     }
 
     #[test]
@@ -8187,7 +9468,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         // 끝 줄을 만나지 못하면 붙들었던 줄을 그대로 내보낸다.
-        let head = POWERSHELL_PRELUDE.lines().next().unwrap().trim_end();
+        let head = powershell_prelude().lines().next().unwrap();
         let cut = format!("{head}\nreal error");
         assert_eq!(ScriptEchoFilter::apply("cmd", &cut), cut);
     }
@@ -8425,6 +9706,7 @@ pub(crate) mod tests {
                     changed_paths: Vec::new(),
                     depends_on: Vec::new(),
                     blocked_on_deps: Vec::new(),
+                    left_elsewhere: Vec::new(),
                 });
             });
         }
@@ -8459,6 +9741,573 @@ pub(crate) mod tests {
         let late = dispatch_apply_agent_merge_with_cancel(&json!({ "taskIds": ["risky"] }), &repo, None, Some(&[]));
         assert_eq!(late.result["needs_confirmation"], json!(["risky"]), "{}", late.result);
         assert!(late.message.contains("again to confirm") && !late.message.contains("still running"), "{}", late.message);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-026: 작업 폴더가 저장소 아래쪽이면 병합할 파일을 그 폴더 기준으로 되돌리기에 남긴다.
+    #[test]
+    fn files_of_a_merge_are_named_relative_to_a_workspace_below_the_repository_root() {
+        let base = std::env::temp_dir().join(format!("connect-merge-prefix-{}", uuid::Uuid::new_v4().simple()));
+        let ws = base.join("repo").join("app");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(base.join("repo").join(".git")).unwrap();
+        let _guard = crate::session::TestRootGuard::set(&base.join("data"));
+        crate::p18_compact::ParallelAgentTaskStore::update(&ws, |store| {
+            store.add(crate::p18_compact::ParallelAgentTask {
+                id: "t1".into(),
+                title: "t".into(),
+                objective: "o".into(),
+                status: "completed".into(),
+                write_scope: vec![],
+                changed_paths: vec!["app/a.txt".into(), "top.txt".into()],
+                depends_on: vec![],
+                blocked_on_deps: vec![],
+                left_elsewhere: Vec::new(),
+            })
+        });
+        // 브랜치를 읽을 수 없으면 작업 기록의 목록을 쓴다.
+        assert_eq!(agent_merge_changed_files(&json!({ "all": true }), &ws), vec!["a.txt", "../top.txt"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-026 시험용 — `base.txt` · `other.txt` 를 커밋한 저장소.
+    fn merge_repo(tag: &str) -> Option<(PathBuf, PathBuf)> {
+        let base = std::env::temp_dir().join(format!("connect-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        if !repo_git(&repo, &["init", "-q"]) {
+            return None;
+        }
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        std::fs::write(repo.join("other.txt"), "other\n").unwrap();
+        assert!(repo_git(&repo, &["add", "-A"]) && repo_git(&repo, &["commit", "-qm", "init"]));
+        Some((base, repo))
+    }
+
+    fn repo_git(repo: &Path, args: &[&str]) -> bool {
+        let mut cmd = crate::safe_git::SafeGit::new(repo).command();
+        cmd.args(crate::multiedit::commit_config_args(repo)).args(args);
+        cmd.output().is_ok_and(|o| o.status.success())
+    }
+
+    /// 하위 에이전트 한 번 분량 — 워크트리에서 파일을 쓰고 커밋한 뒤 기록한다.
+    fn committed_task(repo: &Path, id: &str, file: &str, body: &str) {
+        let wm = crate::multiedit::WorktreeManager::new(repo);
+        let (dir, branch) = wm.create_git_checked(id, None);
+        assert!(branch.is_ok(), "{branch:?}");
+        std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(file), body).unwrap();
+        let changed = crate::multiedit::WorktreeManager::commit_worktree(&dir, id).unwrap();
+        wm.remove(id);
+        crate::p18_compact::ParallelAgentTaskStore::update(repo, |store| {
+            store.add(crate::p18_compact::ParallelAgentTask {
+                id: id.to_string(),
+                title: format!("title of {id}"),
+                objective: id.to_string(),
+                status: "completed".to_string(),
+                write_scope: vec![],
+                changed_paths: changed,
+                depends_on: vec![],
+                blocked_on_deps: vec![],
+                left_elsewhere: Vec::new(),
+            })
+        });
+    }
+
+    /// 49차 BUG-026: 커밋 안 한 다른 파일은 그대로 두고 합치고, 겹치거나 올려 둔 변경은 할 일을 말하며 거절한다.
+    #[test]
+    fn a_merge_keeps_unrelated_changes_and_refuses_overlapping_or_staged_ones() {
+        let Some((base, repo)) = merge_repo("merge-overlap") else { return };
+        let _guard = crate::session::TestRootGuard::set(&base.join("data"));
+        committed_task(&repo, "one", "base.txt", "from the sub-agent\n");
+        let merge = || dispatch_apply_agent_merge_with_cancel(&json!({ "taskIds": ["one"] }), &repo, None, None);
+        std::fs::write(repo.join("base.txt"), "my edit\n").unwrap();
+        let refused = merge();
+        assert!(!refused.ok, "{}", refused.message);
+        assert!(refused.message.contains("base.txt") && refused.message.contains("with taskIds [one]"), "{}", refused.message);
+        assert!(repo_git(&repo, &["checkout", "--", "base.txt"]));
+        std::fs::write(repo.join("other.txt"), "staged\n").unwrap();
+        assert!(repo_git(&repo, &["add", "other.txt"]));
+        assert!(!merge().ok, "a staged change blocks git merge");
+        assert!(repo_git(&repo, &["reset", "-q"]));
+        std::fs::write(repo.join("new file.txt"), "mine\n").unwrap();
+        let merged = merge();
+        assert!(merged.ok, "{}", merged.message);
+        assert_eq!(merged.result["changed_files"], json!(["base.txt"]), "{}", merged.result);
+        assert_eq!(std::fs::read_to_string(repo.join("base.txt")).unwrap().trim(), "from the sub-agent");
+        assert_eq!(std::fs::read_to_string(repo.join("other.txt")).unwrap(), "staged\n");
+        assert_eq!(std::fs::read_to_string(repo.join("new file.txt")).unwrap(), "mine\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-026: `all` 은 이번 지시의 작업만 합치고, 앞 지시가 남긴 것은 이름을 알린다.
+    #[test]
+    fn merging_all_leaves_out_tasks_of_an_earlier_request_and_names_them() {
+        let Some((base, repo)) = merge_repo("merge-older") else { return };
+        let _guard = crate::session::TestRootGuard::set(&base.join("data"));
+        committed_task(&repo, "earlier", "base.txt", "earlier\n");
+        note_prompt_start(&repo);
+        committed_task(&repo, "current", "other.txt", "current\n");
+        let all = || dispatch_apply_agent_merge_with_cancel(&json!({ "all": true }), &repo, None, None);
+        assert_eq!(agent_merge_changed_files(&json!({ "all": true }), &repo), vec!["other.txt"]);
+        let first = all();
+        assert!(first.ok, "{}", first.message);
+        assert_eq!(first.result["merged"], json!(["connect-medit/current"]), "{}", first.result);
+        assert!(first.message.contains("earlier (title of earlier)") && first.message.contains("taskIds"), "{}", first.message);
+        assert_eq!(std::fs::read_to_string(repo.join("base.txt")).unwrap().trim(), "base");
+        let again = all();
+        assert!(again.message.contains("earlier (title of earlier)"), "{}", again.message);
+        let named = dispatch_apply_agent_merge_with_cancel(&json!({ "taskIds": ["earlier"] }), &repo, None, None);
+        assert!(named.ok, "{}", named.message);
+        assert_eq!(std::fs::read_to_string(repo.join("base.txt")).unwrap().trim(), "earlier");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-026: 병합하지 않고 끝난 위임은 어느 브랜치 · 폴더에 남았는지 한 번 알린다.
+    #[test]
+    fn work_left_by_sub_agents_is_named_once() {
+        let _runner = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_delegate_runner(None);
+        let Some((base, repo)) = merge_repo("merge-left") else { return };
+        let _guard = crate::session::TestRootGuard::set(&base.join("data-root"));
+        committed_task(&repo, "old", "base.txt", "old\n");
+        let mut known = agent_task_ids(&repo);
+        assert_eq!(unmerged_agent_work_notice(&repo, &mut known), None);
+        committed_task(&repo, "open", "a.txt", "A\n");
+        committed_task(&repo, "landed", "b.txt", "B\n");
+        assert!(dispatch_apply_agent_merge_with_cancel(&json!({ "taskIds": ["landed"] }), &repo, None, None).ok);
+        // 끝내지 못한 작업 — 결과에도 브랜치를 적고, 지운 폴더는 적지 않는다.
+        let wm = crate::multiedit::WorktreeManager::new(&repo);
+        let finish = |id: &str, file: &str| {
+            let (dir, branch) = wm.create_git_checked(id, None);
+            let start = crate::multiedit::rev_parse(&dir, "HEAD");
+            std::fs::write(dir.join(file), "half\n").unwrap();
+            finish_delegate_run(&wm, &repo, "executor", id, "o", &[], &[], dir, branch.ok(), start, false, "stopped".into()).expect("result")
+        };
+        let half = finish("half", "c.txt");
+        assert_eq!((half.worktree_path.as_str(), half.branch.as_str()), ("", "connect-medit/half"));
+        assert!(half.message.contains("git merge connect-medit/half") && half.message.contains("c.txt"), "{}", half.message);
+        let notice = unmerged_agent_work_notice(&repo, &mut known).expect("notice");
+        assert!(notice.contains("connect-medit/open: a.txt") && notice.contains("connect-medit/half: c.txt"), "{notice}");
+        assert!(!notice.contains("landed") && !notice.contains("/old"), "{notice}");
+        assert_eq!(unmerged_agent_work_notice(&repo, &mut known), None, "told once");
+        // 강제로 끝난 엔진이 기록하지 못한 폴더.
+        let before = std::time::SystemTime::now() - Duration::from_secs(60);
+        assert_eq!(cut_off_agent_work_notice(&repo, before), None);
+        // 읽기만 한 하위 에이전트의 폴더는 프로젝트의 사본일 뿐이다.
+        let (idle, _) = wm.create_git_checked("idle", None);
+        assert_eq!(cut_off_agent_work_notice(&repo, before), None);
+        let git_in_idle = |args: &[&str]| assert!(crate::safe_git::SafeGit::new(&idle).command().args(args).output().unwrap().status.success(), "{args:?}");
+        std::fs::write(idle.join("base.txt"), "half\n").unwrap();
+        let named = || cut_off_agent_work_notice(&repo, before).is_some_and(|n| n.contains(&*idle.to_string_lossy()));
+        assert!(named());
+        git_in_idle(&["-c", "user.name=t", "-c", "user.email=t@example.invalid", "stash"]);
+        assert!(named(), "stashed away");
+        let cut = wm.root().join("cut");
+        std::fs::create_dir_all(&cut).unwrap();
+        std::fs::write(cut.join("d.txt"), "x").unwrap();
+        assert!(cut_off_agent_work_notice(&repo, before).is_some_and(|n| n.contains(&*cut.to_string_lossy())));
+        assert_eq!(cut_off_agent_work_notice(&repo, std::time::SystemTime::now() + Duration::from_secs(60)), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-026: git 이 저장소를 열지 못한 것을 "저장소가 아니니 git init" 으로 알리지 않는다.
+    #[test]
+    fn a_repository_git_cannot_answer_for_is_not_reported_as_a_folder_without_git() {
+        // 다른 시험이 넣은 가짜 실행기가 있으면 워크트리 없이도 돈다.
+        let _runner = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_delegate_runner(None);
+        let base = std::env::temp_dir().join(format!("connect-merge-broken-{}", uuid::Uuid::new_v4().simple()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let _guard = crate::session::TestRootGuard::set(&base.join("data"));
+        crate::p18_compact::ParallelAgentTaskStore::update(&repo, |store| {
+            store.add(crate::p18_compact::ParallelAgentTask {
+                id: "one".to_string(),
+                title: "one".to_string(),
+                objective: "one".to_string(),
+                status: "completed".to_string(),
+                write_scope: vec![],
+                changed_paths: vec!["a.txt".to_string()],
+                depends_on: vec![],
+                blocked_on_deps: Vec::new(),
+                left_elsewhere: Vec::new(),
+            })
+        });
+        let out = dispatch_apply_agent_merge_with_cancel(&json!({ "taskIds": ["one"] }), &repo, None, None);
+        assert!(!out.ok, "{}", out.message);
+        assert!(!out.message.contains("git init") && !out.result.to_string().contains("git init"), "{} {}", out.message, out.result);
+        assert!(out.message.contains("git did not answer"), "{}", out.message);
+        // 브랜치가 없는 것과 git 이 답하지 못한 것은 다르다.
+        assert!(matches!(crate::p13_merge::branch_state(&repo, "connect-medit/one"), crate::p13_merge::BranchState::Unknown));
+        assert_eq!(crate::multiedit::ignored_new_files(&repo), None);
+        // 하위 에이전트를 빈 폴더에서 돌리지 않는다.
+        let settings = crate::config::Settings { base_url: "stub://unused".into(), ..Default::default() };
+        let blocked = delegate_run(&repo, Some(&settings), "executor", "two", "write a file").expect("result");
+        assert_eq!(blocked.status, "failed", "{}", blocked.message);
+        assert!(blocked.message.contains("could not create an isolated git worktree"), "{}", blocked.message);
+        // 그래도 워크트리가 아닌 폴더에 남은 결과가 있으면 자리를 알린다.
+        let wm = crate::multiedit::WorktreeManager::new(&repo);
+        let dir = wm.root().join("three");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("made.txt"), "x").unwrap();
+        let left = finish_delegate_run(&wm, &repo, "executor", "three", "o", &[], &[], dir.clone(), None, None, true, "done".into()).expect("result");
+        assert!(left.message.contains("NOT applied") && left.message.contains(&*dir.to_string_lossy()), "{}", left.message);
+        assert!(!left.message.contains("git init") && dir.join("made.txt").exists(), "{}", left.message);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-026: `git merge` 가 말없이 덮는 무시 파일 — 병합하지 않고 이름을 알린다. 내용이 같으면 합친다.
+    #[test]
+    fn a_merge_does_not_overwrite_a_file_git_ignores() {
+        let Some((base, repo)) = merge_repo("merge-ignored") else { return };
+        let _guard = crate::session::TestRootGuard::set(&base.join("data-root"));
+        for (id, file) in [("plain", "notes.txt"), ("listed", "memo.txt"), ("parent", "data/x.txt"), ("folder", "cfg"), ("case", "case.txt"), ("same", "same.txt"), ("ends", "ends.txt")] {
+            committed_task(&repo, id, file, "SUB\n");
+        }
+        let merge = |id: &str| dispatch_apply_agent_merge_with_cancel(&json!({ "taskIds": [id] }), &repo, None, None);
+        let refused = |id: &str, mine: &str, named: &str| {
+            std::fs::create_dir_all(repo.join(mine).parent().unwrap()).unwrap();
+            std::fs::write(repo.join(mine), "MY OWN\n").unwrap();
+            let out = merge(id);
+            assert!(!out.ok, "{id}: {}", out.message);
+            let said = format!("your file {named} is not in git and would be overwritten");
+            assert!(out.message.contains(&said) && out.message.contains(&format!("taskIds [{id}]")), "{id}: {}", out.message);
+            assert_eq!(std::fs::read_to_string(repo.join(mine)).unwrap(), "MY OWN\n", "{id}");
+            assert!(repo_git(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/connect-medit/{id}")]), "{id}: the branch is kept");
+        };
+        // 깨끗한 작업 트리 — `.git/info/exclude` 가 숨긴다.
+        std::fs::write(repo.join(".git/info/exclude"), "notes.txt\ndata\ncfg/\ncase.txt\nsame.txt\nends.txt\n").unwrap();
+        refused("plain", "notes.txt", "notes.txt");
+        // 브랜치가 폴더를 만들 자리의 파일, 파일을 만들 자리의 폴더.
+        refused("parent", "data", "data");
+        refused("folder", "cfg/own.txt", "cfg/own.txt");
+        // 거절된 병합이 되돌리기에 남기는 것이 없다 — 남기면 `/undo` 가 되돌리지 못했다고 계속 알린다.
+        assert_eq!(agent_merge_changed_files(&json!({ "taskIds": ["folder"] }), &repo), ["cfg"]);
+        let mut undo = crate::undo::UndoManager::new(&repo);
+        undo.start_prompt();
+        undo.record_before("cfg");
+        undo.record_after("cfg");
+        undo.commit_open();
+        assert!(undo.is_empty(), "{:?}", undo.checkpoints());
+        if cfg!(windows) {
+            refused("case", "CASE.txt", "case.txt");
+        }
+        // 커밋 안 한 `.gitignore` 가 숨긴다 — 작업 트리는 깨끗하지 않지만 겹치는 것으로 보이지 않는다.
+        std::fs::write(repo.join(".gitignore"), "memo.txt\n").unwrap();
+        refused("listed", "memo.txt", "memo.txt");
+        // 내용이 같으면 잃을 것이 없다 — autocrlf 가 꺼낼 때의 줄바꿈도 같은 것으로 본다.
+        assert!(repo_git(&repo, &["config", "core.autocrlf", "true"]));
+        std::fs::write(repo.join("same.txt"), "SUB\r\n").unwrap();
+        // 줄 끝이 달라지면 같은 내용이 아니다 — 말없이 CRLF 로 바꾸지 않는다.
+        std::fs::write(repo.join("ends.txt"), "SUB\n").unwrap();
+        let ends = merge("ends");
+        assert!(!ends.ok && ends.message.contains("your file ends.txt is not in git"), "{}", ends.message);
+        assert_eq!(std::fs::read(repo.join("ends.txt")).unwrap(), b"SUB\n");
+        let merged = merge("same");
+        assert!(merged.ok, "{}", merged.message);
+        assert_eq!(merged.result["changed_files"], json!(["same.txt"]), "{}", merged.result);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-026: 사용자의 git 설정(autoStash · 서명 확인 · 브랜치 병합 옵션)이 병합을 바꾸지 않는다.
+    #[test]
+    fn a_merge_is_not_changed_by_the_users_git_settings() {
+        let Some((base, repo)) = merge_repo("merge-config") else { return };
+        let _guard = crate::session::TestRootGuard::set(&base.join("data"));
+        committed_task(&repo, "one", "base.txt", "from the sub-agent\n");
+        committed_task(&repo, "two", "two.txt", "two\n");
+        committed_task(&repo, "three", "three.txt", "three\n");
+        for (key, value) in [("core.autocrlf", "true"), ("merge.autostash", "true")] {
+            assert!(repo_git(&repo, &["config", key, value]));
+        }
+        std::fs::write(repo.join("other.txt"), "mine\nline\n").unwrap();
+        let merge = |id: &str| dispatch_apply_agent_merge_with_cancel(&json!({ "taskIds": [id] }), &repo, None, None);
+        let first = merge("one");
+        assert!(first.ok, "{}", first.message);
+        assert_eq!(std::fs::read(repo.join("other.txt")).unwrap(), b"mine\nline\n", "the open file was rewritten");
+        assert!(repo_git(&repo, &["config", "merge.verifySignatures", "true"]));
+        let second = merge("two");
+        assert!(second.ok, "{}", second.message);
+        let branch = crate::safe_git::SafeGit::new(&repo).command().args(["symbolic-ref", "--short", "HEAD"]).output().unwrap();
+        let branch = String::from_utf8_lossy(&branch.stdout).trim().to_string();
+        assert!(repo_git(&repo, &["config", &format!("branch.{branch}.mergeoptions"), "--no-commit"]));
+        let third = merge("three");
+        assert!(third.ok, "{}", third.message);
+        assert!(!repo.join(".git/MERGE_HEAD").exists(), "the merge was left uncommitted");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-026: 병합이 폴더를 파일로, 파일을 폴더로 바꿔도 `/undo` · `/redo` 가 된다.
+    #[test]
+    fn a_merge_that_swaps_a_folder_and_a_file_can_be_undone_and_redone() {
+        let Some((base, repo)) = merge_repo("merge-swap") else { return };
+        let _guard = crate::session::TestRootGuard::set(&base.join("data-root"));
+        std::fs::create_dir_all(repo.join("cfg/deep")).unwrap();
+        for (file, body) in [("cfg/a.txt", "a\n"), ("cfg/deep/b.txt", "b\n"), ("data", "file\n")] {
+            std::fs::write(repo.join(file), body).unwrap();
+        }
+        assert!(repo_git(&repo, &["add", "-A"]) && repo_git(&repo, &["commit", "-qm", "both"]));
+        let wm = crate::multiedit::WorktreeManager::new(&repo);
+        let (dir, branch) = wm.create_git_checked("swap", None);
+        let start = crate::multiedit::rev_parse(&dir, "HEAD");
+        std::fs::remove_dir_all(dir.join("cfg")).unwrap();
+        std::fs::write(dir.join("cfg"), "now a file\n").unwrap();
+        std::fs::remove_file(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("data/x")).unwrap();
+        std::fs::write(dir.join("data/x/y.txt"), "now a folder\n").unwrap();
+        let done = finish_delegate_run(&wm, &repo, "executor", "swap", "o", &[], &[], dir, branch.ok(), start, true, "done".into()).expect("result");
+        assert_eq!(done.status, "completed", "{}", done.message);
+        let input = json!({ "taskIds": ["swap"] });
+        let files = agent_merge_changed_files(&input, &repo);
+        let mut undo = crate::undo::UndoManager::new(&repo);
+        undo.start_prompt();
+        files.iter().for_each(|f| undo.record_before(f));
+        let merged = dispatch_apply_agent_merge_with_cancel(&input, &repo, None, None);
+        assert!(merged.ok, "{}", merged.message);
+        files.iter().for_each(|f| undo.record_after(f));
+        undo.commit_open();
+        let text = |file: &str| std::fs::read_to_string(repo.join(file)).unwrap_or_default().replace("\r\n", "\n");
+        for round in 0..2 {
+            assert_eq!((text("cfg"), text("data/x/y.txt")), ("now a file\n".into(), "now a folder\n".into()), "round {round}");
+            let mut back = undo.rewind_last(None).unwrap();
+            back.sort();
+            assert_eq!(back, ["cfg", "cfg/a.txt", "cfg/deep/b.txt", "data", "data/x/y.txt"], "round {round}");
+            assert_eq!((text("cfg/a.txt"), text("cfg/deep/b.txt"), text("data")), ("a\n".into(), "b\n".into(), "file\n".into()));
+            assert_eq!(undo.redo_last(None).unwrap().len(), 5, "round {round}");
+        }
+        // 그 사이에 사용자가 폴더에 넣은 파일은 지우지 않는다 — 그 자리의 파일만 되돌리지 못했다고 남긴다.
+        std::fs::write(repo.join("data/mine.txt"), "mine\n").unwrap();
+        let _ = undo.rewind_last(None);
+        assert_eq!(text("data/mine.txt"), "mine\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-026: 하위 에이전트가 브랜치를 새로 만들어 커밋해도 그 작업이 병합할 브랜치에 담긴다. 갈라졌으면 남기고 알린다.
+    #[test]
+    fn work_a_sub_agent_committed_on_its_own_branch_is_not_lost() {
+        let Some((base, repo)) = merge_repo("own-branch") else { return };
+        let _guard = crate::session::TestRootGuard::set(&base.join("data"));
+        assert!(repo_git(&repo, &["branch", "side"]));
+        let run = |id: &str, work: &dyn Fn(&Path)| {
+            let wm = crate::multiedit::WorktreeManager::new(&repo);
+            let (dir, branch) = wm.create_git_checked(id, None);
+            let start = crate::multiedit::rev_parse(&dir, "HEAD");
+            work(&dir);
+            let done = finish_delegate_run(&wm, &repo, "executor", id, "o", &[], &[], dir.clone(), branch.ok(), start, true, "done".into()).expect("result");
+            (done, dir)
+        };
+        let write = |dir: &Path, file: &str| std::fs::write(dir.join(file), "x\n").unwrap();
+        let commit = |dir: &Path| assert!(repo_git(dir, &["add", "-A"]) && repo_git(dir, &["commit", "-qm", "own"]));
+        // 새 브랜치에 커밋하고, 커밋하지 않은 것도 남겼다.
+        let (done, _) = run("feature", &|dir| {
+            assert!(repo_git(dir, &["checkout", "-q", "-b", "feature"]));
+            write(dir, "one.txt");
+            commit(dir);
+            write(dir, "two.txt");
+        });
+        assert_eq!(done.status, "completed", "{}", done.message);
+        // 이름을 바꿨다 · 커밋에서 떨어져 나왔다(detached).
+        let (done, _) = run("renamed", &|dir| {
+            assert!(repo_git(dir, &["branch", "-m", "other-name"]));
+            write(dir, "three.txt");
+        });
+        assert_eq!(done.status, "completed", "{}", done.message);
+        let (done, _) = run("detached", &|dir| {
+            assert!(repo_git(dir, &["checkout", "-q", "--detach"]));
+            write(dir, "four.txt");
+            commit(dir);
+        });
+        assert_eq!(done.status, "completed", "{}", done.message);
+        // 자기 브랜치에 커밋한 뒤 예전 커밋을 꺼내 본 채로 끝났다.
+        let (done, _) = run("looked-back", &|dir| {
+            write(dir, "five.txt");
+            commit(dir);
+            assert!(repo_git(dir, &["checkout", "-q", "HEAD~1"]));
+        });
+        assert_eq!(done.status, "completed", "{}", done.message);
+        let merged = dispatch_apply_agent_merge_with_cancel(&json!({ "taskIds": ["feature", "renamed", "detached", "looked-back"] }), &repo, None, None);
+        assert!(merged.ok, "{}", merged.message);
+        for file in ["one.txt", "two.txt", "three.txt", "four.txt", "five.txt"] {
+            assert!(repo.join(file).exists(), "{file}: {}", merged.message);
+        }
+        // 자기 브랜치에 커밋하고 돌아왔다 · 브랜치 둘에 나눠 커밋했다 — 결과에 없는 쪽의 이름을 알린다.
+        let (done, _) = run("back", &|dir| {
+            assert!(repo_git(dir, &["checkout", "-q", "-b", "own/back"]));
+            write(dir, "eight.txt");
+            commit(dir);
+            assert!(repo_git(dir, &["commit", "-q", "--amend", "-m", "reworded"]));
+            write(dir, "back-two.txt");
+            commit(dir);
+            assert!(repo_git(dir, &["checkout", "-q", "own/back~1"]) && repo_git(dir, &["checkout", "-q", "connect-medit/back"]));
+        });
+        assert!(done.message.contains("own/back") && !done.message.contains("own/back~1"), "{}", done.message);
+        // 커밋한 브랜치의 이름을 돌아온 뒤에 바꿨다 · 버렸다.
+        let (done, _) = run("later", &|dir| {
+            for name in ["own/early", "own/dropped"] {
+                assert!(repo_git(dir, &["checkout", "-q", "-b", name]));
+                write(dir, &format!("{}.txt", &name[4..]));
+                commit(dir);
+                assert!(repo_git(dir, &["checkout", "-q", "connect-medit/later"]));
+            }
+            assert!(repo_git(dir, &["branch", "-m", "own/early", "own/late"]) && repo_git(dir, &["branch", "-D", "own/dropped"]));
+        });
+        assert!(done.message.contains("own/late") && !done.message.contains("own/early") && !done.message.contains("dropped"), "{}", done.message);
+        // 치워 둔 것(stash)도 작업의 결과에 없다. 되찾은 것과 사용자가 전에 치운 것은 알리지 않는다.
+        std::fs::write(repo.join("base.txt"), "user\n").unwrap();
+        assert!(repo_git(&repo, &["stash", "push", "-q", "-m", "mine"]));
+        let (done, _) = run("stashed", &|dir| {
+            assert!(repo_git(dir, &["checkout", "-q", "-b", "own/stashed"]));
+            for body in ["first\n", "second\n"] {
+                std::fs::write(dir.join("base.txt"), body).unwrap();
+                assert!(repo_git(dir, &["stash", "push", "-q"]));
+            }
+            assert!(repo_git(dir, &["stash", "drop", "-q"]) && repo_git(dir, &["checkout", "-q", "connect-medit/stashed"]));
+            // 그동안 사용자가 자기 폴더에서 다른 커밋을 꺼내 놓고 치웠다.
+            assert!(repo_git(&repo, &["checkout", "-q", "--detach"]));
+            std::fs::write(repo.join("base.txt"), "user, same commit\n").unwrap();
+            assert!(repo_git(&repo, &["stash", "push", "-q"]));
+            write(&repo, "user.txt");
+            commit(&repo);
+            std::fs::write(repo.join("base.txt"), "user again\n").unwrap();
+            assert!(repo_git(&repo, &["stash", "push", "-q"]) && repo_git(&repo, &["checkout", "-q", "-"]));
+        });
+        assert_eq!(done.message.matches("git stash ").count(), 3, "one entry and two hints: {}", done.message);
+        // 사용자에게도 알린다 — 이미 합친 것은 빼고.
+        let mut known = agent_task_ids(&repo);
+        assert!(known.remove("back") && known.remove("stashed"));
+        let notice = unmerged_agent_work_notice(&repo, &mut known).expect("notice");
+        assert!(notice.contains("- own/back") && notice.contains("- git stash "), "{notice}");
+        assert!(repo_git(&repo, &["merge", "-q", "--no-edit", "own/back"]) && known.remove("back"));
+        assert_eq!(unmerged_agent_work_notice(&repo, &mut known), None);
+        let (done, _) = run("two", &|dir| {
+            for (name, file) in [("first", "nine.txt"), ("second", "ten.txt")] {
+                assert!(repo_git(dir, &["checkout", "-q", "-b", name, "connect-medit/two"]));
+                write(dir, file);
+                commit(dir);
+            }
+            assert!(repo_git(dir, &["checkout", "-q", "side"]) && repo_git(dir, &["checkout", "-q", "second"]));
+        });
+        assert!(done.message.contains("first") && !done.message.contains("second") && !done.message.contains("side"), "{}", done.message);
+        assert!(repo_git(&repo, &["cat-file", "-e", "connect-medit/two:ten.txt"]));
+        // 브랜치 없이 커밋하고 돌아왔다 — 워크트리를 지워도 남게 브랜치를 만들어 둔다.
+        let (done, dir) = run("unnamed", &|dir| {
+            assert!(repo_git(dir, &["checkout", "-q", "--detach"]));
+            write(dir, "eleven.txt");
+            commit(dir);
+            assert!(repo_git(dir, &["checkout", "-q", "connect-medit/unnamed"]));
+        });
+        assert!(done.message.contains("connect-medit/unnamed-left") && !dir.exists(), "{}", done.message);
+        assert!(repo_git(&repo, &["cat-file", "-e", "connect-medit/unnamed-left:eleven.txt"]));
+        // 그 커밋에 나중에 브랜치를 붙였다 — 같은 것을 두 번 말하거나 브랜치를 더 만들지 않는다.
+        let (done, _) = run("named", &|dir| {
+            assert!(repo_git(dir, &["checkout", "-q", "--detach"]));
+            write(dir, "thirteen.txt");
+            commit(dir);
+            assert!(repo_git(dir, &["checkout", "-q", "-b", "own/named"]) && repo_git(dir, &["checkout", "-q", "connect-medit/named"]));
+        });
+        assert!(done.message.contains("own/named") && !done.message.contains("named-left"), "{}", done.message);
+        assert!(!repo_git(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/connect-medit/named-left"]));
+        // 다른 브랜치에서 한 일을 squash · stash apply 로 가져왔다 — 남긴 것이 없다.
+        let (done, _) = run("squashed", &|dir| {
+            assert!(repo_git(dir, &["checkout", "-q", "-b", "own/squashed"]));
+            write(dir, "twelve.txt");
+            commit(dir);
+            assert!(repo_git(dir, &["checkout", "-q", "connect-medit/squashed"]) && repo_git(dir, &["merge", "-q", "--squash", "own/squashed"]));
+            assert!(repo_git(dir, &["commit", "-qm", "squashed"]));
+            std::fs::write(dir.join("base.txt"), "stashed\n").unwrap();
+            assert!(repo_git(dir, &["stash", "push", "-q"]) && repo_git(dir, &["stash", "apply", "-q"]));
+        });
+        assert_eq!(done.message, "done");
+        // 갈라진 두 브랜치에 나눠 커밋했다 — 어느 쪽도 버리지 않고 자리를 알린다.
+        let (done, dir) = run("split", &|dir| {
+            write(dir, "six.txt");
+            commit(dir);
+            assert!(repo_git(dir, &["checkout", "-q", "side"]));
+            write(dir, "seven.txt");
+            commit(dir);
+        });
+        assert_eq!(done.status, "failed", "{}", done.message);
+        assert!(done.message.contains("ended on side") && done.message.contains(&*dir.to_string_lossy()), "{}", done.message);
+        assert!(dir.join("seven.txt").exists() && repo_git(&repo, &["cat-file", "-e", "connect-medit/split:six.txt"]));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-026: 무시되는 이름으로 쓴 파일은 "완료" 뒤에 사라지지 않는다 — 남기고, 작업 결과와 병합 결과에 적는다.
+    #[test]
+    fn ignored_files_a_sub_agent_wrote_are_kept_and_named_in_both_results() {
+        let Some((base, repo)) = merge_repo("merge-unseen") else { return };
+        let _guard = crate::session::TestRootGuard::set(&base.join("data"));
+        std::fs::write(repo.join(".gitignore"), "notes.txt\ntarget/\n*.log\n").unwrap();
+        assert!(repo_git(&repo, &["add", "-A"]) && repo_git(&repo, &["commit", "-qm", "ignore"]));
+        let wm = crate::multiedit::WorktreeManager::new(&repo);
+        let (dir, branch) = wm.create_git_checked("t1", None);
+        let start = crate::multiedit::rev_parse(&dir, "HEAD");
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        for (file, body) in [("notes.txt", "lost\n"), ("kept.txt", "kept\n"), ("target/debug/app.bin", "x"), ("run.log", "x")] {
+            std::fs::write(dir.join(file), body).unwrap();
+        }
+        let result = finish_delegate_run(&wm, &repo, "executor", "t1", "o", &[], &[], dir.clone(), branch.ok(), start, true, "done".into())
+            .expect("result");
+        assert_eq!(result.status, "completed", "{}", result.message);
+        assert!(result.message.contains("[delegate]") && result.message.contains("notes.txt"), "{}", result.message);
+        assert!(!result.message.contains("target") && !result.message.contains("run.log"), "{}", result.message);
+        assert_eq!(std::fs::read_to_string(dir.join("notes.txt")).unwrap(), "lost\n");
+        let merged = dispatch_apply_agent_merge_with_cancel(&json!({ "taskIds": ["t1"] }), &repo, None, None);
+        assert!(merged.ok, "{}", merged.message);
+        assert!(merged.message.contains("NOT merged") && merged.message.contains("notes.txt"), "{}", merged.message);
+        assert!(!repo.join("notes.txt").exists() && repo.join("kept.txt").exists());
+        assert!(!repo_git(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/connect-medit/t1"]), "the merged branch is removed");
+        // 무시되는 파일만 남긴 작업은 실패가 아니다 — 안내만 붙는다.
+        let (dir, branch) = wm.create_git_checked("t2", None);
+        let start = crate::multiedit::rev_parse(&dir, "HEAD");
+        std::fs::write(dir.join("notes.txt"), "only this\n").unwrap();
+        let only = finish_delegate_run(&wm, &repo, "verifier", "t2", "o", &[], &[], dir.clone(), branch.ok(), start, true, "done".into())
+            .expect("result");
+        assert_eq!(only.status, "completed", "{}", only.message);
+        assert!(only.message.contains("notes.txt") && dir.join("notes.txt").exists(), "{}", only.message);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-026: HEAD 가 이름을 바꾼 파일을 브랜치가 고쳤으면 병합은 새 이름을 바꾼다 — `/undo` 목록도 새 이름이다.
+    #[test]
+    fn the_undo_list_of_a_merge_names_the_file_the_merge_really_changes() {
+        let Some((base, repo)) = merge_repo("merge-renamed") else { return };
+        let _guard = crate::session::TestRootGuard::set(&base.join("data"));
+        let body: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(repo.join("old.txt"), &body).unwrap();
+        assert!(repo_git(&repo, &["add", "-A"]) && repo_git(&repo, &["commit", "-qm", "old"]));
+        committed_task(&repo, "one", "old.txt", &body.replace("line 3\n", "SUB\n"));
+        assert!(repo_git(&repo, &["mv", "old.txt", "moved.txt"]) && repo_git(&repo, &["commit", "-qm", "rename"]));
+        let input = json!({ "taskIds": ["one"] });
+        assert_eq!(agent_merge_changed_files(&input, &repo), vec!["moved.txt"]);
+        let merged = dispatch_apply_agent_merge_with_cancel(&input, &repo, None, None);
+        assert!(merged.ok, "{}", merged.message);
+        assert_eq!(merged.result["changed_files"], json!(["moved.txt"]), "{}", merged.result);
+        assert!(std::fs::read_to_string(repo.join("moved.txt")).unwrap().contains("SUB"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-026: 하위 모듈 폴더에 쓴 파일은 조용히 사라지지 않는다 — 남기고 알린다.
+    #[test]
+    fn files_a_sub_agent_wrote_into_a_submodule_are_kept_and_reported() {
+        let Some((base, repo)) = merge_repo("submodule") else { return };
+        let _guard = crate::session::TestRootGuard::set(&base.join("data"));
+        let head = crate::multiedit::rev_parse(&repo, "HEAD").unwrap();
+        std::fs::write(repo.join(".gitmodules"), "[submodule \"sub\"]\n\tpath = sub\n\turl = ../lib\n").unwrap();
+        assert!(repo_git(&repo, &["update-index", "--add", "--cacheinfo", &format!("160000,{head},sub")]));
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        assert!(repo_git(&repo, &["add", ".gitmodules"]) && repo_git(&repo, &["commit", "-qm", "sub"]));
+        let wm = crate::multiedit::WorktreeManager::new(&repo);
+        let (dir, branch) = wm.create_git_checked("t1", None);
+        let start = crate::multiedit::rev_parse(&dir, "HEAD");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/inner.txt"), "inside the submodule\n").unwrap();
+        let result = finish_delegate_run(&wm, &repo, "executor", "t1", "o", &[], &[], dir.clone(), branch.ok(), start, true, "done".into())
+            .expect("result");
+        assert_eq!(result.status, "failed", "{}", result.message);
+        assert!(result.message.contains("sub") && result.message.contains("[delegate]"), "{}", result.message);
+        assert_eq!(std::fs::read_to_string(dir.join("sub/inner.txt")).unwrap(), "inside the submodule\n");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -8507,6 +10356,7 @@ pub(crate) mod tests {
                     changed_paths: changed.clone(),
                     depends_on: Vec::new(),
                     blocked_on_deps: Vec::new(),
+                    left_elsewhere: Vec::new(),
                 });
             });
             changed
@@ -8539,12 +10389,12 @@ pub(crate) mod tests {
         assert!(empty.ok, "{}", empty.message);
         assert_eq!(empty.result["no_changes"], json!(["d"]));
 
-        // 추적 안 되는 파일이 있으면 어느 파일인지 알린다.
+        // 병합할 파일에 커밋 안 한 변경이 있으면 어느 파일인지 알린다.
         task("e", &[("base.txt", "from-agent\n")]);
-        std::fs::write(repo.join("note.txt"), "x").unwrap();
+        std::fs::write(repo.join("base.txt"), "uncommitted\n").unwrap();
         let dirty = all();
-        assert!(!dirty.ok && dirty.message.contains("note.txt"), "{}", dirty.message);
-        std::fs::remove_file(repo.join("note.txt")).unwrap();
+        assert!(!dirty.ok && dirty.message.contains("base.txt"), "{}", dirty.message);
+        assert!(git(&["checkout", "--", "base.txt"]).0);
 
         // git 이 충돌을 내면 사유를 알리고 저장소를 원래대로 둔다.
         std::fs::write(repo.join("base.txt"), "from-main\n").unwrap();
@@ -8960,6 +10810,40 @@ pub(crate) mod tests {
         assert_eq!(out.result["total"], 1, "로더가 스킬을 찾아야 한다");
         assert_eq!(out.result["matches"][0]["name"], "greet");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skills_that_are_not_loaded_are_listed_from_every_scanned_folder_and_the_first_of_a_name_wins() {
+        let base = ws();
+        let _root = crate::session::TestRootGuard::set(&base.join("data"));
+        let dir = base.join("work");
+        let extra = base.join("extra");
+        let shared = crate::storage::settings_root(&dir).join("skills");
+        let write = |file: PathBuf, text: &str| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write(shared.join("blank").join("SKILL.md"), "");
+        write(dir.join(".claude").join("skills").join("head-only").join("SKILL.md"), "---\nname: h\n---\n");
+        write(extra.join("big").join("SKILL.md"), &"a".repeat(crate::p11_runtime::MAX_SKILL_FILE_BYTES as usize + 1));
+        // 이름이 같은 두 스킬 — 앞 폴더 것이 쓰인다.
+        write(shared.join("b-second").join("SKILL.md"), "---\nname: 검토\n---\nsecond body");
+        write(shared.join("a-first").join("SKILL.md"), "---\nname: 검토\n---\nfirst body");
+        let cfg = json!({ "skills": { "paths": [extra.to_string_lossy()] } });
+
+        let skipped = unloadable_skill_files(&dir, &cfg);
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
+        assert!(skipped.iter().any(|(p, reason)| p.contains("big") && reason.contains("1024 KB")), "{skipped:?}");
+
+        let mut settings = crate::config::Settings::default();
+        settings.raw = cfg;
+        let out = execute("skill_lookup", &json!({ "name": "검토" }), &dir, PermissionMode::ReadOnly, Some(&settings));
+        assert_eq!(out.result["matches"][0]["body"], "first body", "{:?}", out.result);
+        let first = shared.join("a-first").join("SKILL.md");
+        assert_eq!(user_skill_named(&dir, "검토", None), Some(first.clone()));
+        assert_eq!(user_skill_named(&dir, "검토", Some(&first)), Some(shared.join("b-second").join("SKILL.md")));
+        assert_eq!(user_skill_named(&dir, "h", None), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -9597,6 +11481,13 @@ pub(crate) mod tests {
                 "{name} must stay on the stateful path"
             );
         }
+        // 문서 읽기도 따로 돌려 그동안 중지가 들게 한다.
+        for name in ["pdf_read", "docx_read", "excel_read", "excel_describe", "ppt_read_text", "ppt_describe"] {
+            assert!(
+                ex.detach_slow_readonly(name, &json!({ "path": "g.txt" }), &dir, PermissionMode::WorkspaceWrite).is_some(),
+                "{name}"
+            );
+        }
         // 입력 검증에 실패하면 분리하지 않는다(기존 경로가 오류를 낸다).
         assert!(ex.detach_slow_readonly("grep", &json!({}), &dir, PermissionMode::WorkspaceWrite).is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -10089,6 +11980,29 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 49차 BUG-121: Second Brain 을 끄면 노트 도구를 주지 않고, 불러도 아무것도 저장하지 않는다.
+    #[test]
+    fn note_tools_are_hidden_and_refused_while_second_brain_is_off() {
+        let dir = std::env::temp_dir().join(format!("cc-brain-off-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = |raw: &Value| -> Vec<String> {
+            visible_definitions_for_workspace(VisibilityMode::Full, raw, &dir)
+                .iter()
+                .filter_map(|d| d["function"]["name"].as_str().filter(|n| n.starts_with("brain_")).map(String::from))
+                .collect()
+        };
+        assert!(names(&json!({})).is_empty());
+        assert!(names(&json!({ "secondBrain": { "enabled": false }, "tools": { "exposeUnavailable": true } })).is_empty());
+        assert_eq!(names(&json!({ "secondBrain": { "enabled": true } })), ["brain_query", "brain_read", "brain_write"]);
+        let off = crate::config::Settings { raw: json!({ "secondBrain": { "enabled": false } }), ..Default::default() };
+        for name in ["brain_write", "brain_query", "brain_read"] {
+            let out = execute(name, &json!({ "title": "t", "query": "q" }), &dir, PermissionMode::WorkspaceWrite, Some(&off));
+            assert!(!out.ok && out.message.contains("Second Brain is turned off"), "{name}: {}", out.message);
+        }
+        assert!(!crate::storage::root(&dir).join("brain").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn visible_definitions_with_settings_is_sorted_by_name() {
         let defs = visible_definitions_with_settings(VisibilityMode::Full, &json!({}));
@@ -10255,6 +12169,19 @@ pub(crate) mod tests {
         // 쓰기 도구는 없음.
         assert!(!names.contains(&"write_file".to_string()));
         assert!(!names.contains(&"bash".to_string()));
+    }
+
+    /// 49차 BUG-074: 모델이 쓰는 필드 이름이 달라도 할 일의 글이 보인다.
+    #[test]
+    fn a_todo_item_shows_its_text_whatever_the_model_called_the_field() {
+        for key in ["title", "content", "text", "task", "description", "step", "name", "activeForm"] {
+            let mut item = json!({ "status": "pending" });
+            item[key] = json!("run the tests");
+            assert_eq!(todo_text(&item), "run the tests", "{key}");
+        }
+        assert_eq!(todo_text(&json!("write docs")), "write docs");
+        let text = crate::hooks::todo_continuation(&[json!({ "description": "ship it", "status": "pending" })]).unwrap();
+        assert!(text.contains("ship it") && !text.contains('?'), "{text}");
     }
 
     #[test]
@@ -10680,6 +12607,28 @@ pub(crate) mod tests {
         let regex = execute("grep", &json!({ "pattern": "foo(1" }), &dir, PermissionMode::ReadOnly, None);
         assert!(!regex.ok);
         assert!(regex.message.contains("fixed=true"), "{}", regex.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-018: 폴더 검색은 키 · 비밀번호 파일을 빼고 몇 개를 뺐는지 말한다. 지정하면 찾고, AUTO 는 빼지 않는다.
+    #[test]
+    fn folder_grep_leaves_secret_files_out_and_says_so() {
+        let dir = ws();
+        std::fs::write(dir.join(".env"), "NEEDLE=secret-value\n").unwrap();
+        std::fs::write(dir.join(".env.example"), "NEEDLE=sample\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "NEEDLE here\n").unwrap();
+        let folder = execute("grep", &json!({ "pattern": "NEEDLE" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(folder.ok, "{}", folder.message);
+        assert!(!folder.result.to_string().contains("secret-value"), "{}", folder.result);
+        assert_eq!(folder.result["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(folder.result["skippedSensitiveFiles"], json!([".env"]));
+        assert!(folder.message.contains("as `path`"), "{}", folder.message);
+        let named = execute("grep", &json!({ "pattern": "NEEDLE", "path": ".env" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(named.result.to_string().contains("secret-value"), "{}", named.result);
+        let mut settings = crate::config::Settings::default();
+        settings.mode = crate::config::RunMode::Auto;
+        let auto = execute("grep", &json!({ "pattern": "NEEDLE" }), &dir, PermissionMode::ReadOnly, Some(&settings));
+        assert_eq!(auto.result["matches"].as_array().unwrap().len(), 3, "{}", auto.result);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

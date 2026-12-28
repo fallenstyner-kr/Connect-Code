@@ -15,6 +15,8 @@ Examples:
     # Creates: grid.jpg (or grid-1.jpg, grid-2.jpg for large decks)
 """
 
+# Modified by Connect Code: does not start programs from the current folder.
+
 import argparse
 import posixpath
 import subprocess
@@ -26,7 +28,7 @@ from pathlib import Path
 import defusedxml.minidom
 from defusedxml import ElementTree
 from office.helpers import SLIDE_REL_TYPE, opc_target
-from office.soffice import run_soffice
+from office.soffice import find_program, run_soffice
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -197,9 +199,12 @@ def convert_to_images(pptx_path: Path, temp_dir: Path) -> list[Path]:
         detail = (result.stderr or result.stdout or "").strip()
         raise RuntimeError(f"PDF conversion failed: {detail}" if detail else "PDF conversion failed")
 
+    pdftoppm = find_program("pdftoppm")
+    if pdftoppm is None:
+        raise RuntimeError("pdftoppm (Poppler) was not found. Install Poppler and add it to PATH.")
     result = subprocess.run(
         [
-            "pdftoppm",
+            pdftoppm,
             "-jpeg",
             "-r",
             str(CONVERSION_DPI),

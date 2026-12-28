@@ -229,7 +229,8 @@ pub async fn generate(
         }
         req = req.json(&body);
     }
-    if let Some(key) = server.effective_api_key(cwd) {
+    let api_key = server.effective_api_key(cwd);
+    if let Some(key) = &api_key {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
     let resp = tokio::select! {
@@ -242,7 +243,7 @@ pub async fn generate(
             r = crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES) => r.unwrap_or_default(),
             _ = crate::agent_manager::wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
         };
-        return Err(crate::agent_manager::http_failure_message(code, &url, &txt));
+        return Err(crate::agent_manager::http_failure_message(code, &url, &crate::provider::hide_key(txt, api_key.as_deref())));
     }
     let text = tokio::select! {
         r = crate::http_pool::read_bounded_text(resp, RESPONSE_MAX_BYTES) => r.map_err(|e| crate::i18n::tr(&format!("응답 읽기 실패: {e}"), &format!("Failed to read the response: {e}")))?,

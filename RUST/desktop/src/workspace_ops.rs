@@ -326,6 +326,8 @@ pub fn create_workspace_file(workspace: &str, rel_path: &str, initial_content: &
         file.write_all(initial_content.as_bytes())
             .map_err(|e| tr!("파일을 생성하지 못했습니다: {e}", "Could not create the file: {e}"))?;
     }
+    // 도는 셸 명령의 되돌리기에 사용자가 만든 것이 섞이지 않게 남긴다 (49차 BUG-017).
+    connect_engine::user_changes::record_saved(Path::new(workspace), &target);
     let ws_root = std::fs::canonicalize(workspace).unwrap_or_else(|_| PathBuf::from(workspace));
     let clean_target = strip_verbatim_prefix(&target);
     let clean_ws = strip_verbatim_prefix(&ws_root);
@@ -377,8 +379,23 @@ pub fn rename_workspace_entry(workspace: &str, old_path: &str, new_name_or_rel: 
     if trimmed.is_empty() || climbs_up(trimmed) {
         return Err(tr!("올바르지 않은 새 이름입니다.", "The new name is not valid."));
     }
+    // `sub/` 를 그대로 받으면 파일이 `sub` 라는 이름의 파일이 된다.
+    if trimmed.ends_with(['/', '\\']) {
+        return Err(tr!(
+            "이름이 / 로 끝납니다. 폴더 안으로 옮기려면 파일 이름까지 적어 주세요: {trimmed}",
+            "The name ends with a slash. To move it into a folder, include the file name: {trimmed}"
+        ));
+    }
     let dst = if trimmed.contains('/') || trimmed.contains('\\') {
-        resolve_new_inside(workspace, trimmed)?
+        // 경로를 적으면 **이 항목이 있는 폴더** 기준이다 — 작업 폴더 맨 위로 옮기지 않는다(49차 BUG-093).
+        if trimmed.starts_with(['/', '\\']) || Path::new(trimmed).is_absolute() {
+            return Err(tr!(
+                "이름에는 이 항목이 있는 폴더 안의 경로만 쓸 수 있습니다. 앞의 / 나 드라이브 문자를 지워 주세요: {trimmed}",
+                "A new name can only be a path inside this item's folder. Remove the leading / or drive letter: {trimmed}"
+            ));
+        }
+        let folder = src.parent().and_then(|p| p.strip_prefix(&ws_root).ok()).unwrap_or(Path::new(""));
+        resolve_new_inside(workspace, &folder.join(trimmed).to_string_lossy())?
     } else {
         let parent = src
             .parent()
@@ -406,6 +423,7 @@ pub fn rename_workspace_entry(workspace: &str, old_path: &str, new_name_or_rel: 
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::rename(&src, &dst).map_err(|e| tr!("이름을 변경하지 못했습니다: {e}", "Could not rename: {e}"))?;
+    connect_engine::user_changes::record_renamed(Path::new(workspace), &src, &dst);
     let clean_src = strip_verbatim_prefix(&src);
     let clean_dst = strip_verbatim_prefix(&dst);
     let clean_ws = strip_verbatim_prefix(&ws_root);
@@ -436,6 +454,7 @@ pub fn delete_workspace_entry(workspace: &str, target: &str) -> Result<Value, St
     // 어긋난 이름의 항목은 휴지통이 받지 못한다 — 앱에서 지울 수 있게 바로 지운다.
     // 링크는 지워도 잃는 내용이 없고 휴지통이 정션을 어떻게 다룰지도 보장되지 않아 바로 지운다.
     let permanent = is_link || cfg!(not(windows)) || validate_new_name(&inside).is_err();
+    let folder = !is_link && canon.is_dir();
     if is_link {
         remove_link(&canon).map_err(|e| tr!("링크를 삭제하지 못했습니다: {e}", "Could not delete the link: {e}"))?;
     // 시험은 사용자의 휴지통에 파일을 쌓지 않는다.
@@ -448,6 +467,7 @@ pub fn delete_workspace_entry(workspace: &str, target: &str) -> Result<Value, St
     } else {
         move_to_recycle_bin(&shown)?;
     }
+    connect_engine::user_changes::record_removed(Path::new(workspace), &canon, folder);
     Ok(json!({
         "ok": true,
         "deleted": shown.to_string_lossy(),
@@ -461,7 +481,7 @@ pub fn delete_workspace_entry(workspace: &str, target: &str) -> Result<Value, St
 /// 휴지통으로 옮긴다. 휴지통에 담을 수 없는 위치(네트워크 드라이브 · 너무 큰 항목)면 Windows 가
 /// 영구 삭제를 묻는다.
 #[cfg(windows)]
-fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+pub(crate) fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     #[repr(C)]
     struct FileOperation {
@@ -505,7 +525,7 @@ fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn move_to_recycle_bin(_path: &Path) -> Result<(), String> {
+pub(crate) fn move_to_recycle_bin(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -1067,19 +1087,21 @@ pub fn run_terminal_command(directory: &str, command: &str, timeout_secs: u64, s
     let cwd_file = std::env::temp_dir().join(format!("connect-term-{}.cwd", uuid::Uuid::new_v4().simple()));
     #[cfg(not(target_os = "windows"))]
     let quoted = cwd_file.to_string_lossy().replace('\'', "''");
+    // `>` 로 쓴 기존 파일의 인코딩 · BOM · 줄 끝을 지킨다(엔진의 셸 도구와 같은 규칙).
+    let formats = connect_engine::shell_text::FileFormats::watch(trimmed, Path::new(directory));
 
     #[cfg(target_os = "windows")]
     let spawn_res = {
-        let prelude = connect_engine::tools::POWERSHELL_PRELUDE.replace('\r', "");
         let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
         let ps_exe = std::path::PathBuf::from(sys_root)
             .join("System32")
             .join("WindowsPowerShell")
             .join("v1.0")
             .join("powershell.exe");
-        // `$?` 는 바로 앞 문장의 것이므로 명령 직후에 잡는다 (SEC-H11: 경로 환경변수 전달 + 절대 경로).
-        let script = format!(
-            "{prelude}\n$global:LASTEXITCODE=0\n{trimmed}\n$ccOk=$?; $ccCode=$LASTEXITCODE\ntry {{ [IO.File]::WriteAllText($env:CC_TERM_CWD_FILE, (Get-Location).ProviderPath) }} catch {{}}\nif ($null -ne $ccCode -and $ccCode -ne 0) {{ exit $ccCode }}\nif (-not $ccOk) {{ exit 1 }}"
+        // SEC-H11: 위치 파일 경로는 환경변수로 넘긴다.
+        let script = connect_engine::tools::powershell_script_then(
+            trimmed,
+            "try { [IO.File]::WriteAllText($env:CC_TERM_CWD_FILE, (Get-Location).ProviderPath) } catch {}",
         );
         let mut cmd = Command::new(if ps_exe.is_file() { ps_exe } else { std::path::PathBuf::from("powershell.exe") });
         hide_console_window(&mut cmd);
@@ -1165,13 +1187,20 @@ pub fn run_terminal_command(directory: &str, command: &str, timeout_secs: u64, s
     match status {
         Ok(status) => {
             let code = status.code().unwrap_or(-1);
-            let (out_text, err_text) = (take(&stdout), take_stderr(&stderr));
+            let (out_text, mut err_text) = (take(&stdout), take_stderr(&stderr));
             let early_stop = !timed_out
                 && !stopped
                 && connect_engine::tools::stopped_by_select_first(trimmed, code, out_text.lines().count(), err_text.trim().is_empty());
             let code = if timed_out { 124 } else if stopped { 130 } else if early_stop { 0 } else { code };
+            let ok = (status.success() || early_stop) && !timed_out && !stopped;
+            for notice in formats.keep() {
+                if !err_text.is_empty() && !err_text.ends_with('\n') {
+                    err_text.push('\n');
+                }
+                err_text.push_str(&notice);
+            }
             json!({
-                "ok": (status.success() || early_stop) && !timed_out && !stopped,
+                "ok": ok,
                 "command": trimmed,
                 "exitCode": code,
                 "timedOut": timed_out,
@@ -1664,6 +1693,11 @@ mod tests {
                 assert_eq!((stopped["stopped"].as_bool(), stopped["exitCode"].as_i64()), (Some(true), Some(130)), "{stopped}");
             });
             assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+            // `>` 로 다시 쓴 파일은 원래 형식을 지킨다.
+            std::fs::write(dir.join("lf.txt"), "하나\n").unwrap();
+            let rewritten = run_terminal_command(ws, "'둘' > lf.txt; '셋' >> lf.txt; cd sub", 60, &keep_going);
+            assert_eq!(rewritten["ok"], true, "{rewritten}");
+            assert_eq!(std::fs::read_to_string(dir.join("lf.txt")).unwrap(), "둘\n셋\n");
         }
         let long_output = "x".repeat(50_000);
         let clipped = clip_output(&format!("head{long_output}tail"));
@@ -1955,5 +1989,22 @@ mod tests {
         let rels: Vec<&str> = found["files"].as_array().unwrap().iter().filter_map(|f| f["relPath"].as_str()).collect();
         assert_eq!(rels, ["src/build/hit.txt"], "{rels:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 이름에 경로를 적으면 그 항목이 있는 폴더 기준이다 — 작업 폴더 맨 위로 옮기지 않는다.
+    #[test]
+    fn a_new_name_with_a_slash_is_relative_to_the_items_own_folder() {
+        let dir = std::env::temp_dir().join(format!("connect-rename-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs").join("a.txt"), "a").unwrap();
+        let ws = dir.to_str().unwrap();
+        let moved = rename_workspace_entry(ws, "docs/a.txt", "old/b.txt").unwrap();
+        assert_eq!(moved["relPath"], "docs/old/b.txt");
+        assert!(dir.join("docs").join("old").join("b.txt").is_file() && !dir.join("old").exists());
+        for outside in ["/c.txt", "\\c.txt", "C:\\c.txt", "../c.txt"] {
+            assert!(rename_workspace_entry(ws, "docs/old/b.txt", outside).is_err(), "{outside}");
+        }
+        assert!(dir.join("docs").join("old").join("b.txt").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

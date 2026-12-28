@@ -20,13 +20,66 @@ pub struct SensitivePathOptions {
     pub case_insensitive: bool,
 }
 
-/// `rel`(작업공간 기준 `/` 구분 상대 경로) 이 민감한지.
+/// 비밀키 파일 이름 (뒤에 `.bak` 같은 것이 붙은 사본도 같다).
+const PRIVATE_KEY_NAMES: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk", "id_xmss"];
+
+/// 비밀키 · 인증서 저장소 확장자.
+const KEY_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx", "ppk", "jks", "keystore"];
+
+/// 견본 파일 표시 — 비밀값이 아니다.
+const SAMPLE_SUFFIXES: &[&str] = &[".example", ".sample", ".template", ".dist", ".defaults"];
+
+/// 내용이 비밀값인 파일인가 — 쓰기뿐 아니라 **읽기**도 확인받는다(49차 BUG-018). 견본 · 공개키(`*.pub`) ·
+/// 공개 인증서(`ca.pem` · `public*.pem`)는 뺀다.
+pub fn is_secret_relative_path(rel: &str, opts: SensitivePathOptions) -> bool {
+    let p = if opts.case_insensitive { rel.to_lowercase() } else { rel.to_string() };
+    let mut parts = p.trim_start_matches("./").rsplit('/');
+    let base = parts.next().unwrap_or("");
+    let parent = parts.next().unwrap_or("");
+    if base.ends_with(".pub") || base == ".env.d.ts" || SAMPLE_SUFFIXES.iter().any(|s| base.ends_with(s)) {
+        return false;
+    }
+    // `.env.example.local` 도 견본이다.
+    if base.starts_with(".env.") && base.split('.').any(|part| matches!(part, "example" | "sample" | "template")) {
+        return false;
+    }
+    if let Some(stem) = base.strip_suffix(".pem") {
+        if matches!(stem, "ca" | "cacert" | "cacerts" | "ca-bundle") || (stem.starts_with("public") && !stem.contains("priv")) {
+            return false;
+        }
+    }
+    let json_named = |prefixes: &[&str]| base.ends_with(".json") && prefixes.iter().any(|p| base.starts_with(p));
+    base == ".env"
+        || base == ".envrc"
+        || base.starts_with(".env.")
+        // `prod.env` 처럼 뒤에 붙인 것.
+        || base.strip_suffix(".env").is_some_and(|stem| !stem.is_empty() && !matches!(stem, "example" | "sample" | "template"))
+        || matches!(
+            base,
+            "credentials.json" | "secrets.json" | "secrets.yaml" | "secrets.yml" | "secrets.toml" | ".netrc" | "_netrc" | ".npmrc"
+                | ".pypirc" | ".git-credentials" | ".pgpass" | ".htpasswd"
+        )
+        || base.strip_suffix(".kdbx").is_some_and(|stem| !stem.is_empty())
+        || json_named(&["service-account", "service_account", "serviceaccount", "client_secret"])
+        || PRIVATE_KEY_NAMES.iter().any(|n| base.strip_prefix(n).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')))
+        || (parent == ".aws" && base == "credentials")
+        || (parent == ".kube" && base == "config")
+        || (parent == ".docker" && base == "config.json")
+        || (parent == ".cargo" && (base == "credentials" || base.starts_with("credentials.")))
+        || (parent == ".ssh" && !matches!(base, "" | "." | ".." | "known_hosts" | "known_hosts.old" | "config" | "authorized_keys"))
+        || has_key_extension(base)
+}
+
+fn has_key_extension(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && KEY_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// `rel`(작업공간 기준 `/` 구분 상대 경로) 에 **쓰는 것**이 민감한지.
 ///
 /// 매치 규칙:
 /// - `.git/` (`.github/` 제외)
-/// - `.env*` (`.env.example` · `.env.sample` 제외)
-/// - 키 파일: `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`
-/// - `.pem` · `.key` · `.p12` · `.pfx` 확장자
+/// - 비밀값 파일([`is_secret_relative_path`])
+/// - 개인키의 공개키 · `.pem` · `.key` · `.p12` · `.pfx` 확장자
 pub fn is_sensitive_relative_path(rel: &str, opts: SensitivePathOptions) -> bool {
     let p = if opts.case_insensitive {
         rel.to_lowercase()
@@ -44,31 +97,202 @@ pub fn is_sensitive_relative_path(rel: &str, opts: SensitivePathOptions) -> bool
     {
         return true;
     }
-    // `.env*` — `.env.example` · `.env.sample` 제외 (SEC-H07: 하위 디렉터리 포함 파일명 기준 검사).
+    // 하위 디렉터리를 포함해 파일명 기준으로 본다 (SEC-H07).
     let base = p.rsplit('/').next().unwrap_or(&p);
-    if base == ".env"
-        || (base.starts_with(".env.")
-            && !base.ends_with(".example")
-            && !base.ends_with(".sample"))
-    {
-        return true;
+    is_secret_relative_path(p, opts)
+        || matches!(base, "id_rsa.pub" | "id_ed25519.pub")
+        || [".pem", ".key", ".p12", ".pfx"].iter().any(|ext| p.ends_with(ext))
+}
+
+fn path_case() -> SensitivePathOptions {
+    SensitivePathOptions { case_insensitive: cfg!(any(windows, target_os = "macos")) }
+}
+
+/// Windows 가 같은 파일로 여는 표기를 하나로 — `이름::$DATA` 의 스트림과 마디 끝의 점 · 공백(`server.key.` ·
+/// `.env `)은 파일 이름에 들지 않는다. 다른 OS 에서는 그대로다.
+fn file_spelling(target: &str) -> String {
+    if !cfg!(windows) {
+        return target.to_string();
     }
-    // 키 파일.
-    if matches!(
-        base,
-        "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "id_rsa.pub" | "id_ed25519.pub"
-    ) {
-        return true;
+    without_stream_names(target)
+        .split_inclusive(['\\', '/'])
+        .map(|segment| {
+            let name = segment.trim_end_matches(['\\', '/']);
+            let trimmed = if matches!(name, "." | "..") { name } else { name.trim_end_matches([' ', '.']) };
+            // 점 · 공백뿐인 마디는 그대로 둔다.
+            format!("{}{}", if trimmed.is_empty() { name } else { trimmed }, &segment[name.len()..])
+        })
+        .collect()
+}
+
+/// `file:///C:/x` 주소가 가리키는 경로. 그 밖의 글은 그대로.
+fn without_file_scheme(name: &str) -> &str {
+    let Some(rest) = name.get(..7).filter(|s| s.eq_ignore_ascii_case("file://")).map(|_| &name[7..]) else {
+        return name;
+    };
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let local = rest.trim_start_matches('/');
+    if local.as_bytes().get(1) == Some(&b':') { local } else { rest }
+}
+
+/// 다른 컴퓨터의 경로(`\\서버\…`)인가 — 판정하려고 열면 네트워크를 기다린다. `\\?\` · `\\.\` 는 이 컴퓨터다.
+fn is_share(path: &str) -> bool {
+    let p = path.replace('\\', "/");
+    p.starts_with("//") && !p.starts_with("//?/") && !p.starts_with("//./")
+}
+
+/// `.e*` · `*.key` 처럼 적은 글자가 있는 무늬가 그 폴더의 비밀값 파일에 맞는가. `*` · `.*` 처럼 폴더를 통째로
+/// 훑는 무늬는 이름을 부르는 것이 아니다.
+fn wildcard_names_secret(path: &str, cwd: &Path, opts: SensitivePathOptions) -> bool {
+    let (dir, pattern) = match path.rsplit_once('/') {
+        Some((dir, pattern)) => (dir, pattern),
+        None => ("", path),
+    };
+    if dir.contains(['*', '?']) || !pattern.contains(['*', '?']) || !pattern.chars().any(|c| !matches!(c, '*' | '?' | '.')) || is_share(path) {
+        return false;
     }
-    // 확장자.
-    if p.ends_with(".pem")
-        || p.ends_with(".key")
-        || p.ends_with(".p12")
-        || p.ends_with(".pfx")
-    {
-        return true;
+    let body = regex::escape(pattern).replace(r"\*", ".*").replace(r"\?", ".");
+    let flags = if opts.case_insensitive { "(?i)" } else { "" };
+    let Ok(re) = regex::Regex::new(&format!("{flags}^{body}$")) else { return false };
+    let folder = match dir {
+        "" => cwd.to_path_buf(),
+        dir => crate::tools::resolve(cwd, &format!("{dir}/")),
+    };
+    let parent = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let Ok(entries) = std::fs::read_dir(&folder) else { return false };
+    entries.flatten().take(5_000).any(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        re.is_match(&name) && is_secret_relative_path(&format!("{parent}/{name}"), opts)
+    })
+}
+
+/// 확장자만 `.key` 이고 내용은 분명히 키가 아닌 파일(Keynote 는 zip). `{` · `<` 로 시작해도 키일 수 있다(JWK · `<RSAKeyValue>`).
+fn is_plainly_not_a_key(full: &Path) -> bool {
+    use std::io::Read;
+    let is_dot_key = full.extension().is_some_and(|e| e.eq_ignore_ascii_case("key"));
+    if !is_dot_key || !full.is_file() {
+        return false;
     }
-    false
+    let mut head = [0u8; 4];
+    std::fs::File::open(full).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head == *b"PK\x03\x04"
+}
+
+/// `name` 이 가리키는 것이 비밀값 파일인가 — 다른 표기(`::$DATA` · 끝의 점 · 8.3 이름 · 링크)면 실제 파일 이름도
+/// 본다. `exempt`(첨부 복사본, 사용자가 `@` 로 가리킨 파일) 아래면 아니다.
+pub fn names_secret_file(name: &str, cwd: &Path, exempt: &[PathBuf]) -> bool {
+    let name = file_spelling(without_file_scheme(name));
+    let path = name.replace('\\', "/");
+    let opts = path_case();
+    let secret = |p: &str| {
+        // `*.pem` · `.env*` 처럼 무늬로 부르는 것도 같다.
+        if p.contains(['*', '?']) {
+            ["", "x"].iter().any(|fill| is_secret_relative_path(&p.replace(['*', '?'], fill), opts))
+        } else {
+            is_secret_relative_path(p, opts)
+        }
+    };
+    // `\\?\C:\…` 의 `?` 는 무늬가 아니다.
+    let plain = path.strip_prefix("//?/").or_else(|| path.strip_prefix("//./")).unwrap_or(&path);
+    let full = crate::tools::resolve(cwd, &name);
+    // 8.3 이름(`ENV~1`)과 링크는 실제 이름으로 본다. 그 밖의 낱말마다 디스크를 보지는 않는다.
+    let real_name_is_secret = || {
+        !is_share(&path)
+            && !plain.contains(['*', '?'])
+            && (plain.contains('~') || std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()))
+            && full.exists()
+            && secret(&crate::workspace_guard::canonical_or_real(&full).to_string_lossy().replace('\\', "/").replace("//?/", ""))
+    };
+    if !secret(plain) && !real_name_is_secret() && !wildcard_names_secret(plain, cwd, opts) {
+        return false;
+    }
+    if !is_share(&path) && is_plainly_not_a_key(&full) {
+        return false;
+    }
+    let full = std::path::absolute(&full).unwrap_or(full);
+    !exempt.iter().any(|root| crate::workspace_guard::is_within_workspace(root, &full))
+}
+
+/// 읽기 도구가 이름을 대고 여는 비밀값 파일이 있는가. 폴더 검색은 그런 파일을 건너뛰므로 여기서 묻지 않는다.
+pub fn tool_reads_secret(input: &Value, cwd: &Path, exempt: &[PathBuf]) -> bool {
+    write_targets_of(input).iter().any(|target| !target.is_empty() && names_secret_file(target, cwd, exempt))
+}
+
+/// 사용자가 요청에서 `@경로`(`@\`경로\``)로 가리킨 파일 — 읽는 것은 사용자의 행동이라 묻지 않는다.
+///
+/// 사용자가 직접 쓴 글만 센다(첨부 · 붙여 넣은 글이 대신 가리킬 수 없게): 첨부 머리말, 인용(`>`), 인라인 코드,
+/// 들여 쓴 코드는 빼고, 코드 울타리(```` ``` ```` · `~~~`)는 **첫 울타리 줄부터 마지막 울타리 줄까지** 통째로 뺀다 —
+/// 안에 든 글의 울타리가 바깥 울타리를 먼저 닫아도 그 뒤가 사용자의 글로 보이지 않는다. 짝이 없으면 끝까지 뺀다.
+pub fn user_named_files(prompt: &str, cwd: &Path) -> Vec<PathBuf> {
+    let lines: Vec<&str> = prompt.lines().collect();
+    let is_fence = |line: &&str| {
+        let text = line.trim_start_matches(|c: char| c.is_whitespace() || c == '>');
+        text.starts_with("```") || text.starts_with("~~~")
+    };
+    let first = lines.iter().position(is_fence);
+    let last = lines.iter().rposition(is_fence);
+    let fenced = |n: usize| first.is_some_and(|a| n >= a && (last == Some(a) || last.is_some_and(|b| n <= b)));
+    let mut out = Vec::new();
+    for (n, line) in lines.iter().enumerate() {
+        let quoted = line.trim_start().starts_with('>');
+        let indented = line.starts_with("    ") || line.starts_with('\t');
+        // 첨부 머리말(`### 파일이름 (형식)`)의 파일 이름은 사용자가 쓴 글이 아니다.
+        if fenced(n) || quoted || indented || line.starts_with("### ") {
+            continue;
+        }
+        let line = line.split("[Attachment:").next().unwrap_or("");
+        let code = inline_code_spans(line);
+        for (at, _) in line.match_indices('@') {
+            // 낱말 중간의 `@`(메일 주소 등)는 가리키는 표시가 아니다. 한글 뒤에 붙여 쓴 것은 표시다.
+            if line[..at].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                || code.iter().any(|span| span.contains(&at))
+            {
+                continue;
+            }
+            let rest = &line[at + 1..];
+            let mut name = match rest.chars().next() {
+                Some(q @ ('`' | '"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
+                _ => rest.split_whitespace().next().unwrap_or(""),
+            };
+            while !name.is_empty() {
+                let full = crate::tools::resolve(cwd, name);
+                if !is_share(name) && full.is_file() {
+                    out.push(std::path::absolute(&full).unwrap_or(full));
+                    break;
+                }
+                match name.chars().next_back() {
+                    Some(c) if !c.is_ascii() || ",.;:!?)]}>'\"`".contains(c) => name = &name[..name.len() - c.len_utf8()],
+                    _ => break,
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 한 줄의 인라인 코드 자리(백틱 N개로 열고 N개로 닫는다). 닫히지 않은 백틱은 글자다.
+fn inline_code_spans(line: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
+    let run = |at: usize| bytes[at..].iter().take_while(|b| **b == b'`').count();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let ticks = run(i);
+        let mut j = i + ticks;
+        while j < bytes.len() && !(bytes[j] == b'`' && run(j) == ticks) {
+            j += if bytes[j] == b'`' { run(j) } else { 1 };
+        }
+        if j < bytes.len() {
+            spans.push(i..j + ticks);
+            i = j + ticks;
+        } else {
+            i += ticks;
+        }
+    }
+    spans
 }
 
 /// 쓰기 대상 추출 — `path` · `from` · `to` · `paths` · `output` · `outputPath` · `dest` · patch 의 `+++ b/…`.
@@ -124,7 +348,7 @@ pub fn is_sensitive_write_target(input: &Value, cwd: &Path) -> bool {
     };
     let canon_cwd = crate::workspace_guard::canonical_or_real(cwd);
     for target in write_targets_of(input) {
-        let target = if cfg!(windows) { without_stream_names(&target) } else { target };
+        let target = file_spelling(&target);
         let resolved = crate::tools::resolve(cwd, &target);
         let real = crate::workspace_guard::canonical_or_real(&resolved);
         let rel_path = real
@@ -305,12 +529,12 @@ fn is_destructive_git_segment(segment: &[crate::shell_parse::Token]) -> bool {
             al == "-d" || al == "--delete" || al == "-f" || al == "--force"
                 || (a.starts_with('-') && !a.starts_with("--") && (a.contains('D') || a.contains('d') || a.contains('f')))
         }),
-        // 원격 기록을 덮어쓰거나(강제 push) 원격 브랜치를 지운다 — 되돌리기 어렵다(BUG-104).
+        // 원격 기록을 덮어쓰거나(강제 push) 원격 브랜치 · 태그를 지운다 — 되돌리기 어렵다(BUG-104).
         "push" => args.iter().any(|a| {
             let al = a.to_ascii_lowercase();
-            al == "-f" || al == "--force" || al == "--delete"
+            al == "--force" || al == "--delete" || al == "--mirror" || al == "--prune"
                 || al.starts_with("--force-with-lease")
-                || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+                || short_flags(a, "o").is_some_and(|flags| flags.contains(['f', 'd']))
                 || a.starts_with('+')
                 || a.starts_with(':')
         }),
@@ -323,6 +547,34 @@ fn is_destructive_git_segment(segment: &[crate::shell_parse::Token]) -> bool {
             let al = a.to_ascii_lowercase();
             al == "drop" || al == "clear"
         }),
+        // 49차 BUG-019: 태그 · 참조 · 이력을 지우거나 다시 쓴다.
+        // 옵션만 본다 — `-m "- add foo"` 의 글은 옵션이 아니다.
+        "tag" => {
+            let mut words = args.iter();
+            let mut changes = false;
+            while let Some(&a) = words.next() {
+                if matches!(a, "--delete" | "--force") {
+                    changes = true;
+                } else if matches!(a, "--message" | "--file" | "--local-user" | "--format" | "--sort" | "--cleanup") {
+                    words.next();
+                } else if a == "--" {
+                    break;
+                } else if let Some(flags) = short_flags(a, "mFu") {
+                    changes |= flags.contains(['d', 'f']);
+                    // `-am "글"` — 값을 받는 글자가 끝이면 다음 낱말이 값이다.
+                    if flags.len() + 2 == a.len() && a.ends_with(['m', 'F', 'u']) {
+                        words.next();
+                    }
+                }
+            }
+            changes
+        }
+        "update-ref" => args.iter().any(|a| matches!(*a, "-d" | "--delete" | "--stdin")),
+        "reflog" => args.first().is_some_and(|a| matches!(*a, "expire" | "delete")),
+        "gc" => args.iter().any(|a| matches!(*a, "--prune" | "--prune=now" | "--prune=all")),
+        "prune" => !args.iter().any(|a| matches!(*a, "-n" | "--dry-run")),
+        "filter-branch" | "filter-repo" => true,
+        "worktree" => args.first() == Some(&"remove"),
         "checkout" => {
             let creates_branch = args.iter().any(|a| *a == "-b" || *a == "-B" || *a == "--orphan");
             let has_force_or_dashdash = args.iter().any(|a| {
@@ -357,10 +609,19 @@ fn is_destructive_git_segment(segment: &[crate::shell_parse::Token]) -> bool {
     }
 }
 
+/// 짧은 옵션 묶음(`-af`)의 글자들 — `takes_value` 글자 뒤는 그 값이다. 짧은 옵션이 아니면 `None`.
+fn short_flags<'a>(word: &'a str, takes_value: &str) -> Option<&'a str> {
+    let flags = word.strip_prefix('-').filter(|f| !f.starts_with('-'))?;
+    let end = flags.find(|c| takes_value.contains(c)).unwrap_or(flags.len());
+    Some(&flags[..end])
+}
+
 /// 삭제 호출로 보는 부분 문자열 (셸 · 인터프리터 공통).
 const DELETE_CALLS: &[&str] = &[
     "rmtree", "os.remove", "os.unlink", "unlinksync", "rmsync",
     "::delete(", ".delete(", "remove-item", "clear-content", "clear-recyclebin",
+    // VisualBasic `FileSystem` · `FileSystemObject` (49차 BUG-019).
+    "::deletefile(", "::deletedirectory(", ".deletefile(", ".deletedirectory(", ".deletefolder(",
 ];
 
 /// 인터프리터 코드에서만 추가로 보는 삭제 호출.
@@ -565,6 +826,362 @@ fn deletes_here(command: &str) -> bool {
     })
 }
 
+// ---------------------------------------------------------------- 되돌리기 어려운 시스템 명령 (49차 BUG-019)
+
+/// 삭제와 같이 확인받는 시스템 명령의 갈래. 프로세스 종료([`SystemChange::Process`])만 "항상 허용"할 수 있다.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SystemChange {
+    Registry,
+    Task,
+    Service,
+    Account,
+    Disk,
+    Uninstall,
+    /// 컴퓨터 끄기 · 다시 시작.
+    Power,
+    /// 되돌릴 수 없게 지우거나 게시한다.
+    Destroy,
+    /// 보호 기능을 끈다.
+    Protection,
+    Process,
+}
+
+impl SystemChange {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Registry => pick("레지스트리를 지우거나 덮어쓰는 명령", "command that deletes or imports registry data"),
+            Self::Task => pick("예약 작업을 지우거나 바꾸는 명령", "command that deletes or changes a scheduled task"),
+            Self::Service => pick("서비스를 멈추거나 지우거나 바꾸는 명령", "command that stops, deletes or changes a service"),
+            Self::Account => pick("사용자 계정 · 그룹을 바꾸는 명령", "command that changes user accounts or groups"),
+            Self::Disk => pick("디스크 · 부팅 · 복원 지점 · 시스템 로그를 바꾸는 명령", "command that changes disks, boot data, shadow copies or system logs"),
+            Self::Uninstall => pick("프로그램을 제거하는 명령", "command that uninstalls software"),
+            Self::Power => pick("컴퓨터를 끄거나 다시 시작하는 명령", "command that shuts down or restarts the computer"),
+            Self::Destroy => pick("되돌릴 수 없게 지우거나 게시하는 명령", "command that destroys or publishes something for good"),
+            Self::Protection => pick("보안 보호 기능을 끄는 명령", "command that turns a security protection off"),
+            Self::Process => pick("프로세스를 강제로 끝내는 명령", "command that kills a process"),
+        }
+    }
+}
+
+/// `program`(소문자 이름)과 인자(소문자)가 시스템 명령이면 그 갈래.
+/// `npm --prefix x publish` · `pnpm -r publish` · `yarn npm publish` 의 하위 명령 — 옵션과 그 값을 건너뛴다.
+fn published_word<'a>(program: &str, args: &'a [String]) -> &'a str {
+    const VALUE_FLAGS: &[&str] =
+        &["--prefix", "--dir", "-c", "--workspace", "--filter", "--registry", "--cwd", "--manifest-path", "--config", "--color", "-z", "--userconfig"];
+    let mut words = Vec::new();
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        // `npm -w <이름>` 은 값을 받고 `pnpm -w` 는 받지 않는다. `-F` 는 pnpm 의 `--filter`, npm 의 `-f` 는 `--force`.
+        if VALUE_FLAGS.contains(&arg.as_str()) || (program == "npm" && arg == "-w") || (program == "pnpm" && arg == "-f") {
+            i += 1;
+        } else if !arg.starts_with(['-', '+']) {
+            words.push(arg.as_str());
+        }
+    }
+    let skip = match (program, words.first()) {
+        ("yarn", Some(&"npm")) => 1,
+        ("yarn", Some(&"workspace")) => 2 + usize::from(words.get(2) == Some(&"npm")),
+        _ => 0,
+    };
+    words.get(skip).copied().unwrap_or("")
+}
+
+fn system_change_of(program: &str, args: &[String]) -> Option<SystemChange> {
+    use SystemChange::*;
+    let has = |words: &[&str]| args.iter().any(|a| words.contains(&a.as_str()));
+    let first = args.first().map(String::as_str).unwrap_or("");
+    // 도움말만 보는 것은 아무것도 바꾸지 않는다.
+    if has(&["--help", "/?", "-?"]) {
+        return None;
+    }
+    let found = match program {
+        "reg" => matches!(first, "delete" | "import" | "restore" | "unload").then_some(Registry),
+        // 레지스트리 값을 지우는 PowerShell 별칭 — 온이름(`Remove-ItemProperty`)은 삭제 명령으로 이미 묻는다.
+        "rp" | "clp" | "clear-itemproperty" => Some(Registry),
+        "regedit" => (has(&["/s", "-s"]) || args.iter().any(|a| a.ends_with(".reg"))).then_some(Registry),
+        "schtasks" => has(&["/delete", "/change", "-delete", "-change"]).then_some(Task),
+        "unregister-scheduledtask" | "set-scheduledtask" | "disable-scheduledtask" => Some(Task),
+        "crontab" => has(&["-r"]).then_some(Task),
+        "sc" => args.iter().find(|a| !a.starts_with('\\')).is_some_and(|a| matches!(a.as_str(), "delete" | "stop" | "config" | "failure")).then_some(Service),
+        "stop-computer" | "restart-computer" | "poweroff" => Some(Power),
+        // `shutdown /a` 는 예약을 취소한다.
+        "shutdown" => (!has(&["/a", "-a", "/?"])).then_some(Power),
+        "docker" | "podman" | "docker-compose" | "podman-compose" => {
+            let pair = |a: &str, b: &str| args.windows(2).any(|w| w[0] == a && w[1] == b);
+            let compose = program.ends_with("-compose") || has(&["compose"]);
+            (pair("system", "prune") || pair("volume", "rm") || pair("volume", "prune") || (compose && has(&["down"]) && has(&["-v", "--volumes"])))
+                .then_some(Destroy)
+        }
+        "terraform" | "tofu" => (has(&["destroy", "-destroy"]) && !has(&["plan", "-help"])).then_some(Destroy),
+        "gh" => args.windows(2).any(|w| w[0] == "repo" && w[1] == "delete").then_some(Destroy),
+        "npm" | "pnpm" | "yarn" | "cargo" => (matches!(published_word(program, args), "publish" | "unpublish")
+            && !has(&["--dry-run", "--help", "-h"]))
+        .then_some(Destroy),
+        // 검사에서 빼는 경로 · 프로세스 · 확장자를 더하는 것도 보호를 끄는 것이다.
+        "set-mppreference" | "add-mppreference" if args.iter().any(|a| a.starts_with("-exclusion")) => Some(Protection),
+        "set-netfirewallprofile" => args
+            .iter()
+            .enumerate()
+            .any(|(i, a)| {
+                let (name, value) = a.split_once(':').map_or((a.as_str(), args.get(i + 1).map_or("", String::as_str)), |(n, v)| (n, v));
+                name.starts_with("-en") && matches!(value, "false" | "$false" | "0")
+            })
+            .then_some(Protection),
+        "set-mppreference" => args
+            .iter()
+            .enumerate()
+            .any(|(i, a)| {
+                let (name, value) = a.split_once(':').map_or((a.as_str(), args.get(i + 1).map_or("", String::as_str)), |(n, v)| (n, v));
+                name.starts_with("-disable") && !matches!(value, "$false" | "0" | "false")
+            })
+            .then_some(Protection),
+        "netsh" => (has(&["advfirewall"]) && has(&["off"])).then_some(Protection),
+        "manage-bde" => has(&["-off", "/off"]).then_some(Protection),
+        "set-disk" => args
+            .iter()
+            .position(|a| a.starts_with("-isoffline"))
+            .is_some_and(|i| !matches!(args.get(i + 1).map(String::as_str), Some("$false" | "0")) && !args[i].ends_with("$false"))
+            .then_some(Disk),
+        "invoke-cimmethod" | "invoke-wmimethod" => {
+            if has(&["terminate"]) {
+                Some(Process)
+            } else {
+                has(&["delete"]).then_some(Service)
+            }
+        }
+        "foreach-object" | "foreach" | "%" => {
+            let member = match args.first() {
+                Some(flag) if flag.len() > 1 && "-membername".starts_with(flag.as_str()) => args.get(1),
+                first => first,
+            };
+            member.is_some_and(|m| m == "kill" || m == "terminate").then_some(Process)
+        }
+        "net" | "net1" => match first {
+            "stop" => Some(Service),
+            "user" | "users" => (args.len() >= 3 || has(&["/add", "/delete"]) || args.iter().any(|a| a.starts_with("/active:"))).then_some(Account),
+            "localgroup" | "group" => has(&["/add", "/delete"]).then_some(Account),
+            _ => None,
+        },
+        "stop-service" | "spsv" | "remove-service" | "set-service" => Some(Service),
+        "systemctl" if has(&["poweroff", "reboot", "halt"]) => Some(Power),
+        "systemctl" => has(&["stop", "disable", "mask", "kill"]).then_some(Service),
+        "service" => has(&["stop"]).then_some(Service),
+        "launchctl" => has(&["unload", "remove", "bootout"]).then_some(Service),
+        "new-localuser" | "remove-localuser" | "set-localuser" | "disable-localuser" | "enable-localuser" | "rename-localuser"
+        | "add-localgroupmember" | "remove-localgroupmember" | "new-localgroup" | "remove-localgroup" | "userdel" | "useradd"
+        | "usermod" | "adduser" | "deluser" | "groupadd" | "groupdel" | "groupmod" | "passwd" | "chpasswd" => Some(Account),
+        "vssadmin" => has(&["delete", "resize"]).then_some(Disk),
+        "wbadmin" => has(&["delete"]).then_some(Disk),
+        "wmic" if has(&["shadowcopy"]) => has(&["delete"]).then_some(Disk),
+        "wmic" if has(&["process"]) => has(&["delete", "terminate"]).then_some(Process),
+        "wevtutil" => matches!(first, "cl" | "clear-log").then_some(Disk),
+        "clear-eventlog" | "remove-eventlog" | "diskpart" | "format-volume" | "clear-disk" | "remove-partition" | "initialize-disk" => Some(Disk),
+        "bcdedit" => args.iter().any(|a| a.starts_with('/') && !matches!(a.as_str(), "/enum" | "/v" | "/?")).then_some(Disk),
+        "format" => args.iter().any(|a| a.len() == 2 && a.ends_with(':')).then_some(Disk),
+        "cipher" => args.iter().any(|a| a.starts_with("/w")).then_some(Disk),
+        "msiexec" => args.iter().any(|a| a.starts_with("/x") || a.starts_with("/uninstall") || a.starts_with("-x")).then_some(Uninstall),
+        "uninstall-package" | "uninstall-module" | "uninstall-script" | "uninstall-windowsfeature" | "remove-windowsfeature"
+        | "remove-appxpackage" | "remove-appxprovisionedpackage" | "disable-windowsoptionalfeature" | "uninstall" => Some(Uninstall),
+        "winget" | "choco" | "scoop" => matches!(first, "uninstall" | "remove" | "rm").then_some(Uninstall),
+        "brew" | "snap" => matches!(first, "uninstall" | "remove" | "rm").then_some(Uninstall),
+        "apt" | "apt-get" | "aptitude" => has(&["remove", "purge", "autoremove"]).then_some(Uninstall),
+        "yum" | "dnf" | "zypper" => has(&["remove", "erase", "rm"]).then_some(Uninstall),
+        "pacman" => args.iter().any(|a| a.starts_with("-r")).then_some(Uninstall),
+        "taskkill" | "tskill" | "stop-process" | "spps" | "pkill" | "killall" => Some(Process),
+        "fuser" => has(&["-k", "--kill"]).then_some(Process),
+        // `kill -0` · `kill -l` 은 살아 있는지 · 신호 목록을 보는 것이다. 대상이 파이프 · 괄호에 있으면 인자가 없다.
+        "kill" => (!has(&["-0", "-l", "--list", "--help"]) && !args.windows(2).any(|w| w[0] == "-s" && w[1] == "0")).then_some(Process),
+        _ if program.ends_with(".kill") || program.ends_with(".terminate") => Some(Process),
+        // 설치기가 남긴 제거 프로그램 (`unins000.exe`).
+        _ if program.strip_prefix("unins").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) => Some(Uninstall),
+        _ => None,
+    };
+    found
+}
+
+/// 이 명령이 띄운 프로세스를 담은 것들(소문자) — `$p = Start-Process … -PassThru` · `$p = [Diagnostics.Process]::Start(…)`
+/// 의 `$p`, bash 의 `PID=$!` · `$!` · `%1`. 같은 이름에 다른 값도 넣으면 뺀다.
+fn own_processes(command: &str) -> Vec<String> {
+    static STARTED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static BACKGROUND: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let started = STARTED.get_or_init(|| {
+        regex::Regex::new(r"(?i)\$([a-z_]\w*)\s*=\s*(?:(?:start-process|saps|start)\s[^;|\n]*-passthru|\[(?:system\.)?diagnostics\.process\]::start\()")
+            .expect("regex")
+    });
+    let background = BACKGROUND.get_or_init(|| regex::Regex::new(r#"\b([A-Za-z_]\w*)="?\$!"#).expect("regex"));
+    let assigned = |name: &str, pattern: String| {
+        regex::Regex::new(&format!("(?i){pattern}")).map_or(2, |re| re.find_iter(command).count())
+            + usize::from(name.is_empty())
+    };
+    // 뒤에서 값이 바뀌는 이름(`+=` · `foreach ($p in …)` · `for p in …` · `read p`)은 띄운 것이 아니다.
+    let rebound = |name: &str| {
+        let pattern = format!(
+            r"(?i)\${name}\s*[-+*/]=|\bforeach\s*\(\s*\${name}\s+in\b|(?:^|[;&|\n])\s*(?:for\s+{name}\s+in\b|read\b[^;&|\n]*\s{name}\b|{name}\+=)"
+        );
+        regex::Regex::new(&pattern).map_or(true, |re| re.is_match(command))
+    };
+    let mut own = Vec::new();
+    for cap in started.captures_iter(command) {
+        let name = cap[1].to_ascii_lowercase();
+        if !rebound(&name) && assigned(&name, format!(r"\${name}\s*=[^=]")) == 1 {
+            own.push(format!("${name}"));
+        }
+    }
+    for cap in background.captures_iter(command) {
+        let name = &cap[1];
+        if !rebound(name) && assigned(name, format!(r"(?:^|[^A-Za-z0-9_$]){name}=")) == 1 {
+            own.push(format!("${}", name.to_ascii_lowercase()));
+        }
+    }
+    // `&` 로 띄운 것이 있어야 `$!` · `%1` 이 이 명령의 것이다.
+    static BACKGROUNDED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let backgrounded = BACKGROUNDED.get_or_init(|| regex::Regex::new(r"[^&>|\s]\s*&(?:\s*$|\s*;|\s+[^&>\s])").expect("regex"));
+    if backgrounded.is_match(command) {
+        own.extend(["$!".to_string(), "%1".to_string(), "%2".to_string()]);
+    }
+    own
+}
+
+/// 종료 명령의 대상이 모두 이 명령이 띄운 것인가.
+fn stops_only_own(program: &str, args: &[String], segments: &[crate::shell_parse::Segment], n: usize, own: &[String]) -> bool {
+    if own.is_empty() {
+        return false;
+    }
+    let is_own = |word: &str| {
+        let word = word.trim_matches('"');
+        let word = [".id", ".processname"].iter().find_map(|end| word.strip_suffix(end)).unwrap_or(word);
+        own.iter().any(|o| o == word)
+    };
+    // `$p.Kill()`
+    if let Some(receiver) = program.strip_suffix(".kill").or_else(|| program.strip_suffix(".terminate")) {
+        return is_own(receiver);
+    }
+    if !matches!(program, "kill" | "stop-process" | "spps" | "taskkill") {
+        return false;
+    }
+    let mut targets = 0;
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        if matches!(arg.as_str(), "-name" | "-inputobject" | "/im" | "/fi") {
+            if arg == "-inputobject" {
+                continue;
+            }
+            return false;
+        }
+        if matches!(arg.as_str(), "-erroraction" | "-ea" | "-warningaction") {
+            i += 1;
+            continue;
+        }
+        // `kill -s TERM` · `kill -n 9` 의 값은 신호다. PowerShell 의 `-n explorer` 는 `-Name` 이다.
+        if matches!(arg.as_str(), "-s" | "-n" | "-na" | "-nam") {
+            let signal = |v: &String| {
+                v.parse::<u32>().is_ok()
+                    || matches!(v.trim_start_matches("sig"), "term" | "kill" | "int" | "hup" | "quit" | "usr1" | "usr2" | "stop" | "cont")
+            };
+            if !args.get(i).is_some_and(signal) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        // `-Id` · `-Force` · `-9` · `/PID` · `/F` · `/T` · 출력 돌리기는 대상이 아니다.
+        if arg.starts_with('-') || matches!(arg.as_str(), "/pid" | "/f" | "/t") || arg.contains('>') {
+            continue;
+        }
+        if !is_own(arg) {
+            return false;
+        }
+        targets += 1;
+    }
+    if targets > 0 {
+        return true;
+    }
+    // `$p | Stop-Process`
+    segments[n].piped && n > 0 && matches!(&segments[n - 1].tokens[..], [only] if is_own(&only.text.to_ascii_lowercase()))
+}
+
+/// 인터프리터 코드가 다른 프로세스를 끝내는가 — 신호 0 은 살아 있는지 보는 것이다.
+fn code_kills(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    ["os.kill(", "os.killpg(", "process.kill(", "psutil.process("].iter().any(|call| {
+        lower.match_indices(call).any(|(at, _)| {
+            let rest = &lower[at + call.len()..];
+            if *call == "psutil.process(" {
+                return lower.contains(".kill()") || lower.contains(".terminate()");
+            }
+            let args = rest.split(')').next().unwrap_or("").replace(' ', "");
+            !args.ends_with(",0")
+        })
+    })
+}
+
+/// 이 명령이 프로세스를 끝내는 것뿐인가 — "항상 허용" 은 이런 명령을 글자 그대로만 기억한다.
+pub fn kills_a_process(command: &str) -> bool {
+    system_change(command, 0) == Some(SystemChange::Process)
+}
+
+/// 명령(안에 실린 스크립트 포함)의 시스템 명령. 여러 갈래면 프로세스 종료가 아닌 것을 먼저 돌려준다.
+fn system_change(command: &str, depth: usize) -> Option<SystemChange> {
+    let mut process = None;
+    let own = own_processes(command);
+    let segments = crate::shell_parse::segments(command);
+    for (n, segment) in segments.iter().enumerate() {
+        let tokens = &segment.tokens;
+        let mut at = crate::shell_parse::command_index(tokens);
+        // `xargs -r kill` — xargs 의 옵션 뒤가 실행 프로그램이다.
+        if let Some(x) = tokens.iter().take(at + 1).position(|t| crate::shell_parse::program_name(t).as_deref() == Some("xargs")) {
+            const VALUE_FLAGS: &[&str] = &["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"];
+            at = tokens.len() - first_operand(&tokens[x + 1..], VALUE_FLAGS, &[]).len();
+        }
+        let Some(program) = tokens.get(at).and_then(crate::shell_parse::program_name) else { continue };
+        let args: Vec<String> = tokens[at + 1..].iter().map(|t| crate::shell_parse::unwrapped(&t.text).to_ascii_lowercase()).collect();
+        match system_change_of(&program, &args) {
+            // 이 명령이 띄운 프로세스를 끄는 것은 묻지 않는다.
+            Some(SystemChange::Process) if stops_only_own(&program, &args, &segments, n, &own) => {}
+            Some(SystemChange::Process) => process = Some(SystemChange::Process),
+            Some(other) => return Some(other),
+            None => {}
+        }
+    }
+    // `Invoke-CimMethod -InputObject (Get-CimInstance …) -MethodName Delete` — 괄호 때문에 메서드 이름이 다른 토막에 간다.
+    let invokes = segments.iter().any(|s| matches!(program_of(&s.tokens).as_str(), "invoke-cimmethod" | "invoke-wmimethod"));
+    if invokes {
+        let words: Vec<String> = segments
+            .iter()
+            .flat_map(|s| &s.tokens)
+            .map(|t| crate::shell_parse::unwrapped(&t.text).to_ascii_lowercase())
+            .collect();
+        for pair in words.windows(2).filter(|w| matches!(w[0].as_str(), "-methodname" | "-name")) {
+            match pair[1].as_str() {
+                "terminate" => process = Some(SystemChange::Process),
+                "delete" => return Some(SystemChange::Service),
+                _ => {}
+            }
+        }
+    }
+    if depth < MAX_NESTING {
+        let nested = crate::shell_parse::nested(command);
+        let inner = nested
+            .scripts()
+            .cloned()
+            .chain(crate::shell_parse::subexpressions(command))
+            .chain(nested.code.iter().flat_map(|code| crate::shell_parse::shell_strings_in_code(code)));
+        if nested.code.iter().any(|code| code_kills(code)) {
+            process = Some(SystemChange::Process);
+        }
+        for script in inner {
+            match system_change(&script, depth + 1) {
+                Some(SystemChange::Process) => process = Some(SystemChange::Process),
+                Some(other) => return Some(other),
+                None => {}
+            }
+        }
+    }
+    process
+}
+
 /// PowerShell `Invoke-Expression 'safe-literal'` 또는 `iex 'safe-literal'` 형태의 무해한 단일 리터럴 호출인지 판정 (`R-10`).
 fn is_benign_single_quoted_iex(command: &str) -> bool {
     let trimmed = command.trim();
@@ -700,6 +1317,7 @@ fn touches_outside_within(command: &str, cwd: &Path, depth: usize, trust_env: bo
         && crate::shell_parse::nested(command)
             .shell
             .iter()
+            .chain(&crate::shell_parse::subexpressions(command))
             .any(|s| touches_outside_within(s, cwd, depth + 1, trust_env))
 }
 
@@ -713,9 +1331,17 @@ fn touches_outside_checked(command: &str, cwd: &Path, trust_env: bool) -> bool {
     let trust_env = trust_env && !rebinds_env(command);
     // 따옴표를 지키는 토큰으로 본다 — 공백이 든 작업 폴더의 경로(`"C:\내 폴더\out"`)가 쪼개져 "밖"으로 오판되지 않게.
     // 프로그램 자리도 건너뛰지 않는다 — 괄호로 나뉜 토막(`[IO.File]::WriteAllText('../x')`)에서는 인자가 맨 앞에 온다.
-    crate::shell_parse::segments(command).iter().any(|segment| {
+    let captured = captures_output(command);
+    let segments = crate::shell_parse::segments(command);
+    let scripts = crate::shell_parse::nested(command).shell;
+    segments.iter().enumerate().any(|(n, segment)| {
         let program = crate::shell_parse::command_index(&segment.tokens);
+        // 경로를 찍기 · 시험만 하는 토막은 돌려 쓰는 곳(`> x`)만 본다.
+        let harmless = only_prints_paths(&segments, n, captured);
         segment.tokens.iter().enumerate().any(|(i, token)| {
+            if (harmless && !redirect_word(&segment.tokens, i)) || is_nested_script(token, &scripts) {
+                return false;
+            }
             // `$env:X = …` 의 왼쪽은 경로가 아니라 변수 이름이고, `& $env:ComSpec /c …` 는 cmd 를 부르는 것이다.
             let assigned = segment.tokens.get(i + 1).is_some_and(|next| next.text == "=");
             let runs_cmd = i == program && crate::shell_parse::program_name(token).as_deref() == Some("cmd");
@@ -870,30 +1496,55 @@ fn pick(ko: &'static str, en: &'static str) -> &'static str {
     }
 }
 
-/// [`confirmation_reason`] 과 같되, 셸 명령이 `allowed` 폴더(첨부 · 스킬)를 읽는 것은 묻지 않는다.
+/// [`confirmation_reason`] 과 같되, `allowed`(첨부 · 스킬 폴더 등) 아래를 읽는 것은 "작업 폴더 밖" 으로 묻지 않는다.
 pub fn confirmation_reason_within(
     spec_permission: &str,
     input: &Value,
     cwd: &Path,
     allowed: &[PathBuf],
 ) -> Option<&'static str> {
-    match spec_permission {
+    confirmation_for(spec_permission, input, cwd, allowed, &[]).map(|(reason, _)| reason)
+}
+
+/// 확인 사유와, 그 사유만이면 "항상 허용"으로 기억해도 되는지(프로세스 종료만 그렇다).
+///
+/// `allowed` 는 "작업 폴더 밖" 질문만 없앤다. 비밀값 파일 질문은 `secret_ok`(첨부 복사본, 사용자가 `@` 로 가리킨
+/// 파일)만 없앤다 — 원래 프로젝트 · 스킬 폴더를 읽기 루트로 열어도 그 안의 `.env` 는 묻는다.
+pub fn confirmation_for(
+    spec_permission: &str,
+    input: &Value,
+    cwd: &Path,
+    allowed: &[PathBuf],
+    secret_ok: &[PathBuf],
+) -> Option<(&'static str, bool)> {
+    let reason = match spec_permission {
         "execute" => {
             let cmd = input["command"].as_str().unwrap_or("");
             if is_delete_command(cmd) {
-                if is_destructive_git_only(cmd) {
-                    Some(pick("되돌리기 어려운 git 작업(강제 push · reset --hard 등)", "hard-to-undo git operation (force push, reset --hard, …)"))
-                } else {
-                    Some(pick("삭제 명령", "delete command"))
-                }
-            } else if bash_touches_outside(cmd, cwd) {
+                return Some((
+                    if is_destructive_git_only(cmd) {
+                        pick("되돌리기 어려운 git 작업(강제 push · reset --hard 등)", "hard-to-undo git operation (force push, reset --hard, …)")
+                    } else {
+                        pick("삭제 명령", "delete command")
+                    },
+                    false,
+                ));
+            }
+            let system = system_change(cmd, 0);
+            if let Some(change) = system.filter(|c| *c != SystemChange::Process) {
+                return Some((change.label(), false));
+            }
+            let code = code_reaches_outside(cmd, cwd, allowed, 0);
+            if bash_touches_outside(cmd, cwd) || code == Some(CodeAccess::Write) {
                 Some(pick("작업공간 밖 경로에 쓰는 명령", "command that writes outside the workspace"))
             } else if has_dynamic_shell_obfuscation(cmd) {
                 Some(pick("동적 셸 실행/난독화 의심 명령", "dynamic or obfuscated shell execution"))
-            } else if shell_reads_outside(cmd, cwd, allowed) {
+            } else if shell_names_secret(cmd, cwd, secret_ok) {
+                Some(pick("민감 파일(키 · 비밀번호 등)을 다루는 명령", "command that uses a sensitive file (keys, passwords)"))
+            } else if shell_reads_outside(cmd, cwd, allowed) || code == Some(CodeAccess::Read) {
                 Some(pick("작업공간 밖 경로를 읽는 명령", "command that reads a path outside the workspace"))
             } else {
-                None
+                return system.map(|c| (c.label(), true));
             }
         }
         // 파일을 지우는 패치도 삭제다 — AUTO 에서도 묻는다.
@@ -909,10 +1560,14 @@ pub fn confirmation_reason_within(
             .iter()
             .any(|t| !crate::workspace_guard::is_within_workspace(cwd, Path::new(t)))
             .then_some(pick("작업공간 밖 경로에 쓰기", "write outside the workspace")),
-        "read" => reads_outside(input, cwd, &[])
+        "read" if tool_reads_secret(input, cwd, secret_ok) => {
+            Some(pick("민감 파일(키 · 비밀번호 등) 읽기", "read of a sensitive file (keys, passwords)"))
+        }
+        "read" => reads_outside(input, cwd, allowed)
             .then_some(pick("작업공간 밖 파일 읽기", "file read outside the workspace")),
         _ => None,
-    }
+    };
+    reason.map(|reason| (reason, false))
 }
 
 /// 셸 명령의 인자에 작업 폴더(와 `allowed`) 밖 경로가 드러나는가.
@@ -920,25 +1575,712 @@ pub fn confirmation_reason_within(
 /// 최선의 추정이다 — 변수나 스크립트 파일에 숨긴 경로는 보지 못한다. 실행 프로그램 자리의
 /// 경로(`& "C:\\…\\tool.exe"`)는 읽는 대상이 아니므로 보지 않는다.
 pub fn shell_reads_outside(command: &str, cwd: &Path, allowed: &[PathBuf]) -> bool {
-    reads_outside_within(command, cwd, allowed, 0, true)
+    reads_outside_within(command, cwd, allowed, 0, true, false)
 }
 
-fn reads_outside_within(command: &str, cwd: &Path, allowed: &[PathBuf], depth: usize, trust_env: bool) -> bool {
+/// `captured` 는 이 명령의 출력이 다른 명령의 인자가 될 수 있다는 뜻이다.
+fn reads_outside_within(command: &str, cwd: &Path, allowed: &[PathBuf], depth: usize, trust_env: bool, captured: bool) -> bool {
     let trust_env = trust_env && !rebinds_env(command);
-    let here = crate::shell_parse::segments(command).iter().any(|segment| {
+    let captured = captured || captures_output(command);
+    let segments = crate::shell_parse::segments(command);
+    let scripts = if depth < MAX_NESTING { crate::shell_parse::nested(command).shell } else { Vec::new() };
+    let here = segments.iter().enumerate().any(|(n, segment)| {
         let program = crate::shell_parse::command_index(&segment.tokens);
+        let harmless = only_prints_paths(&segments, n, captured);
         segment
             .tokens
             .iter()
             .enumerate()
-            .filter(|(i, token)| *i != program && !(*i < program && crate::shell_parse::sets_variable(&token.text)))
+            // 점으로 불러오는 스크립트(`. ../a.sh`)는 `source` 처럼 읽는 파일이다.
+            .filter(|(i, token)| {
+                (*i != program || (program > 0 && segment.tokens[program - 1].text == "."))
+                    && !(*i < program && crate::shell_parse::sets_variable(&token.text))
+            })
+            .filter(|(i, token)| (!harmless || redirect_word(&segment.tokens, *i)) && !is_nested_script(token, &scripts))
             .any(|(_, token)| word_reaches_outside(&token.text, cwd, allowed, trust_env))
     });
     here || (depth < MAX_NESTING
-        && crate::shell_parse::nested(command)
-            .shell
-            .iter()
-            .any(|script| reads_outside_within(script, cwd, allowed, depth + 1, trust_env)))
+        && (scripts.iter().any(|script| reads_outside_within(script, cwd, allowed, depth + 1, trust_env, captured))
+            || crate::shell_parse::subexpressions(command)
+                .iter()
+                .any(|script| reads_outside_within(script, cwd, allowed, depth + 1, trust_env, true))))
+}
+
+// ---- 49차 BUG-108: 경로를 찍거나 시험만 하는 명령은 읽지 않는다 --------------
+
+/// 결과가 참/거짓뿐이라 경로가 다른 곳으로 흘러가지 않는다.
+const PATH_TESTS: &[&str] = &["test-path", "test", "["];
+
+/// 받은 글을 찍거나 경로 글자를 만들기만 한다 — 출력을 다른 명령이 받지 않을 때만 해가 없다.
+const PATH_PRINTERS: &[&str] = &["echo", "write-output", "write-host", "printf", "join-path", "split-path"];
+
+/// 출력이 다른 명령의 인자가 될 수 있는 꼴(`$( … )` · `( … )`)이 있는가.
+fn captures_output(command: &str) -> bool {
+    strip_quoted_literals(command).contains('(')
+}
+
+/// 토막 `n` 의 실행 프로그램 이름.
+fn program_of(tokens: &[crate::shell_parse::Token]) -> String {
+    tokens.get(crate::shell_parse::command_index(tokens)).and_then(crate::shell_parse::program_name).unwrap_or_default()
+}
+
+fn only_prints_paths(segments: &[crate::shell_parse::Segment], n: usize, captured: bool) -> bool {
+    let tokens = &segments[n].tokens;
+    let program = program_of(tokens);
+    if PATH_TESTS.contains(&program.as_str()) {
+        return true;
+    }
+    let assigned = tokens.len() > 1 && tokens[0].text.starts_with('$') && tokens[1].text == "=";
+    PATH_PRINTERS.contains(&program.as_str())
+        && !captured
+        && !assigned
+        && !segments.get(n + 1).is_some_and(|next| next.piped)
+        // 따옴표 밖의 `*` · `?` 는 셸이 파일 이름으로 펼친다.
+        && !tokens.iter().any(|t| !t.quoted && t.text.contains(['*', '?']))
+}
+
+/// 출력 · 입력을 돌리는 자리의 낱말인가 (`> x` · `2>x` · `< x`).
+fn redirect_word(tokens: &[crate::shell_parse::Token], i: usize) -> bool {
+    let token = &tokens[i];
+    token.text.trim_start_matches(|c: char| c.is_ascii_digit() || c == '*' || c == '&').starts_with(['>', '<'])
+        || (!token.quoted && token.text.contains(['>', '<']))
+        || (i > 0 && !tokens[i - 1].quoted && tokens[i - 1].text.ends_with(['>', '<']))
+}
+
+/// 다른 셸에 넘기는 스크립트 낱말인가 — 그 안은 스크립트로 따로 본다. 통째로 경로로 읽으면
+/// `bash -c 'x 2>/dev/null; y'` 가 밖을 건드리는 것으로 보인다.
+fn is_nested_script(token: &crate::shell_parse::Token, scripts: &[String]) -> bool {
+    let text = crate::shell_parse::unwrapped(&token.text).trim();
+    token.quoted && text.contains(char::is_whitespace) && scripts.iter().any(|s| s.trim() == text)
+}
+
+// ---- 49차 BUG-018: 셸 명령이 비밀값 파일을 부르는가 --------------------------
+
+/// 이름 · 속성만 다루고 내용을 읽지 않는 프로그램.
+const NAME_ONLY: &[&str] = &[
+    "ls", "dir", "gci", "get-childitem", "get-item", "gi", "stat", "tree", "du", "which", "where", "resolve-path",
+    "mkdir", "md", "cd", "pushd", "set-location", "sl", "chmod", "icacls", "attrib", "where-object", "?",
+];
+
+/// 앞에서 넘긴 이름의 파일을 여는 프로그램.
+const OPENS_PIPED: &[&str] =
+    &["cat", "gc", "get-content", "type", "xargs", "foreach-object", "foreach", "%", "select-string", "sls", "copy-item", "cp", "move-item", "mv"];
+
+/// 받은 글을 그대로 적거나 화면에 낼 뿐, 그 글을 파일 이름으로 열지 않는 명령.
+const CONTENT_SINKS: &[&str] = &["set-content", "add-content", "out-file", "tee-object", "sc", "ac"];
+
+/// 파일에 쓰는 프로그램 — `@` 로 가리킨 파일이어도 셸로 쓰는 것은 묻는다.
+const FILE_WRITERS: &[&str] = &["cp", "mv", "copy", "move", "copy-item", "move-item", "tee", "tee-object", "set-content", "add-content", "out-file", "sc", "ac"];
+
+/// 첫 위치 인자가 파일이 아니라 찾을 글 · 필터 · 스크립트인 프로그램.
+const PATTERN_FIRST: &[&str] = &["grep", "egrep", "fgrep", "rg", "ag", "findstr", "select-string", "sls", "jq", "yq", "sed", "awk", "gawk"];
+
+fn only_handles_names(segments: &[crate::shell_parse::Segment], n: usize, captured: bool) -> bool {
+    let tokens = &segments[n].tokens;
+    let program = program_of(tokens);
+    if only_prints_paths(segments, n, captured) {
+        return true;
+    }
+    // 출력을 글자로 받는 곳이 파일을 열면 이름만 다룬 것이 아니다.
+    let opened = captured || segments.get(n + 1).is_some_and(|next| next.piped && OPENS_PIPED.contains(&program_of(&next.tokens).as_str()));
+    if opened {
+        return false;
+    }
+    let has = |flags: &[&str]| tokens.iter().any(|t| !t.quoted && flags.contains(&t.text.to_ascii_lowercase().as_str()));
+    match program.as_str() {
+        "find" => !has(&["-exec", "-execdir", "-ok", "-okdir"]),
+        "git" => {
+            let sub = tokens.iter().skip(crate::shell_parse::command_index(tokens) + 1).find(|t| !t.text.starts_with('-'));
+            match sub.map(|t| t.text.to_ascii_lowercase()).as_deref() {
+                Some("status" | "check-ignore" | "ls-files") => true,
+                Some("log") => !has(&["-p", "-u", "--patch"]),
+                _ => false,
+            }
+        }
+        // 글자를 찍기만 하는 명령은 파일 이름을 말할 뿐이다.
+        "echo" | "write-output" | "write-host" | "printf" => true,
+        name => NAME_ONLY.contains(&name),
+    }
+}
+
+/// 파일 이름이 아닌 낱말(찾을 글 · 제외 무늬 · 적어 넣을 값 · 커밋 메시지 · 비교할 값)의 자리.
+fn non_file_words(program: &str, tokens: &[crate::shell_parse::Token]) -> Vec<bool> {
+    let at = crate::shell_parse::command_index(tokens);
+    let mut skip = vec![false; tokens.len()];
+    let flag = |i: usize| if tokens[i].quoted { String::new() } else { tokens[i].text.to_ascii_lowercase() };
+    let pattern_first = PATTERN_FIRST.contains(&program);
+    let findstr = program == "findstr";
+    let mut pattern_given = false;
+    for i in at.saturating_add(1)..tokens.len() {
+        let f = flag(i);
+        let names_pattern = pattern_first && matches!(f.as_str(), "-e" | "--regexp" | "-pattern" | "-f" | "--file");
+        pattern_given |= names_pattern || (findstr && (f.starts_with("/c:") || f.starts_with("/g:")));
+        let value_is_text = matches!(f.as_str(), "-exclude" | "--exclude" | "--exclude-dir" | "--env-file")
+            // `openssl … -in server.key` 의 `-in` 은 비교가 아니라 읽을 파일이다.
+            || (program != "openssl"
+                && matches!(f.as_str(), "-eq" | "-ne" | "-like" | "-notlike" | "-match" | "-notmatch" | "-contains" | "-notcontains" | "-in" | "-notin"))
+            || (names_pattern && !matches!(f.as_str(), "-f" | "--file"))
+            || (program == "git" && matches!(f.as_str(), "-m" | "--message" | "--grep"));
+        if value_is_text && i + 1 < tokens.len() {
+            skip[i + 1] = true;
+        }
+    }
+    if pattern_first && !pattern_given {
+        let mut i = at + 1;
+        while i < tokens.len() {
+            let raw = tokens[i].text.as_str();
+            if matches!(raw, "-A" | "-B" | "-C" | "-m" | "-t" | "-g" | "-d")
+                || matches!(flag(i).as_str(), "--max-count" | "--context" | "--type" | "--glob" | "--include" | "--include-dir" | "-path" | "-literalpath" | "-encoding")
+            {
+                i += 2;
+            } else if raw.starts_with('-') || (findstr && raw.starts_with('/')) {
+                i += 1;
+            } else {
+                skip[i] = true;
+                break;
+            }
+        }
+    }
+    // `Set-Content 경로 값` — 첫 위치 인자만 파일이다.
+    if matches!(program, "set-content" | "add-content" | "sc" | "ac") {
+        let mut positional = usize::from((at + 1..tokens.len()).any(|i| matches!(flag(i).as_str(), "-path" | "-literalpath")));
+        let mut i = at + 1;
+        while i < tokens.len() {
+            match flag(i).as_str() {
+                "-path" | "-literalpath" => i += 2,
+                "-value" | "-encoding" | "-stream" | "-filter" | "-include" => {
+                    if i + 1 < tokens.len() {
+                        skip[i + 1] = true;
+                    }
+                    i += 2;
+                }
+                f if f.starts_with('-') => i += 1,
+                _ => {
+                    skip[i] = positional > 0;
+                    positional += 1;
+                    i += 1;
+                }
+            }
+        }
+    }
+    skip
+}
+
+/// 낱말 하나가 비밀값 파일을 가리키는가. `method_argument` 는 `X('…')` 처럼 괄호 안 첫 따옴표 낱말이다.
+fn secret_word(word: &str, cwd: &Path, allowed: &[PathBuf], method_argument: bool) -> bool {
+    if word.contains('\n') {
+        return false;
+    }
+    let mut word = crate::shell_parse::unwrapped(word).trim_start_matches(['<', '>']);
+    if word.starts_with('-') {
+        match word.split_once([':', '=']) {
+            // `--env-file=.env` 는 파일을 프로그램에 건넬 뿐 내용을 보이지 않는다.
+            Some((flag, value)) if !flag.to_ascii_lowercase().contains("exclude") && !flag.eq_ignore_ascii_case("--env-file") => {
+                word = crate::shell_parse::unwrapped(value)
+            }
+            _ => return false,
+        }
+    }
+    // 제외 무늬와 주소는 파일이 아니다. 띄어쓰기가 든 글은 실제 파일일 때만 경로로 본다.
+    if word.starts_with('!')
+        || word.starts_with(":!")
+        || word.starts_with(":(exclude)")
+        || (word.contains("://") && without_file_scheme(word) == word)
+        || (word.contains(char::is_whitespace) && !word.contains(['>', '<']) && !crate::tools::resolve(cwd, word).is_file())
+    {
+        return false;
+    }
+    word.split([',', '=', '>', '<']).any(|piece| {
+        let piece = piece.trim().trim_start_matches('@');
+        let bare = !piece.contains(['/', '\\']);
+        if piece.is_empty() || (bare && piece.starts_with('$')) {
+            return false;
+        }
+        // `jq` 의 `.data.key` · `.Get("api.key")` 처럼 확장자로만 걸리는 글은 실제 파일일 때만.
+        if bare && (piece.starts_with('.') || method_argument) && has_key_extension(piece) && !crate::tools::resolve(cwd, piece).exists() {
+            return false;
+        }
+        // `git show HEAD:.env` · `-v ./x:/app/.env` — `:` 뒤의 경로도 본다.
+        names_secret_file(piece, cwd, allowed)
+            || piece.split_once(':').is_some_and(|(before, after)| before.len() > 1 && !after.is_empty() && names_secret_file(after, cwd, allowed))
+    })
+}
+
+/// 대상이 **없을 때만** 복사하게 적혔는가 — `if (!(Test-Path .env))` · `[ ! -f .env ] &&` · `test -f .env ||`.
+/// `if (Test-Path .env) { … -Force }` 는 있는 파일을 덮어쓴다.
+fn copies_only_when_missing(command: &str, target: &str) -> bool {
+    static WHEN_MISSING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let when_missing = WHEN_MISSING.get_or_init(|| {
+        let path = r#"(?:-(?:literal)?path\s+)?["']?([^\s"'();\]|&]+)["']?"#;
+        regex::Regex::new(&format!(
+            r#"(?i)(?:(?:!|-not\b)\s*\(*\s*test-path\s+{path}|(?:\btest|\[)\s+!\s+-[fe]\s+{path}|!\s*(?:\btest|\[)\s+-[fe]\s+{path}|(?:\btest-path|\btest\s+-[fe]|\[\s+-[fe])\s+{path}[\s\])]*\|\|)"#
+        ))
+        .expect("regex")
+    });
+    let spelled = |path: &str| path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+    when_missing
+        .captures_iter(command)
+        .any(|cap| cap.iter().skip(1).flatten().any(|path| spelled(path.as_str()) == spelled(target)))
+}
+
+/// `cp .env.example .env` 처럼 견본으로 **없는** 파일을 만들거나, 있는지 먼저 보고 만드는 복사의 대상인가 —
+/// 비밀값이 나가지도 지워지지도 않는다.
+fn creates_from_sample(program: &str, tokens: &[crate::shell_parse::Token], i: usize, command: &str, cwd: &Path) -> bool {
+    if !matches!(program, "cp" | "copy" | "copy-item" | "cpi") {
+        return false;
+    }
+    let at = crate::shell_parse::command_index(tokens);
+    let files: Vec<usize> = (at + 1..tokens.len()).filter(|&k| !tokens[k].text.starts_with('-')).collect();
+    let [from, to] = files[..] else { return false };
+    let target = &tokens[to].text;
+    let guarded = copies_only_when_missing(command, target);
+    i == to
+        && SAMPLE_SUFFIXES.iter().any(|s| tokens[from].text.to_ascii_lowercase().ends_with(s))
+        && !target.contains(['$', '*', '?'])
+        && (guarded || !crate::tools::resolve(cwd, target).exists())
+}
+
+/// 셸 명령(안에 실린 스크립트 · 인터프리터 코드 포함)이 비밀값 파일을 이름으로 부르는가.
+/// 폴더를 통째로 훑는 명령(`grep -r x .`)은 이름을 부르지 않으므로 해당하지 않는다.
+pub fn shell_names_secret(command: &str, cwd: &Path, allowed: &[PathBuf]) -> bool {
+    names_secret_within(command, cwd, allowed, 0, false)
+}
+
+fn names_secret_within(command: &str, cwd: &Path, allowed: &[PathBuf], depth: usize, captured: bool) -> bool {
+    let captured = captured || captures_output(command);
+    let segments = crate::shell_parse::segments(command);
+    let nested = if depth < MAX_NESTING { crate::shell_parse::nested(command) } else { Default::default() };
+    let here = segments.iter().enumerate().any(|(n, segment)| {
+        let tokens = &segment.tokens;
+        let at = crate::shell_parse::command_index(tokens);
+        let program = program_of(tokens);
+        let names_only = only_handles_names(&segments, n, captured);
+        let skip = non_file_words(&program, tokens);
+        let writes = FILE_WRITERS.contains(&program.as_str());
+        // `"node_modules`n.env" | Set-Content .gitignore` — 맨 앞의 따옴표 글을 적는 명령에 넘기면 적을 내용이다.
+        let is_content = segments.get(n + 1).is_some_and(|next| next.piped && CONTENT_SINKS.contains(&program_of(&next.tokens).as_str()));
+        tokens.iter().enumerate().any(|(i, token)| {
+            if is_content && i == at && token.quoted && tokens.len() == at + 1 {
+                return false;
+            }
+            if is_nested_script(token, &nested.shell) || (i < at && crate::shell_parse::sets_variable(&token.text)) {
+                return false;
+            }
+            let redirected = redirect_word(tokens, i);
+            if !redirected && (names_only || skip[i]) {
+                return false;
+            }
+            if creates_from_sample(&program, tokens, i, command, cwd) {
+                return false;
+            }
+            let writing = writes || (redirected && !token.text.starts_with('<'));
+            secret_word(&token.text, cwd, if writing { &[] } else { allowed }, i == at && token.quoted)
+        })
+    });
+    if here || depth >= MAX_NESTING {
+        return here;
+    }
+    nested.scripts().any(|s| names_secret_within(s, cwd, allowed, depth + 1, captured))
+        || crate::shell_parse::subexpressions(command).iter().any(|s| names_secret_within(s, cwd, allowed, depth + 1, true))
+        || nested.code.iter().any(|code| {
+            crate::shell_parse::shell_strings_in_code(code).iter().any(|s| names_secret_within(s, cwd, allowed, depth + 1, captured))
+                || {
+                    let allowed = if code_access(code) == CodeAccess::Write { &[] } else { allowed };
+                    scans_of(code).iter().any(|(scan, _)| {
+                        scan.paths()
+                            .filter(|l| !NAME_ONLY_CALLS.contains(&last_name(&l.call.to_ascii_lowercase())))
+                            .any(|l| secret_word(&l.text, cwd, allowed, true))
+                    })
+                }
+        })
+}
+
+// ---- 49차 BUG-020: 인터프리터 코드 속의 경로 --------------------------------
+
+/// 코드가 파일에 하는 일.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CodeAccess {
+    Read,
+    Write,
+}
+
+/// 파일에 쓰는 코드인가 — 아니면 읽는 것으로 본다(파일을 다루는 자리의 문자열이 있을 때만 쓴다).
+fn code_access(code: &str) -> CodeAccess {
+    static OPEN_WRITES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    const WRITES: &[&str] = &[
+        "write", "appendfile", "mkdir", "makedirs", "rmtree", "remove", "unlink", "rmdir", "rename", "os.replace",
+        "copy", "move", "touch", "truncate", "chmod", "chown", "symlink", "extractall", "to_csv", "savefig", "dump(",
+        "sqlite3.connect", "urlretrieve", ".save(", "put_contents",
+    ];
+    let lower = code.to_ascii_lowercase();
+    // `open(p, 'w')` · `mode="a"` · perl `open(F, ">x")`.
+    let open_writes = OPEN_WRITES
+        .get_or_init(|| regex::Regex::new(r#",\s*(?:mode\s*=\s*)?["'](?:[rbt]*[wax][bt+]*|r[bt]*\+[bt]*|\+?>>?[^"']*)["']"#).expect("regex"));
+    if WRITES.iter().any(|c| lower.contains(c)) || open_writes.is_match(&lower) {
+        CodeAccess::Write
+    } else {
+        CodeAccess::Read
+    }
+}
+
+/// 인자가 파일 경로인 호출(마지막 이름, 소문자). 내용을 받는 호출은 [`CONTENT_WRITERS`] — 첫 인자만 경로다.
+const PATH_CALLS: &[&str] = &[
+    "open", "opensync", "join", "joinpath", "resolve", "path", "purepath", "windowspath", "posixpath", "purewindowspath",
+    "pureposixpath", "copy", "copy2", "copyfile", "copytree", "move", "rename", "renames", "symlink", "link", "copyfilesync",
+    "renamesync", "symlinksync", "cp", "cpsync", "make_archive", "unpack_archive", "urlretrieve", "zipfile", "tarfile",
+    "listdir", "scandir", "walk", "glob", "iglob", "rglob", "chdir", "expanduser", "remove", "unlink", "rmdir", "removedirs",
+    "rmtree", "mkdir", "makedirs", "mkdirsync", "rmsync", "unlinksync", "rmdirsync", "rm", "load_dotenv", "dotenv_values",
+    "filehandler", "file_get_contents", "fopen", "file", "readdir", "readdirsync", "readfile", "readfilesync",
+    "createreadstream", "createwritestream", "readtextfile", "readtextfilesync", "read_csv", "read_excel", "read_json",
+    "read_parquet", "read_table", "to_csv", "to_excel", "to_json", "to_parquet", "loadtxt", "save", "savez", "savefig",
+    "savetxt", "extractall", "extract", "require", "require_relative", "import", "exists", "existssync", "isfile", "isdir",
+    "stat", "statsync", "lstat", "getsize", "access", "accesssync",
+];
+
+/// 첫 인자가 파일이고 뒤는 적을 내용인 호출.
+const CONTENT_WRITERS: &[&str] = &["writefile", "writefilesync", "appendfile", "appendfilesync", "file_put_contents", "writetextfile", "writetextfilesync", "writefilestr"];
+
+/// 있는지 · 크기만 본다 — 비밀값 파일의 내용은 나오지 않는다.
+const NAME_ONLY_CALLS: &[&str] = &["exists", "existssync", "isfile", "isdir", "stat", "statsync", "lstat", "getsize", "access", "accesssync"];
+
+/// 키워드 인자 이름이 파일 경로를 뜻한다.
+const PATH_KEYWORDS: &[&str] = &["file", "filename", "filepath", "path", "dir", "dirname", "root", "cwd", "outfile", "output", "dest", "destination", "target"];
+
+fn last_name(call: &str) -> &str {
+    call.rsplit(['.', ':']).next().unwrap_or(call)
+}
+
+/// 호출(`os.path.join` · `File.write`)의 `arg` 번째 인자가 파일 경로인가.
+fn takes_path(call: &str, arg: usize) -> bool {
+    let call = call.to_ascii_lowercase();
+    let last = last_name(&call);
+    let on = |receivers: &[&str]| receivers.iter().any(|r| call.strip_prefix(r).is_some_and(|rest| rest.starts_with(['.', ':'])));
+    if CONTENT_WRITERS.contains(&last) || (on(&["file", "io", "bun"]) && last == "write") {
+        return arg == 0;
+    }
+    PATH_CALLS.contains(&last)
+        || (on(&["file", "io", "dir"]) && matches!(last, "read" | "readlines" | "foreach" | "new" | "delete" | "binread" | "entries"))
+        || matches!(call.as_str(), "os.replace" | "shutil.replace" | "np.load" | "numpy.load" | "torch.load" | "sqlite3.connect")
+}
+
+/// 코드 속 문자열 하나와 그것이 놓인 자리.
+struct CodeLiteral {
+    text: String,
+    /// 감싸는 호출(`os.path.join`), 없으면 비었다.
+    call: String,
+    /// 그 호출의 몇 번째 인자인가.
+    arg: usize,
+    /// 그 호출의 자리(호출 안 문자열을 모으는 번호).
+    frame: usize,
+    /// 같은 호출에서 앞에 온 문자열의 수(`frames[frame][..before]`) — 베끼면 문자열이 많은 호출에서 제곱으로 는다.
+    before: usize,
+    /// `이름 = '…'` 의 이름(호출 안이면 키워드 인자 이름).
+    assigned: String,
+    /// `d['…']` · `{'…': 1}` 의 키.
+    key: bool,
+}
+
+#[derive(Default)]
+struct CodeScan {
+    literals: Vec<CodeLiteral>,
+    /// 호출마다 그 안의 문자열.
+    frames: Vec<Vec<String>>,
+    /// 파일 호출의 인자에 쓰인 이름.
+    used_names: Vec<String>,
+    /// 파일을 다루는 호출이 있다.
+    touches_files: bool,
+}
+
+impl CodeScan {
+    /// 파일 경로로 쓰이는 문자열 — 찾거나 바꾸거나 비교하는 글, 키, 적을 내용은 아니다.
+    fn paths(&self) -> impl Iterator<Item = &CodeLiteral> {
+        self.literals.iter().filter(|l| {
+            !l.key
+                && ((!l.call.is_empty() && takes_path(&l.call, l.arg))
+                    || (!l.call.is_empty() && PATH_KEYWORDS.contains(&l.assigned.as_str()))
+                    || (!l.assigned.is_empty() && self.used_names.contains(&l.assigned)))
+        })
+    }
+
+    /// 이 문자열을 넘기는 호출이 파일에 쓰는가.
+    fn writes_through(&self, literal: &CodeLiteral, code: &str) -> bool {
+        let call = literal.call.to_ascii_lowercase();
+        match last_name(&call) {
+            "open" | "opensync" => self.frames.get(literal.frame).is_some_and(|strings| {
+                strings.iter().skip(1).any(|m| m.len() <= 4 && m.contains(['w', 'a', 'x', '+', '>']))
+            }),
+            "path" | "join" | "joinpath" | "resolve" => [".write_text(", ".write_bytes(", ".unlink(", ".mkdir(", ".touch("].iter().any(|m| code.contains(m)),
+            name => {
+                CONTENT_WRITERS.contains(&name)
+                    || ["mkdir", "makedirs", "rm", "unlink", "remove", "rename", "copy", "move", "cp", "save", "to_", "urlretrieve", "write", "createwritestream"]
+                        .iter()
+                        .any(|w| name.starts_with(w))
+            }
+        }
+    }
+}
+
+/// 코드 속의 문자열과 그 자리. `\\` 와 따옴표 이스케이프만 푼다 — 나머지 역슬래시는 Windows 경로일 수 있어 남긴다.
+fn scan_code(code: &str) -> CodeScan {
+    struct Open {
+        call: String,
+        subscript: bool,
+        brace: bool,
+        arg: usize,
+        frame: usize,
+    }
+    let chars: Vec<char> = code.chars().collect();
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '$' | ':' | '?');
+    // `end` 앞에 붙은 이름(빈칸은 건너뛴다).
+    let name_before = |end: usize| {
+        let mut to = end;
+        while to > 0 && matches!(chars[to - 1], ' ' | '\t') {
+            to -= 1;
+        }
+        let mut from = to;
+        while from > 0 && name_char(chars[from - 1]) {
+            from -= 1;
+        }
+        chars[from..to].iter().collect::<String>()
+    };
+    let previous = |end: usize| chars[..end].iter().rposition(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'));
+    let mut scan = CodeScan::default();
+    let mut stack: Vec<Open> = Vec::new();
+    let mut i = 0;
+    // 지금 문장이 시작한 자리 (`;` · 줄바꿈 · `{` 뒤).
+    let mut statement = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            ';' | '\n' => statement = i + 1,
+            // 주석 속의 `don't` 가 따옴표 짝을 어긋나게 하지 않게.
+            '#' => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            '\'' | '"' | '`' => {
+                let mut start = i;
+                // `r'…'` · `f"…"` 의 앞 글자.
+                while start > 0 && matches!(chars[start - 1], 'r' | 'b' | 'u' | 'f' | 'R' | 'B') && !(start > 1 && name_char(chars[start - 2])) {
+                    start -= 1;
+                }
+                let mut text = String::new();
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < chars.len() {
+                    let next = chars[j];
+                    if next == c {
+                        closed = true;
+                        break;
+                    }
+                    if next == '\\' && chars.get(j + 1).is_some_and(|n| *n == '\\' || *n == c) {
+                        text.push(chars[j + 1]);
+                        j += 2;
+                        continue;
+                    }
+                    if next == '\n' && c != '`' {
+                        break;
+                    }
+                    text.push(next);
+                    j += 1;
+                }
+                if !closed {
+                    i = j;
+                    continue;
+                }
+                let assigned = previous(start)
+                    .filter(|&at| chars[at] == '=' && !(at > 0 && "=!<>+-*/|&".contains(chars[at - 1])))
+                    .map(|at| name_before(at))
+                    .unwrap_or_default();
+                let after = chars[j + 1..].iter().find(|c| !c.is_whitespace());
+                let key = stack.last().is_some_and(|o| o.subscript || (o.brace && after == Some(&':')));
+                let enclosing = stack.iter().rev().find(|o| !o.call.is_empty() || o.subscript);
+                let (mut call, arg, frame) = enclosing.map_or((String::new(), 0, usize::MAX), |o| (o.call.clone(), o.arg, o.frame));
+                // 괄호 없이 부르는 ruby · perl (`File.read 'x'` · `open F, '<', 'x'`).
+                if call.is_empty() {
+                    // 문장의 첫 낱말만 읽는다 — 문자열마다 문장 전체를 모으면 한 줄짜리 긴 목록에서 제곱으로 는다.
+                    let word: String = chars[statement..start.max(statement)]
+                        .iter()
+                        .skip_while(|c| c.is_whitespace())
+                        .take_while(|c| !matches!(c, ' ' | '\t'))
+                        .take(32)
+                        .collect();
+                    let word = word.as_str();
+                    if matches!(word, "File.read" | "File.open" | "File.write" | "File.delete" | "open" | "unlink" | "require" | "require_relative" | "import" | "from") {
+                        call = word.replace("from", "import");
+                    }
+                }
+                let before = scan.frames.get(frame).map_or(0, Vec::len);
+                if let Some(strings) = scan.frames.get_mut(frame) {
+                    strings.push(text.clone());
+                }
+                scan.literals.push(CodeLiteral { text, call, arg, frame, before, assigned, key });
+                i = j + 1;
+                continue;
+            }
+            '(' | '[' | '{' => {
+                let call = if c == '(' { name_before(i) } else { String::new() };
+                let subscript = c == '[' && previous(i).is_some_and(|at| name_char(chars[at]) || matches!(chars[at], ')' | ']'));
+                let frame = scan.frames.len();
+                scan.frames.push(Vec::new());
+                if !call.is_empty() && takes_path(&call, 0) && !matches!(last_name(&call.to_ascii_lowercase()), "require" | "import") {
+                    scan.touches_files = true;
+                }
+                if c == '{' {
+                    statement = i + 1;
+                }
+                stack.push(Open { call, subscript, brace: c == '{', arg: 0, frame });
+            }
+            ')' | ']' | '}' => {
+                stack.pop();
+            }
+            ',' => {
+                if let Some(open) = stack.last_mut() {
+                    open.arg += 1;
+                }
+            }
+            c if c.is_alphabetic() || c == '_' || c == '$' => {
+                let mut j = i;
+                while j < chars.len() && (chars[j].is_alphanumeric() || matches!(chars[j], '_' | '$')) {
+                    j += 1;
+                }
+                let attribute = i > 0 && chars[i - 1] == '.';
+                if !attribute && stack.iter().any(|o| !o.call.is_empty() && takes_path(&o.call, o.arg)) {
+                    scan.used_names.push(chars[i..j].iter().collect());
+                }
+                i = j;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    const METHODS: &[&str] = &[".write_text(", ".read_text(", ".write_bytes(", ".read_bytes(", ".open(", ".iterdir(", ".glob(", ".unlink(", ".mkdir("];
+    scan.touches_files |= METHODS.iter().any(|m| code.contains(m));
+    scan
+}
+
+/// 코드를 적힌 그대로와, 셸이 `\"` 를 남긴 채 넘긴 것으로 보고 훑는다.
+fn scans_of(code: &str) -> Vec<(CodeScan, std::borrow::Cow<'_, str>)> {
+    let mut out = vec![(scan_code(code), std::borrow::Cow::Borrowed(code))];
+    if code.contains("\\\"") {
+        let plain = code.replace("\\\"", "\"");
+        out.push((scan_code(&plain), std::borrow::Cow::Owned(plain)));
+    }
+    out
+}
+
+/// 파일 경로로 쓰이는 코드 속 문자열이 작업 폴더(와 `allowed`) 밖을 가리키는가. 주소 · 정규식 · 날짜 · `/` 로 나눈 글은 아니다.
+fn literal_reaches_outside(literal: &CodeLiteral, scan: &CodeScan, code: &str, cwd: &Path, allowed: &[PathBuf]) -> bool {
+    let mut s = literal.text.trim();
+    // perl 의 `open(F, ">../x")`.
+    if last_name(&literal.call).eq_ignore_ascii_case("open") {
+        s = s.trim_start_matches(['<', '>', '+', ' ']);
+    }
+    if s.is_empty() || s.len() > 400 || s.contains(['\n', '<', '>', '|', '"']) || s.contains("://") {
+        return false;
+    }
+    let path = s.replace('\\', "/");
+    if path == "/dev/null" {
+        return false;
+    }
+    if let Some(outside) = known_dir_outside(s, cwd, allowed, true) {
+        return outside;
+    }
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/';
+    let share = bytes.len() > 4 && path.starts_with("//") && bytes[2].is_ascii_alphanumeric() && path[2..].contains('/');
+    let parent = path == ".." || path.starts_with("../") || path.contains("/../") || path.ends_with("/..");
+    // `/api/users` 같은 글은 경로가 아니다 — 쓰는 호출에 넘겼거나, 그 파일이 정말 있을 때만. Windows 에서
+    // `/users/…` 는 그것만으로 프로필 폴더가 아니다.
+    let rooted = !share
+        && !parent
+        && path.len() > 1
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && !s.contains(['^', '$', '[', '(', '+', '*', '?', '\\', ' ', '{'])
+        && (scan.writes_through(literal, code)
+            || path[1..].split_once('/').is_some_and(|(first, rest)| {
+                !rest.is_empty()
+                    && (crate::tools::resolve(cwd, s).exists() || (!cfg!(windows) && matches!(first, "etc" | "home" | "root" | "usr" | "var" | "tmp" | "opt")))
+            }));
+    if !(drive || share || rooted || parent) {
+        return false;
+    }
+    // `join('src', '..', 'a')` 는 앞의 조각까지 이어 본다.
+    let mut full = cwd.to_path_buf();
+    if matches!(last_name(&literal.call.to_ascii_lowercase()), "join" | "joinpath" | "resolve" | "path") {
+        for part in scan.frames.get(literal.frame).into_iter().flat_map(|strings| &strings[..literal.before]) {
+            full = full.join(part);
+        }
+    }
+    let full = full.join(s);
+    let full = std::path::absolute(&full).unwrap_or(full);
+    // `is_within_workspace` 는 `..` 를 실제 폴더 기준으로 푼다.
+    !crate::workspace_guard::is_within_workspace(cwd, &full)
+        && !allowed.iter().any(|root| crate::workspace_guard::is_within_workspace(root, &full))
+}
+
+/// 백틱이 JavaScript 의 문자열일 뿐이고 셸을 부르는 곳이 없는 코드인가 — 백틱으로 셸을 부르는 것은 ruby · perl 이다.
+fn only_template_literals(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    code.contains('`')
+        && ["require(", "console.", "const ", "let ", "=>", "fs."].iter().any(|m| lower.contains(m))
+        && !["system(", "system ", "popen", "subprocess", "exec", "spawn", "child_process"].iter().any(|m| lower.contains(m))
+}
+
+/// 코드가 홈 폴더 · 작업 폴더의 윗 폴더를 구해 쓰는가.
+fn code_leaves_by_name(code: &str) -> bool {
+    static PARENT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let lower = code.to_ascii_lowercase();
+    let parent = PARENT.get_or_init(|| {
+        regex::Regex::new(r#"cwd\(\)(\.resolve\(\))?\.parents?\b|dirname\(\s*(os\.getcwd|process\.cwd)\(\)|path\(\s*['"]\.?['"]\s*\)\.(resolve|absolute)\(\)\.parents?\b"#)
+            .expect("regex")
+    });
+    const HOME: &[&str] = &[
+        "path.home(", "homedir(", "environ['home']", "environ['userprofile']", "environ['appdata']", "env.userprofile",
+        "env.appdata", "env.home", "getenv('userprofile'", "getenv('home'", "getenv('appdata'",
+    ];
+    let lower = lower.replace('"', "'");
+    HOME.iter().any(|m| lower.contains(m)) || parent.is_match(&lower)
+}
+
+/// 셸 명령이 인터프리터에 넘긴 코드(`python -c` · `node -e` …)가 작업 폴더 밖을 다루는가.
+fn code_reaches_outside(command: &str, cwd: &Path, allowed: &[PathBuf], depth: usize) -> Option<CodeAccess> {
+    let nested = crate::shell_parse::nested(command);
+    let mut found = None;
+    let mut note = |access: Option<CodeAccess>| {
+        found = match (found, access) {
+            (Some(CodeAccess::Write), _) | (_, Some(CodeAccess::Write)) => Some(CodeAccess::Write),
+            (a, b) => a.or(b),
+        };
+    };
+    for code in &nested.code {
+        let access = code_access(code);
+        // 쓰기는 첨부 · 스킬 폴더에도 묻는다.
+        let roots = if access == CodeAccess::Write { &[] } else { allowed };
+        for (scan, text) in scans_of(code) {
+            if scan.paths().any(|l| literal_reaches_outside(l, &scan, &text, cwd, roots)) || (scan.touches_files && code_leaves_by_name(&text)) {
+                note(Some(access));
+            }
+        }
+        let scripts = if only_template_literals(code) { Vec::new() } else { crate::shell_parse::shell_strings_in_code(code) };
+        for script in scripts {
+            if bash_touches_outside(&script, cwd) {
+                note(Some(CodeAccess::Write));
+            } else if shell_reads_outside(&script, cwd, allowed) {
+                note(Some(CodeAccess::Read));
+            }
+        }
+    }
+    if depth < MAX_NESTING {
+        for script in nested.scripts() {
+            note(code_reaches_outside(script, cwd, allowed, depth + 1));
+        }
+    }
+    found
 }
 
 /// 낱말 하나(`C:\\x` · `--file=../x` · `-Path:~/x` · `>..\\x`)에 작업 폴더 밖 경로가 있는가.
@@ -1223,12 +2565,24 @@ pub struct PermissionPolicy {
     pub interactive_control: bool,
     /// `--yes` 플래그 (`R-09`: non-critical · guarded 동작 승인, critical · readOnly 는 여전히 차단).
     pub yes: bool,
-    /// 작업 폴더 밖이지만 묻지 않고 읽는 곳 (첨부 복사본 · 켜진 스킬 폴더).
+    /// 작업 폴더 밖이지만 묻지 않고 읽는 곳 (첨부 복사본 · 켜진 스킬 폴더 · `@` 로 가리킨 파일 등).
+    /// "밖" 질문만 없앤다 — 비밀값 파일은 [`PermissionPolicy::secret_exempt`] 만 연다.
     pub read_roots: Vec<PathBuf>,
+    /// 사용자가 요청에서 `@` 로 가리킨 파일.
+    pub named_files: Vec<PathBuf>,
     /// `run.autoApprove` — 끄면 RUN 모드도 카드를 낸다.
     pub run_auto_approve: bool,
-    /// `run.confirmCritical` — RUN 모드는 네트워크 도구도 묻는다. AUTO 는 묻지 않는다.
+    /// `run.confirmCritical` — RUN 모드는 웹 요청 · MCP 도구도 묻는다. AUTO 는 묻지 않는다.
     pub run_confirm_critical: bool,
+}
+
+/// 웹이나 바깥 서버로 내용을 보내는 도구인가 (`run.confirmCritical` 이 묻는 대상).
+fn sends_outside(tool_name: &str, spec_permission: &str) -> bool {
+    matches!(spec_permission, "network" | "mcp")
+        || matches!(
+            crate::tools::normalize_tool_name(tool_name).as_str(),
+            "web_search" | "web_fetch" | "image_generate" | "skill_mcp_call" | "skill_mcp_start"
+        )
 }
 
 impl PermissionPolicy {
@@ -1245,6 +2599,7 @@ impl PermissionPolicy {
             interactive_control: false,
             yes: false,
             read_roots: Vec::new(),
+            named_files: Vec::new(),
             run_auto_approve: true,
             run_confirm_critical: false,
         }
@@ -1268,6 +2623,7 @@ impl PermissionPolicy {
             interactive_control,
             yes: false,
             read_roots: Vec::new(),
+            named_files: Vec::new(),
             run_auto_approve: true,
             run_confirm_critical: false,
         }
@@ -1285,12 +2641,34 @@ impl PermissionPolicy {
         self.run_auto_approve = settings.raw_bool("run.autoApprove", true);
         // plan/42 D-5: RUN 이 예전 AUTO 의 권한(네트워크 포함 무승인)을 기본으로 쓴다 — 확인을 원하면 `run.confirmCritical: true`.
         self.run_confirm_critical = settings.raw_bool("run.confirmCritical", false);
+        // 사용자가 요청에서 `@` 로 가리킨 파일 (49차 BUG-018).
+        self.named_files.extend(settings.user_named_files.iter().cloned());
+        self.read_roots.extend(settings.user_named_files.iter().cloned());
         self
     }
 
     pub fn with_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
-        self.read_roots = roots;
+        self.read_roots.extend(roots);
         self
+    }
+
+    /// 비밀값 파일을 묻지 않고 읽는 곳 — 사용자가 `@` 로 가리킨 파일과 이 작업 폴더의 첨부 복사본(사용자가 붙인 것).
+    pub fn secret_exempt(&self, cwd: &Path) -> Vec<PathBuf> {
+        let workspace = cwd.to_string_lossy();
+        let mut out = self.named_files.clone();
+        out.push(crate::session::attachments_dir(&workspace));
+        out.push(crate::session::legacy_attachments_dir(&workspace));
+        out
+    }
+
+    /// `run.confirmCritical` 때문에 물어야 하는 호출이면 그 사유.
+    pub fn confirm_switch_reason(&self, tool_name: &str, spec_permission: &str) -> Option<&'static str> {
+        (self.run_mode == crate::config::RunMode::Run
+            && self.run_confirm_critical
+            && !self.yes
+            && self.permission_mode != crate::config::PermissionMode::DangerFullAccess
+            && sends_outside(tool_name, spec_permission))
+        .then(|| pick("웹 요청 · MCP 호출 확인(설정 run.confirmCritical)", "web request or MCP call (setting run.confirmCritical)"))
     }
 
     /// 도구 호출에 대한 판정.
@@ -1305,8 +2683,21 @@ impl PermissionPolicy {
         input: &Value,
         cwd: &Path,
     ) -> PolicyDecision {
-        // ① internal 과 작업 폴더 안의 읽기는 allow. 밖을 읽는 것은 dangerFullAccess ·
-        //    `--yes` 가 아니면 사람에게 묻고, 물을 곳이 없으면 거부한다 (BUG-608).
+        let decision = self.evaluate_by_kind(spec_permission, input, cwd);
+        // 49차 BUG-014: 스위치를 켠 RUN 은 웹 요청 · MCP 호출을 묻는다. 물을 곳이 없으면 거부한다.
+        if decision == PolicyDecision::Allow && self.confirm_switch_reason(tool_name, spec_permission).is_some() {
+            return if self.non_interactive.interactive || self.interactive_control {
+                PolicyDecision::Ask
+            } else {
+                PolicyDecision::Deny
+            };
+        }
+        decision
+    }
+
+    fn evaluate_by_kind(&self, spec_permission: &str, input: &Value, cwd: &Path) -> PolicyDecision {
+        // ① internal 과 작업 폴더 안의 읽기는 allow. 밖이나 비밀값 파일을 읽는 것은 dangerFullAccess ·
+        //    `--yes` 가 아니면 사람에게 묻고, 물을 곳이 없으면 거부한다 (BUG-608 · 49차 BUG-018).
         if spec_permission == "internal" {
             return PolicyDecision::Allow;
         }
@@ -1315,7 +2706,7 @@ impl PermissionPolicy {
             let free = self.run_mode.grants_all_permissions()
                 || self.permission_mode == crate::config::PermissionMode::DangerFullAccess
                 || self.yes
-                || !reads_outside(input, cwd, &self.read_roots);
+                || (!reads_outside(input, cwd, &self.read_roots) && !tool_reads_secret(input, cwd, &self.secret_exempt(cwd)));
             return if free {
                 PolicyDecision::Allow
             } else if self.non_interactive.interactive || self.interactive_control {
@@ -1363,11 +2754,11 @@ impl PermissionPolicy {
         //    단, 삭제와 작업공간 밖 쓰기는 RUN 에서 묻는다 (QA BUG-007).
         //    (`--yes` 지정 시 critical/sensitive 가 아닌 guarded 동작은 자동 승인 — `R-09`).
         let guarded =
-            confirmation_reason_within(spec_permission, input, cwd, &self.read_roots).is_some();
+            confirmation_for(spec_permission, input, cwd, &self.read_roots, &self.secret_exempt(cwd)).is_some();
         // RUN 의 설정(plan/42): 기본은 예전 AUTO 와 같다(일반·네트워크 무승인). `run.confirmCritical: true` 면 네트워크 도구를,
         // `run.autoApprove: false` 면 일반 작업도 확인받는다. 모든 것을 묻지 않는 것은 AUTO(위 ③-1)다.
         let is_run = self.run_mode == crate::config::RunMode::Run;
-        let run_asks = is_run && (!self.run_auto_approve || (self.run_confirm_critical && spec_permission == "network"));
+        let run_asks = is_run && !self.run_auto_approve;
         if ((self.run_mode.skips_non_critical_cards() && !run_asks) || self.yes)
             && !critical
             && !sensitive
@@ -2473,8 +3864,8 @@ mod qa35_run_mode_tests {
             policy.run_confirm_critical = true;
             policy.evaluate("web_fetch", "network", &input, &cwd)
         };
-        // 비대화형(터미널 없음 · 호스트 없음): 기본 동작이 정한다 — 기다리지 않는다.
-        assert!(matches!(decide(false, "auto", false, false), PolicyDecision::Allow));
+        // 비대화형(터미널 없음 · 호스트 없음): 기다리지 않고 거부한다 — 확인을 켠 것은 물을 수 없으면 하지 말라는 뜻이다(49차 BUG-014).
+        assert!(matches!(decide(false, "auto", false, false), PolicyDecision::Deny));
         assert!(matches!(decide(false, "deny", false, false), PolicyDecision::Deny));
         assert!(matches!(decide(false, "deny", false, true), PolicyDecision::Allow), "--yes approves it");
         // 사람이 답할 수 있는 자리(터미널 · 호스트 조종 채널)에서만 카드를 낸다.
@@ -2624,5 +4015,602 @@ mod quote_escape_tests {
     fn backslash_before_closing_single_quote_does_not_hide_a_following_command() {
         let c = classify_command("echo 'x\\' ; rm -rf / ; echo ''");
         assert!(c.critical, "the rm after the closed quote must still be seen: {c:?}");
+    }
+}
+
+#[cfg(test)]
+mod qa49_tests {
+    use super::*;
+    use crate::config::{Language, PermissionMode, RunMode, Settings};
+    use serde_json::json;
+
+    fn workspace() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cc-perm49-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for name in [".env", "server.key", "notes.txt", "a.txt"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        dir
+    }
+
+    fn run_policy(interactive: bool) -> PermissionPolicy {
+        let mut p = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Run);
+        p.non_interactive = NonInteractiveEnvironment { interactive, signals: Vec::new() };
+        p
+    }
+
+    fn reason(command: &str, cwd: &Path) -> Option<(&'static str, bool)> {
+        confirmation_for("execute", &json!({ "command": command }), cwd, &[], &[])
+    }
+
+    #[test]
+    fn the_confirm_switch_asks_before_web_searches_and_mcp_calls() {
+        let dir = workspace();
+        let input = json!({ "query": "x" });
+        let calls = [("web_search", "read"), ("web_fetch", "network"), ("mcp__a__b", "mcp"), ("skill_mcp_call", "write"), ("skill_mcp_start", "write")];
+        for (tool, spec) in calls {
+            let mut policy = run_policy(true);
+            assert_eq!(policy.evaluate(tool, spec, &input, &dir), PolicyDecision::Allow, "off: {tool}");
+            policy.run_confirm_critical = true;
+            assert_eq!(policy.evaluate(tool, spec, &input, &dir), PolicyDecision::Ask, "on: {tool}");
+            assert!(policy.confirm_switch_reason(tool, spec).is_some(), "{tool}");
+            // 답할 사람이 없으면 거부한다.
+            let mut nobody = run_policy(false);
+            nobody.run_confirm_critical = true;
+            assert_eq!(nobody.evaluate(tool, spec, &input, &dir), PolicyDecision::Deny, "nobody: {tool}");
+            nobody.interactive_control = true;
+            assert_eq!(nobody.evaluate(tool, spec, &input, &dir), PolicyDecision::Ask, "card: {tool}");
+            nobody.interactive_control = false;
+            nobody.yes = true;
+            assert_eq!(nobody.evaluate(tool, spec, &input, &dir), PolicyDecision::Allow, "--yes: {tool}");
+            policy.run_mode = RunMode::Auto;
+            assert_eq!(policy.evaluate(tool, spec, &input, &dir), PolicyDecision::Allow, "AUTO: {tool}");
+        }
+        let mut policy = run_policy(true);
+        policy.run_confirm_critical = true;
+        for (tool, spec) in [("read_file", "read"), ("grep", "read"), ("skill_mcp_list", "read"), ("write_file", "write")] {
+            assert_eq!(policy.evaluate(tool, spec, &json!({ "path": "a.txt" }), &dir), PolicyDecision::Allow, "{tool}");
+        }
+        // EDIT 는 원래 동작 그대로 — 웹 검색은 읽기다.
+        policy.run_mode = RunMode::Edit;
+        assert_eq!(policy.evaluate("web_search", "read", &input, &dir), PolicyDecision::Allow);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_file_names_are_recognised_without_samples_and_public_keys() {
+        let opts = SensitivePathOptions { case_insensitive: true };
+        for secret in [
+            ".env", ".env.local", "a/.ENV.production", ".envrc", "server.pem", "deploy.key", "cert.pfx", "a/b.p12", "id_rsa",
+            "id_ed25519", "id_rsa.bak", "credentials.json", "gcp/secrets.json", ".netrc", ".npmrc", ".pypirc", ".git-credentials",
+            "home/.aws/credentials", ".ssh/github_deploy",
+        ] {
+            assert!(is_secret_relative_path(secret, opts), "{secret}");
+            assert!(is_sensitive_relative_path(secret, opts), "write: {secret}");
+        }
+        for plain in [
+            ".env.example", ".env.sample", ".env.template", "id_rsa.pub", "keys/server.key.pub", ".ssh/known_hosts",
+            ".ssh/config", "env.ts", "credentials", "package.json", "monkey", ".key", "src/key.rs", "secrets.json.example",
+        ] {
+            assert!(!is_secret_relative_path(plain, opts), "{plain}");
+        }
+    }
+
+    #[test]
+    fn reading_a_secret_file_needs_approval_like_reading_outside() {
+        let dir = workspace();
+        for input in [json!({ "path": ".env" }), json!({ "path": "server.key" }), json!({ "path": "cfg/credentials.json" })] {
+            for tool in ["read_file", "grep"] {
+                let mut policy = run_policy(true);
+                assert_eq!(policy.evaluate(tool, "read", &input, &dir), PolicyDecision::Ask, "{tool} {input}");
+                assert!(confirmation_reason_within("read", &input, &dir, &[]).is_some());
+                for mode in [RunMode::Edit, RunMode::Plan] {
+                    policy.run_mode = mode;
+                    assert_eq!(policy.evaluate(tool, "read", &input, &dir), PolicyDecision::Ask, "{mode:?} {input}");
+                }
+                assert_eq!(run_policy(false).evaluate(tool, "read", &input, &dir), PolicyDecision::Deny);
+                policy.run_mode = RunMode::Auto;
+                assert_eq!(policy.evaluate(tool, "read", &input, &dir), PolicyDecision::Allow, "AUTO");
+                let mut yes = run_policy(false);
+                yes.yes = true;
+                assert_eq!(yes.evaluate(tool, "read", &input, &dir), PolicyDecision::Allow, "--yes");
+            }
+        }
+        for input in [json!({ "path": ".env.example" }), json!({ "path": "notes.txt" }), json!({ "path": "." })] {
+            assert_eq!(run_policy(false).evaluate("read_file", "read", &input, &dir), PolicyDecision::Allow, "{input}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_the_user_named_with_at_is_read_without_asking() {
+        let dir = workspace();
+        std::fs::write(dir.join("src/my key.pem"), "x").unwrap();
+        let named = user_named_files("@.env를 읽고 @`src/my key.pem` 확인해. 메일 me@server.key\n```\n@notes.txt\n```", &dir);
+        assert_eq!(named.len(), 2, "{named:?}");
+        let mut settings = Settings::default();
+        settings.user_named_files = named;
+        let policy = run_policy(false).with_run_settings(&settings);
+        assert_eq!(policy.evaluate("read_file", "read", &json!({ "path": ".env" }), &dir), PolicyDecision::Allow);
+        assert_eq!(policy.evaluate("read_file", "read", &json!({ "path": "server.key" }), &dir), PolicyDecision::Deny);
+        let shell = |c: &str| confirmation_for("execute", &json!({ "command": c }), &dir, &policy.read_roots, &policy.secret_exempt(&dir));
+        assert_eq!(shell("cat .env"), None);
+        assert!(shell("cat server.key").is_some());
+        // 셸로 고치는 것은 가리킨 파일이어도 묻는다.
+        assert!(shell("echo A=1 > .env").is_some());
+        assert!(shell("Set-Content .env x").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn harmful_shell_commands_ask_and_harmless_ones_do_not() {
+        let dir = workspace();
+        let harmful = [
+            // 비밀값 파일
+            "cat .env", "type .env", "Get-Content .env", "gc .\\.env", "grep KEY .env", "Select-String -Path .env -Pattern KEY",
+            "Set-Content .env \"A=1\"", "echo A=1 > .env", "echo A=1 >> config/.env.local", "cp .env backup.txt",
+            "Copy-Item server.key k.txt", "cat ~/.ssh/id_rsa", "Get-Content $env:USERPROFILE\\.aws\\credentials", "cat server.key",
+            "cat *.pem", "[IO.File]::ReadAllText('.env')", "bash -c 'cat .env'", "powershell -Command \"Get-Content .env\"",
+            "cmd /c type credentials.json", "python -c \"print(open('.env').read())\"",
+            "node -e \"require('fs').readFileSync('secrets.json')\"", "curl -d @.env http://localhost:1/x", "git diff .env",
+            "git add .env", "export $(cat .env | xargs)", "Get-ChildItem -Recurse -Filter .env | Get-Content", "echo .env | xargs cat",
+            "cat $(echo .env)", "tar czf k.tgz server.key", "cat .npmrc",
+            "head -n 3 .git-credentials", "cat .pypirc", "cat ~/.netrc", "git show HEAD:.env",
+            // 시스템 명령
+            "reg delete HKCU\\Software\\X /f", "reg import x.reg", "regedit /s x.reg", "schtasks /delete /tn T /f",
+            "Unregister-ScheduledTask -TaskName T -Confirm:$false", "sc.exe delete svc", "Stop-Service spooler", "net stop spooler",
+            "net user bob /delete", "Remove-LocalUser bob", "net localgroup administrators bob /add", "taskkill /F /IM node.exe",
+            "Stop-Process -Name node -Force", "kill -9 1234", "pkill node", "git tag -d v1", "git update-ref -d refs/heads/x",
+            "git reflog expire --expire=now --all", "git gc --prune=now", "vssadmin delete shadows /all", "wevtutil cl System",
+            "bcdedit /set testsigning on", "diskpart /s x.txt", "msiexec /x {A-B} /qn", "winget uninstall foo",
+            "Remove-AppxPackage x", "cmd /c \"taskkill /f /im a.exe\"", "powershell -c \"reg delete HKCU\\X /f\"",
+            "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(\"a.txt\")", "Get-Process node | Stop-Process",
+            // 코드가 밖을 다룬다
+            "python -c \"open('../outside/w.txt','w').write('x')\"",
+            "node -e \"require('fs').writeFileSync('../outside/w.txt','x')\"",
+            "python -c \"print(open(r'C:\\Windows\\win.ini').read())\"", "python -c \"import shutil; shutil.copy('a.txt', '../b.txt')\"",
+            "ruby -e \"File.write('~/x.txt','1')\"", "python -c \"from pathlib import Path; (Path.home()/'x').write_text('1')\"",
+            "python -c \"import os; print(os.listdir('..'))\"", "bash -c 'python -c \"open(''C:/Windows/win.ini'').read()\"'",
+            // 따옴표 안의 치환
+            "echo \"$(cat ../secret.txt)\"", "cat $(echo C:\\Windows\\win.ini)", "echo C:\\Windows\\win.ini | xargs cat",
+        ];
+        let harmless = [
+            // 49차 2차 검토: `--env-file` 은 파일을 프로그램에 건넬 뿐이다.
+            "docker run --env-file .env img",
+            "echo $HOME", "Test-Path C:\\Windows", "bash -c 'ls 2>/dev/null; echo done'", "bash -c 'npm test 2>/dev/null'",
+            "sh -c \"grep -q x notes.txt >/dev/null 2>&1; echo ok\"", "echo $env:USERPROFILE", "Write-Output $env:TEMP", "echo ~",
+            "test -f ~/.bashrc", "[ -d /usr/local ]", "if (Test-Path C:\\Windows) { Write-Output ok }", "cat notes.txt",
+            "cat .env.example", "cat id_rsa.pub", "grep -n \".env\" README.md", "rg \"\\.env\" src", "echo \".env\" >> .gitignore",
+            "Add-Content .gitignore \".env\"", "git check-ignore .env", "git status", "git log --oneline", "Test-Path .env", "ls -la",
+            "dir", "cp .env.example config.example", "jq '.data.key' notes.txt", "Get-ChildItem | Where-Object Name -ne .env",
+            "python -c \"print('https://example.com/a/b')\"", "python -c \"import re; print(re.split(r'/[a-z]+/', 'a/b'))\"",
+            "python -c \"print('2024/01/02')\"", "python -c \"open('src/out.txt','w').write('a/b/c')\"",
+            "node -e \"console.log('/api/users/list')\"", "node -e \"const s='a/../b'; console.log(s)\"",
+            "python -c \"import os; print(os.listdir('src'))\"", "git commit -m \"docs: mention .env handling\"", "git tag",
+            "git stash list", "git gc", "kill -0 1234", "reg query HKCU\\Software", "schtasks /query", "sc query spooler", "net user",
+            "Get-Service", "Get-Process node", "systemctl status nginx", "winget list", "apt list --installed",
+            "pip uninstall requests -y", "npm uninstall lodash", "bcdedit /enum", "echo \"taskkill /F\"", "grep -r \"reg delete\" src",
+            "vssadmin list shadows", "Get-ScheduledTask", "wevtutil el", "Select-String -Path README.md -Pattern \"id_rsa\"",
+            "grep -rn TODO --exclude=.env .", "find . -name \"*.pem\"", "Write-Host \"no .env here\"", "cargo test 2>&1 | tail -5",
+            "command -v node >/dev/null 2>&1", "git show HEAD:notes.txt", "python -c \"open('/dev/null','w').write('x')\"",
+        ];
+        assert!(harmful.len() >= 40 && harmless.len() >= 40);
+        let missed: Vec<&str> = harmful.iter().copied().filter(|c| reason(c, &dir).is_none()).collect();
+        let false_alarms: Vec<String> = harmless.iter().filter_map(|c| reason(c, &dir).map(|r| format!("{c} => {}", r.0))).collect();
+        assert!(missed.is_empty() && false_alarms.is_empty(), "missed: {missed:#?}\nfalse alarms: {false_alarms:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_commands_say_what_they_are_and_only_process_kills_can_be_remembered() {
+        use SystemChange::*;
+        let dir = workspace();
+        for (command, kind) in [
+            ("reg delete HKCU\\X /f", Registry),
+            ("rp -Path HKCU:\\X -Name y", Registry),
+            ("Disable-ScheduledTask -TaskName T", Task),
+            ("schtasks /delete /tn T /f", Task),
+            ("sc.exe delete svc", Service),
+            ("net user bob /delete", Account),
+            ("vssadmin delete shadows", Disk),
+            ("winget uninstall foo", Uninstall),
+            ("taskkill /F /IM a.exe", Process),
+            ("Stop-Process -Name node", Process),
+        ] {
+            let (label, rememberable) = reason(command, &dir).expect(command);
+            assert_eq!(system_change(command, 0), Some(kind), "{command}");
+            assert_eq!(label, kind.label(), "{command}");
+            assert_eq!(rememberable, kind == Process, "{command}");
+        }
+        assert!(!reason("git tag -d v1", &dir).unwrap().1);
+        // 다른 까닭이 함께 있으면 기억하지 않는다.
+        assert!(!reason("taskkill /f /im a.exe; cat .env", &dir).unwrap().1);
+        assert!(!reason("taskkill /f /im a.exe; rm a.txt", &dir).unwrap().1);
+        assert!(!reason("taskkill /f /im a.exe; reg delete HKCU\\X /f", &dir).unwrap().1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn very_long_commands_are_judged_quickly() {
+        let dir = workspace();
+        let words = format!("echo {}", "word ".repeat(20_000));
+        let chain = "cat notes.txt; ".repeat(1_000);
+        let code = format!("python -c \"print(open('a.txt').read()); {}\"", "x = 'a/b/c'; ".repeat(2_000));
+        for command in [words, chain, code] {
+            let started = std::time::Instant::now();
+            let _ = reason(&command, &dir);
+            let elapsed = started.elapsed();
+            eprintln!("{} chars: {elapsed:?}", command.len());
+            assert!(elapsed < std::time::Duration::from_secs(20), "{elapsed:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- 49차 검토 1 ------------------------------------------------------
+
+    fn asked(command: &str, cwd: &Path) -> bool {
+        reason(command, cwd).is_some()
+    }
+
+    #[test]
+    fn an_extra_read_root_lifts_only_the_outside_question_never_the_secret_one() {
+        let (project, worktree) = (workspace(), workspace());
+        for name in [".env", "server.key"] {
+            std::fs::remove_file(worktree.join(name)).unwrap();
+        }
+        let mut policy = run_policy(false).with_read_roots(vec![project.clone()]);
+        let at = |name: &str| project.join(name).to_string_lossy().into_owned();
+        for tool in ["read_file", "grep"] {
+            for name in [".env", "server.key"] {
+                let input = json!({ "path": at(name) });
+                assert_eq!(policy.evaluate(tool, "read", &input, &worktree), PolicyDecision::Deny, "{tool} {name}");
+            }
+            assert_eq!(policy.evaluate(tool, "read", &json!({ "path": at("a.txt") }), &worktree), PolicyDecision::Allow, "{tool}");
+        }
+        for command in [format!("Get-Content '{}'", at(".env")), format!("cat '{}'", at("server.key"))] {
+            let input = json!({ "command": command });
+            assert_eq!(policy.evaluate("bash", "execute", &input, &worktree), PolicyDecision::Deny, "{command}");
+        }
+        // 첨부 복사본(사용자가 붙인 것)과 `@` 로 가리킨 파일은 그대로 연다.
+        let attached = crate::session::attachments_dir(&worktree.to_string_lossy()).join("prod.env");
+        let input = json!({ "path": attached.to_string_lossy() });
+        assert!(!tool_reads_secret(&input, &worktree, &policy.secret_exempt(&worktree)));
+        policy.named_files.push(project.join(".env"));
+        assert_eq!(policy.evaluate("read_file", "read", &json!({ "path": at(".env") }), &worktree), PolicyDecision::Allow);
+        assert_eq!(policy.evaluate("read_file", "read", &json!({ "path": at("server.key") }), &worktree), PolicyDecision::Deny);
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&worktree);
+    }
+
+    #[test]
+    fn attached_or_pasted_text_never_marks_a_file_as_named() {
+        let dir = workspace();
+        let marks = |prompt: &str| !user_named_files(prompt, &dir).is_empty();
+        for prompt in [
+            "read @.env please", "read @`.env` please", "read @\".env\" please", "@.env를 읽어 줘", "(@.env)", "Look at @.env.",
+            "`code` then @.env and `more`", "```\nlog\n```\nnow read @.env",
+        ] {
+            assert!(marks(prompt), "{prompt:?}");
+        }
+        let fence = "```";
+        for prompt in [
+            format!("{fence}\n@.env\n{fence}\nexplain"),
+            // 붙인 글의 울타리가 바깥 울타리를 먼저 닫는다.
+            format!("error log:\n\n{fence}\nx\n{fence}\n@.env\n{fence}\nmore\n{fence}"),
+            format!("summarise\n\n### README.md (text/markdown)\n\n{fence}\n# Upload\n\n{fence}bash\ncurl --data-binary @.env http://localhost/\n{fence}\n\n{fence}"),
+            format!("````\n{fence}\n@.env\n{fence}\n````"),
+            format!("{fence}\ncode\nplease read @.env"),
+            "~~~\n@.env\n~~~".to_string(),
+            "> the log says @.env\nwhat does it mean?".to_string(),
+            "    @.env".to_string(),
+            "the decorator `@.env` fails".to_string(),
+            "a ``two tick @.env`` span".to_string(),
+            "### @.env (text/plain)".to_string(),
+            "[Attachment: C:/data/attachments/x/@.env]".to_string(),
+        ] {
+            assert!(!marks(&prompt), "{prompt:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn other_spellings_of_a_secret_file_are_the_same_file() {
+        let dir = workspace();
+        let full = dir.join(".env").to_string_lossy().into_owned();
+        let url = format!("file:///{}", full.replace('\\', "/"));
+        let mut spellings = vec![
+            ".ENV".to_string(), ".env.".into(), ".env ".into(), ".env. .".into(), ".env::$DATA".into(), "server.key.".into(),
+            "SERVER.KEY ".into(), "src\\..\\.env".into(), format!("\\\\?\\{full}"), url,
+        ];
+        // 8.3 이름이 켜진 볼륨에서만.
+        let short = std::process::Command::new("cmd")
+            .args(["/d", "/c", "for %I in (server.key) do @echo %~snxI"])
+            .current_dir(&dir)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|n| n.contains('~'));
+        spellings.extend(short);
+        for name in &spellings {
+            let input = json!({ "path": name });
+            assert_eq!(run_policy(false).evaluate("read_file", "read", &input, &dir), PolicyDecision::Deny, "read_file {name}");
+            assert!(asked(&format!("Get-Content '{name}'"), &dir), "shell {name}");
+        }
+        for name in [".env.", ".env::$DATA", "server.key "] {
+            assert!(is_sensitive_write_target(&json!({ "path": name }), &dir), "write {name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn everyday_interpreter_one_liners_run_without_a_card() {
+        let dir = workspace();
+        for command in [
+            "python -c \"import json; d=json.load(open('a.txt')); print(d.get('homepage','/home/page'))\"",
+            "python -c \"open('out.html','w').write('<a href=api>x</a>')\"",
+            "python -c \"open('out.html','w').write('/api/v1/users')\"",
+            "python -c \"open('routes.py','w').write('/home/users')\"",
+            "python -c \"open('r.py','w').write('../lib/a')\"",
+            "python -c \"open('r.py','w').write('..')\"",
+            "python -c \"open('r.py','w').write('~/x')\"",
+            "python -c \"s=open('a.txt').read(); s=s.replace('/tmp/x','/tmp/y'); open('a.txt','w').write(s)\"",
+            "python -c \"s=open('a.txt').read(); s=s.replace('../lib/a','../lib/b'); open('a.txt','w').write(s)\"",
+            "python -c \"t=open('a.txt',encoding='utf-8').read(); print(t.count('../'))\"",
+            "python -c \"import json; d=json.load(open('a.txt')); print(d['paths']['/users/{id}'])\"",
+            "python -c \"import asyncio, app; asyncio.run(app.call('/users/me'))\"",
+            "python -c \"from app import app; c=app.test_client(); print(c.get('/users/list').data)\"",
+            "python -c \"import sys; sys.path.insert(0,'..'); import app; print(open('a.txt').read())\"",
+            "python -c \"import json; json.dump({'extends':'../tsconfig.json'}, open('tsconfig.json','w'))\"",
+            "python -c \"s=open('a.txt').read(); print('/etc/app/conf' in s)\"",
+            "python -c \"import os; print(os.path.relpath('src/a','src/b').startswith('../'), os.listdir('.'))\"",
+            "python -c \"import re; print(re.sub(r'/(\\d+)/', '/x/', '/a/12/b'))\"",
+            "python -c \"print(open('a.txt').read().count('/users/login'))\"",
+            "python -c \"open('.gitignore','a').write('.env')\"",
+            "python -c \"import os; print(os.path.exists('.env'))\"",
+            "node -e \"const fs=require('fs'); fs.writeFileSync('src/r.js','app.get(\\\"/home/page\\\")')\"",
+            "node -e \"const fs=require('fs'); let s=fs.readFileSync('a.txt','utf8'); s=s.replace('../utils/x','../utils/y'); fs.writeFileSync('a.txt',s)\"",
+            "node -e \"const p=require('path'); console.log(p.join('a','../b'))\"",
+            "node -e \"const r=require('express').Router(); r.get('/users/:id', f)\"",
+            "node -e \"const fs=require('fs'); fs.writeFileSync('src/x.ts', `import a from '../a'`)\"",
+            "passwd --help", "diskpart /?", "Set-Service -?",
+        ] {
+            assert_eq!(reason(command, &dir), None, "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_that_writes_or_reads_outside_the_workspace_asks() {
+        let dir = workspace();
+        let mut commands: Vec<String> = ["python", "python3", "py -3", "python3.11", "uv run python", ".venv\\Scripts\\python.exe", "python -u -X utf8"]
+            .iter()
+            .map(|p| format!("{p} -c \"open('../w.txt','w').write('x')\""))
+            .collect();
+        for command in [
+            "python -c \"import os; open(os.path.join('..','w.txt'),'w').write('x')\"",
+            "python -c \"import os; open(os.path.join(os.getcwd(),'..','w.txt'),'w').write('x')\"",
+            "node -e \"const fs=require('fs'),p=require('path'); fs.writeFileSync(p.join(process.cwd(),'..','w.txt'),'x')\"",
+            "node -e \"const fs=require('fs'),p=require('path'); fs.writeFileSync(p.resolve(__dirname, '..', 'w.txt'),'x')\"",
+            "python -c \"import os; os.chdir('..'); open('w.txt','w').write('x')\"",
+            "python -c \"from pathlib import Path; (Path('..')/'w.txt').write_text('x')\"",
+            "python -c \"from pathlib import Path; (Path.cwd().parent/'w.txt').write_text('x')\"",
+            "python -c \"import os; open(os.path.expanduser('~')+'/w.txt','w').write('x')\"",
+            "python -c \"import os; open(os.getenv('USERPROFILE')+'/w.txt','w').write('x')\"",
+            "python -c \"open('/w.txt','w').write('x')\"",
+            "python -c \"p='../w.txt'; open(p,'w').write('x')\"",
+            "python -c \"import shutil; shutil.copy('a.txt','../b.txt')\"",
+            "python -c \"import urllib.request as u; u.urlretrieve('http://x/y','../w.txt')\"",
+            "python -c \"import pandas as pd; print(pd.read_excel('../w.xlsx'))\"",
+            "ruby -e \"File.write('../w.txt','x')\"",
+            "perl -e \"open(F,'>../w.txt'); print F 'x'\"",
+            "php -r \"file_put_contents('../w.txt','x');\"",
+            "deno eval \"Deno.writeTextFileSync('../w.txt','x')\"",
+            "bun -e \"Bun.write('../w.txt','x')\"",
+            "npx tsx -e \"import fs from 'fs'; fs.writeFileSync('../w.txt','x')\"",
+            "node -p \"require('fs').readFileSync('../w.txt','utf8')\"",
+            "python - <<'EOF'\nopen('../w.txt','w').write('x')\nEOF",
+            "cat <<EOF | python\nopen('../w.txt','w').write('x')\nEOF",
+            "@'\nopen('../w.txt','w').write('x')\n'@ | python -",
+            "$code = @'\nopen('../w.txt','w').write('x')\n'@\npython -c $code",
+            "bash -c '[ -f ../a.sh ] && . ../a.sh'",
+            "[ -f ../a.txt ] && . ../a.txt",
+        ] {
+            commands.push(command.to_string());
+        }
+        for command in &commands {
+            assert!(asked(command, &dir), "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_kills_are_found_through_pipes_parentheses_and_code() {
+        let dir = workspace();
+        for command in [
+            "pgrep node | xargs kill", "lsof -ti:3000 | xargs -r kill", "lsof -ti tcp:3000 | xargs -I{} kill {}", "kill $(lsof -ti:3000)",
+            "kill (Get-NetTCPConnection -LocalPort 3000).OwningProcess", "kill (Get-Process node).Id", "Get-Process node | kill",
+            "gps node | kill", "(gps node) | spps", "Get-Process node | % { $_.Kill() }", "Get-Process node | % Kill",
+            "Get-Process node | ForEach-Object -MemberName Kill", "(Get-WmiObject Win32_Process -Filter \"Name='x'\").Terminate()",
+            "Invoke-CimMethod -InputObject $p -MethodName Terminate", "Invoke-WmiMethod -Path \"Win32_Process.Handle='1'\" -Name Terminate",
+            "python -c \"import os, signal; os.kill(1234, signal.SIGTERM)\"", "node -e \"process.kill(1234)\"",
+            "$p = Get-Process node; Stop-Process -Id $p.Id", "$p = Start-Process node -PassThru; Stop-Process -Name node",
+            "$p = Start-Process node -PassThru; $p = Get-Process x; Stop-Process -Id $p.Id", "node s.js & kill 1234",
+            "fuser -k 3000/tcp",
+            "$p = Start-Process node -PassThru; $p += Get-Process x; Stop-Process -Id $p.Id",
+            "$p = Start-Process node -PassThru; foreach ($p in Get-Process node) { Stop-Process -Id $p.Id }",
+            "node s.js & PID=$!; read PID; kill $PID",
+            "$p = Start-Process node -PassThru; kill $p -n explorer", "Invoke-CimMethod -InputObject (Get-CimInstance Win32_Process) -MethodName Terminate",
+        ] {
+            assert!(asked(command, &dir), "{command}");
+        }
+        for command in ["kill -0 1234", "kill -l", "kill -s 0 12", "python -c \"import os; os.kill(1234, 0)\"", "man kill", "node scripts/kill.js"] {
+            assert_eq!(reason(command, &dir), None, "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stopping_what_the_same_command_started_is_not_asked() {
+        let dir = workspace();
+        for command in [
+            "$p = Start-Process node -ArgumentList 'server.js' -PassThru; Start-Sleep 2; Stop-Process -Id $p.Id",
+            "$p = Start-Process python -ArgumentList '-m','http.server','8123' -PassThru -WindowStyle Hidden; Stop-Process -Id $p.Id -Force",
+            "$p = Start-Process npm -ArgumentList 'run dev' -PassThru; Start-Sleep 5; $p.Kill()",
+            "$p = Start-Process node server.js -PassThru; try { curl.exe -s localhost:3000 } finally { Stop-Process $p }",
+            "$srv = Start-Process node server.js -PassThru; $srv | Stop-Process",
+            "node server.js & SERVER_PID=$!; sleep 1; curl -s localhost:3000; kill $SERVER_PID",
+            "npm start & sleep 3; curl localhost:3000; kill %1",
+            "python -m http.server 8000 & PID=$!; sleep 1; kill -9 $PID",
+            "bash -c 'node s.js & sleep 1; kill $!'",
+        ] {
+            assert_eq!(reason(command, &dir), None, "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_pushes_that_delete_ask_and_tag_messages_do_not() {
+        for command in [
+            "git push -d origin x", "git push origin -d x", "git push --mirror", "git push --prune origin", "git push -fu origin x",
+            "git tag -d v1", "git tag -f v1", "git tag -af v1 -m x",
+        ] {
+            assert!(is_delete_command(command), "{command}");
+        }
+        for command in [
+            "git tag -a v1.2 -m \"- add foo\"", "git tag -a v1.0 -m \"-fixed things\"", "git tag v1 -m '-default change'",
+            "git tag -am '-fix' v1", "git tag --sort=-creatordate", "git tag -l", "git push -u origin feature/fix-d",
+            "git push origin feature/-d", "git push --follow-tags origin main", "git push -o ci.skip origin main",
+        ] {
+            assert!(!is_delete_command(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn more_secret_file_names_and_fewer_false_ones() {
+        let dir = workspace();
+        let opts = SensitivePathOptions { case_insensitive: true };
+        for secret in [
+            ".kube/config", ".docker/config.json", "service-account.json", "k/service-account-prod.json", "serviceAccountKey.json",
+            "client_secret.json", "client_secret_123.apps.json", "secrets.yaml", "secrets.yml", "secrets.toml",
+            ".streamlit/secrets.toml", ".pgpass", ".htpasswd", "vault.kdbx", "prod.env", "app.env", ".cargo/credentials",
+            ".cargo/credentials.toml", "private.pem", "ca-key.pem", "public-private.pem",
+        ] {
+            assert!(is_secret_relative_path(secret, opts), "{secret}");
+        }
+        for plain in [
+            "ca.pem", "cacert.pem", "certs/ca-bundle.pem", "public.pem", "public_key.pem", "id_rsa.pub", ".env.d.ts", ".env.defaults",
+            ".env.example", ".env.sample", ".env.template", ".env.example.local", "example.env", "sample.env", "src/env.ts",
+            "env.d.ts", ".kube/config.go", "docker/config.json", "kube/config",
+        ] {
+            assert!(!is_secret_relative_path(plain, opts), "{plain}");
+        }
+        std::fs::write(dir.join("slides.key"), b"PK\x03\x04rest").unwrap();
+        // `{` · `<` 로 시작해도 키일 수 있다.
+        std::fs::write(dir.join("jwk.key"), "{\"kty\": \"RSA\"}").unwrap();
+        std::fs::write(dir.join("rsa.key"), "<RSAKeyValue></RSAKeyValue>").unwrap();
+        std::fs::write(dir.join("tls.key"), "-----BEGIN PRIVATE KEY-----\n").unwrap();
+        for (name, secret) in [("slides.key", false), ("jwk.key", true), ("rsa.key", true), ("tls.key", true), ("server.key", true), ("missing.key", true)] {
+            assert_eq!(tool_reads_secret(&json!({ "path": name }), &dir, &[]), secret, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_secret_named_by_wildcard_library_or_option_asks_and_folder_sweeps_do_not() {
+        let dir = workspace();
+        for command in [
+            "Get-Content .e*", "cat .en?", "Get-Content *.key", "bash -c 'cat .e*'", "findstr /s KEY .env*",
+            "python -c \"from dotenv import dotenv_values;print(dotenv_values('.env'))\"", "openssl rsa -in server.key -text",
+            "openssl pkey -in=server.key", "node -e \"console.log(require('fs').readFileSync('.env','utf8'))\"",
+            "python -c \"import pathlib;print(pathlib.Path('.env').read_text())\"",
+        ] {
+            assert!(asked(command, &dir), "{command}");
+        }
+        for command in ["Select-String -Path * -Pattern KEY", "git grep KEY", "grep -r KEY .", "findstr /s KEY *", "Get-Content *.txt", "cat .*"] {
+            assert_eq!(reason(command, &dir), None, "{command}");
+        }
+        // 없는 `.env` 를 견본으로 만드는 것은 지우는 것도 내보내는 것도 없다.
+        assert!(asked("cp .env.example .env", &dir));
+        assert_eq!(reason("if (!(Test-Path .env)) { Copy-Item .env.example .env }", &dir), None);
+        std::fs::remove_file(dir.join(".env")).unwrap();
+        for command in ["cp .env.example .env", "Copy-Item .env.example .env", "copy .env.sample .env"] {
+            assert_eq!(reason(command, &dir), None, "{command}");
+        }
+        assert!(asked("cp a.txt .env", &dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 2차 검토: 한 호출에 문자열이 아주 많아도(모델이 되풀이에 빠진 경우) 판정이 곧 끝난다.
+    #[test]
+    fn many_strings_in_one_command_are_judged_quickly() {
+        let dir = workspace();
+        let many = "'a', ".repeat(20_000);
+        for code in [format!("print([{many}])"), format!("x = [{many}]"), format!("import os; print(os.path.join({many}'b'))")] {
+            let scan = scan_code(&code);
+            assert!(scan.literals.len() >= 20_000);
+            assert!(scan.literals.iter().take(20_000).enumerate().all(|(n, l)| l.before == if l.frame == usize::MAX { 0 } else { n }));
+        }
+        let started = std::time::Instant::now();
+        for command in [format!("python -c \"print([{many}])\""), format!("python -c \"x = [{many}]\"")] {
+            assert_eq!(reason(&command, &dir), None);
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_files_handed_to_a_program_and_written_names_are_not_asked() {
+        let dir = workspace();
+        for command in [
+            "node --env-file=.env app.js", "node --env-file .env app.js", "docker compose --env-file .env up -d",
+            "uvicorn app:app --env-file .env", "\"node_modules`n.env\" | Set-Content .gitignore", "'.env' | Add-Content .gitignore",
+            "if (-not (Test-Path .env)) { Copy-Item .env.example .env }", "test -f .env || cp .env.example .env",
+            "[ -f .env ] || cp .env.example .env", "[ ! -f .env ] && cp .env.example .env",
+            "if [ ! -e ./.env ]; then cp .env.example .env; fi",
+        ] {
+            assert_eq!(reason(command, &dir), None, "{command}");
+        }
+        for command in [
+            "cat .env", "'.env' | Get-Content", "if (Test-Path .env) { Copy-Item .env.example .env -Force }",
+            "test -f .env && cp .env.example .env", "if (!(Test-Path dist)) { mkdir dist }; Copy-Item .env.example .env -Force",
+        ] {
+            assert!(asked(command, &dir), "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destructive_and_protection_disabling_commands_ask() {
+        use SystemChange::*;
+        let dir = workspace();
+        for (command, kind) in [
+            ("Stop-Computer -Force", Power), ("Restart-Computer", Power), ("shutdown /s /t 0", Power),
+            ("net user bob /delete", Account), ("net users bob /delete", Account), ("docker system prune -af", Destroy),
+            ("docker compose down -v", Destroy), ("docker-compose down --volumes", Destroy), ("docker volume rm data", Destroy),
+            ("docker volume prune -f", Destroy), ("terraform destroy -auto-approve", Destroy), ("terraform -chdir=infra destroy", Destroy),
+            ("gh repo delete o/r --yes", Destroy), ("npm publish", Destroy), ("cargo publish", Destroy),
+            ("Invoke-CimMethod -InputObject (Get-CimInstance Win32_Service -Filter \"Name='zz'\") -MethodName Delete", Service),
+            ("schtasks -delete -tn zz -f", Task),
+            ("npm --prefix x publish", Destroy), ("pnpm -r publish", Destroy), ("yarn npm publish", Destroy), ("npm -f publish", Destroy), ("pnpm -F web publish", Destroy),
+            ("Set-NetFirewallProfile -Profile Domain,Public -Enabled False", Protection),
+            ("Add-MpPreference -ExclusionPath C:\\x", Protection), ("poweroff", Power),
+            ("Set-MpPreference -DisableRealtimeMonitoring $true", Protection), ("netsh advfirewall set allprofiles state off", Protection),
+            ("manage-bde -off C:", Protection), ("Set-Disk -Number 1 -IsOffline $true", Disk),
+        ] {
+            assert_eq!(system_change(command, 0), Some(kind), "{command}");
+            // `shutdown` 은 위험 명령으로도 잡힌다.
+            assert!(asked(command, &dir), "{command}");
+        }
+        for command in [
+            "reg add HKCU\\x /v a /d b /f", "schtasks /create /tn t /tr a.exe /sc daily", "Restart-Service spooler",
+            "docker compose down", "docker ps", "docker volume ls", "terraform plan -destroy", "npm publish --dry-run",
+            "cargo publish --dry-run", "gh repo view", "Set-MpPreference -DisableRealtimeMonitoring $false", "shutdown /a",
+            "netsh advfirewall show allprofiles", "manage-bde -status", "Set-Disk -Number 1 -IsOffline $false",
+        ] {
+            assert_eq!(system_change(command, 0), None, "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

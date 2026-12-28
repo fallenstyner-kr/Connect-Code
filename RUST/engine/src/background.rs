@@ -260,6 +260,11 @@ impl WorkerTaskStore {
         f(&mut store)
     }
 
+    /// 프로세스 `pid` 가 뒤에서 돌리는 작업이 남아 있는가 — 그 프로세스를 끄면 함께 사라진다.
+    pub fn has_work_of(&self, pid: u32) -> bool {
+        self.tasks.iter().any(|t| t.owner_pid == Some(pid) && matches!(t.status.as_str(), PENDING | RUNNING))
+    }
+
     /// 새 작업 생성 — `worker_task`. id 없으면 자동 부여.
     pub fn create(&mut self, title: &str, prompt: &str) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();

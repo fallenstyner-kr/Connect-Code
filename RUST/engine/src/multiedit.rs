@@ -27,6 +27,103 @@ pub(crate) fn rev_parse(dir: &Path, rev: &str) -> Option<String> {
     (out.status.success() && !id.is_empty()).then_some(id)
 }
 
+/// 저장소의 지금 상태 — 커밋이 없는 것과 git 이 답하지 못한 것을 가른다 (49차 BUG-026).
+#[derive(Debug, PartialEq)]
+pub(crate) enum HeadState {
+    Commit,
+    /// git 저장소가 아니거나 커밋이 없다.
+    NoCommit,
+    /// `.git` 은 있는데 git 이 제한 시간 안에 답하지 못했다 — 다시 하면 될 수 있다.
+    NoAnswer,
+    /// `.git` 은 있는데 git 이 이 저장소를 열지 않는다(소유자가 다름 · 손상 · git 이 설치되지 않음). git 이 말한 까닭.
+    Refused(String),
+}
+
+pub(crate) fn head_state(dir: &Path) -> HeadState {
+    let out = crate::safe_git::output_within(
+        crate::safe_git::SafeGit::new(dir).command().args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]),
+        crate::safe_git::GIT_QUICK_TIMEOUT,
+    );
+    match out {
+        Ok(o) if o.status.success() => HeadState::Commit,
+        // `--verify --quiet` 는 없는 커밋을 1 로 알린다. 그 밖의 코드는 저장소를 읽지 못한 것이다.
+        Ok(o) if o.status.code() == Some(1) => HeadState::NoCommit,
+        _ if repo_root(dir).is_none() => HeadState::NoCommit,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => HeadState::NoAnswer,
+        Err(e) => HeadState::Refused(e.to_string()),
+        Ok(o) => {
+            let said: String = String::from_utf8_lossy(&o.stderr).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(1_000).collect();
+            HeadState::Refused(if said.is_empty() { format!("git: {}", o.status) } else { said })
+        }
+    }
+}
+
+/// 워크트리로 일을 맡길 만한 저장소인가 — git 이 늦게 답한 것은 "커밋 없음" 이 아니다. git 이 열지 않는 저장소는 아니다.
+pub(crate) fn may_use_worktree(dir: &Path) -> bool {
+    matches!(head_state(dir), HeadState::Commit | HeadState::NoAnswer)
+}
+
+/// git 이 이 저장소를 열지 않는다는 말 — (모델에게, 사용자에게).
+pub(crate) fn refused_text(why: &str) -> String {
+    crate::i18n::tr(
+        &format!("git 이 이 저장소를 열지 않아 하위 에이전트에게 맡기지 않았습니다 ({why})"),
+        &format!("git does not open this repository, so nothing was handed to sub-agents ({why})"),
+    )
+}
+
+/// `dir` 이 속한 저장소의 맨 위 폴더 — git 프로세스를 띄우지 않고 `.git` 을 찾는다.
+pub(crate) fn repo_root(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|d| d.join(".git").exists())
+}
+
+/// 빌드·캐시가 만드는 폴더와 파일 — 잃은 파일로 알리지 않는다.
+fn is_build_output(path: &str) -> bool {
+    const FOLDERS: &[&str] = &[
+        "target", "node_modules", "dist", "build", "out", "bin", "obj", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+        ".venv", "venv", "env", ".gradle", ".next", ".nuxt", ".turbo", ".parcel-cache", "coverage", ".cache", ".tox", "logs", "vendor",
+        ".connect-code",
+    ];
+    let mut parts: Vec<&str> = path.split('/').collect();
+    // `폴더/` 로 끝나면 마지막 조각이 비어 있다. 아니면 마지막은 파일 이름이다.
+    let name = parts.pop().unwrap_or_default();
+    parts.iter().any(|p| FOLDERS.iter().any(|f| p.eq_ignore_ascii_case(f)))
+        || [".pyc", ".pyo", ".class", ".o", ".obj", ".pdb", ".log", ".tmp", ".swp"].iter().any(|e| name.ends_with(e))
+        || [".DS_Store", "Thumbs.db", "desktop.ini", ".coverage"].contains(&name)
+}
+
+/// 워크트리에서 git 이 무시하는 이름으로 새로 생긴 것 — 커밋되지 않아 병합에 실리지 않는다(49차 BUG-026).
+/// 워크트리는 새로 꺼낸 것이라 여기 있는 것은 하위 에이전트가 만든 것이다. 무시되는 폴더는 `이름/` 한 줄이다.
+/// git 이 답하지 못하면 `None` — "없음" 이 아니다.
+pub(crate) fn ignored_new_files(wt: &Path) -> Option<Vec<String>> {
+    let out = crate::safe_git::output_within(
+        crate::safe_git::SafeGit::new(wt).command().args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"]),
+        crate::safe_git::GIT_QUICK_TIMEOUT,
+    )
+    .ok()
+    .filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).split('\0').filter(|p| !p.is_empty() && !is_build_output(p)).map(str::to_string).collect())
+}
+
+/// 결과 문구에 싣는 이름 목록 — 길면 줄인다.
+pub(crate) fn short_list(names: &[String], keep: usize) -> String {
+    let shown = names.iter().take(keep).map(String::as_str).collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(keep) {
+        0 => shown,
+        more => format!("{shown} (+{more} more)"),
+    }
+}
+
+/// `.gitmodules` 에 적힌 하위 모듈 폴더(저장소 맨 위 기준). 워크트리에는 내용이 없어 거기서 한 일은 커밋되지 않는다.
+pub(crate) fn submodule_paths(repo_root: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(repo_root.join(".gitmodules")) else { return Vec::new() };
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == "path")
+        .map(|(_, value)| value.trim().trim_matches('"').to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
 /// 커밋·병합에 붙이는 `-c` 인자 — 원본 `commitWorktreeChanges` 처럼 인라인 identity · gpgsign 덮어쓰기로
 /// 전역 git 설정에 기대지 않는다. 사용자의 이름 · 이메일이 있으면 그대로 쓰고(작성자 보존), 없는 것만 채운다.
 pub(crate) fn commit_config_args(dir: &Path) -> Vec<String> {
@@ -45,6 +142,38 @@ pub(crate) fn commit_config_args(dir: &Path) -> Vec<String> {
     }
     args
 }
+
+/// 워크트리의 git 폴더(`<저장소>/.git/worktrees/<이름>`).
+fn worktree_git_dir(wt: &Path) -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string(wt.join(".git")).ok()?;
+    Some(wt.join(text.trim().strip_prefix("gitdir:")?.trim()))
+}
+
+/// `commit` 을 `branch` 에 병합해도 바뀌는 것이 없는가 — 이미 들어 있거나 squash · cherry-pick · `stash apply` 로 가져왔다.
+/// git 이 답하지 않거나 충돌하면 아니다.
+fn brings_nothing(dir: &Path, branch: &str, commit: &str) -> bool {
+    let git = |args: &[&str]| {
+        let out = crate::safe_git::output_within(crate::safe_git::SafeGit::new(dir).command().args(args), crate::safe_git::GIT_QUICK_TIMEOUT).ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let branch = format!("refs/heads/{branch}");
+    if git(&["merge-base", "--is-ancestor", commit, &branch]).is_some() {
+        return true;
+    }
+    let merged = git(&["merge-tree", "--write-tree", &branch, commit]);
+    merged.is_some() && merged == git(&["rev-parse", &format!("{branch}^{{tree}}")])
+}
+
+/// `commit` 을 담고 있는 브랜치.
+fn branch_holding(dir: &Path, commit: &str) -> Option<String> {
+    let args = ["for-each-ref", "--count=1", "--format=%(refname:short)", "--contains", commit, "refs/heads"];
+    let out = crate::safe_git::output_within(crate::safe_git::SafeGit::new(dir).command().args(args), crate::safe_git::GIT_QUICK_TIMEOUT).ok()?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !name.is_empty()).then_some(name)
+}
+
+/// `work_left_elsewhere` 가 `git stash` 로 치워 둔 것에 붙이는 머리.
+pub(crate) const STASH: &str = "git stash ";
 
 /// 워크트리 관리자 — 작업별 임시 디렉터리.
 pub struct WorktreeManager {
@@ -75,6 +204,7 @@ impl WorktreeManager {
         let dir = self.root.join(id);
         let branch = format!("connect-medit/{id}");
         let path = dir.to_string_lossy().to_string();
+        let existed = dir.exists();
         // plan/11 N-4: 제한 시간 안에 못 끝나면 아래의 "평범한 폴더" 폴백으로 간다.
         let why = match crate::safe_git::output_within(
             crate::safe_git::SafeGit::new(&self.workspace)
@@ -85,10 +215,123 @@ impl WorktreeManager {
         ) {
             Ok(out) if out.status.success() => return (dir, Ok(branch)),
             Ok(out) => String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect(),
-            Err(e) => e.to_string(),
+            Err(e) => {
+                // 도중에 끊긴 git 이 반쯤 꺼낸 폴더와 브랜치 — 아직 아무도 쓰지 않았다. 남기면 하위 에이전트의 결과로 보인다.
+                if !existed {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    let tidy = |args: &[&str]| {
+                        crate::safe_git::output_within(crate::safe_git::SafeGit::new(&self.workspace).command().args(args), crate::safe_git::GIT_QUICK_TIMEOUT).is_ok()
+                    };
+                    // 여전히 답하지 않으면 거듭 기다리지 않는다. `-d` 는 HEAD 에 있는 것만 지운다.
+                    let _ = tidy(&["worktree", "prune"]) && tidy(&["branch", "-d", branch.as_str()]);
+                }
+                e.to_string()
+            }
         };
         let _ = std::fs::create_dir_all(&dir);
         (dir, Err(why))
+    }
+
+    /// 하위 에이전트가 브랜치를 새로 만들거나 옮겨 갔으면 그 커밋까지 병합할 브랜치에 담고 돌아온다 — 병합은 `branch` 만
+    /// 보므로, 그대로 두면 작업이 말없이 사라진다. 두 브랜치가 갈라졌으면 어느 쪽도 버리지 않고 사유를 돌려준다.
+    pub(crate) fn return_to_branch(wt: &Path, branch: &str) -> Result<(), String> {
+        let wanted = format!("refs/heads/{branch}");
+        let head = worktree_git_dir(wt)
+            .and_then(|dir| std::fs::read_to_string(dir.join("HEAD")).ok())
+            .map(|text| text.trim().trim_start_matches("ref:").trim().to_string());
+        if head.as_deref() == Some(wanted.as_str()) {
+            return Ok(());
+        }
+        let git = |args: &[&str]| {
+            crate::safe_git::output_within(crate::safe_git::SafeGit::new(wt).command().args(args), crate::safe_git::GIT_HEAVY_TIMEOUT)
+                .map_err(|e| format!("git {} failed: {e}", args[0]))
+        };
+        let holds = |older: &str, newer: &str| git(&["merge-base", "--is-ancestor", older, newer]).map(|o| o.status.success());
+        let gone = git(&["rev-parse", "--verify", "--quiet", &wanted])?.status.code() == Some(1);
+        let out = if gone || holds(&wanted, "HEAD")? {
+            git(&["checkout", "-q", "-B", branch])?
+        } else if holds("HEAD", &wanted)? {
+            git(&["checkout", "-q", branch])?
+        } else {
+            let on = head.unwrap_or_else(|| "HEAD".into());
+            return Err(format!("the sub-agent ended on {}, which does not contain its earlier commits on {branch}", on.trim_start_matches("refs/heads/")));
+        };
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(format!("git checkout {branch} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+
+    /// 하위 에이전트가 이 워크트리에서 커밋했거나 `git stash` 로 치워 두었지만 `branch` 에 들어 있지 않은 것 — 브랜치 이름,
+    /// stash 는 `STASH` + 번호. 병합은 `branch` 만 보므로 알리지 않으면 "완료" 인데 작업이 없다. 브랜치 없이 커밋한 것은
+    /// 워크트리를 지우면 git 이 버리므로 브랜치(`<branch>-left`)를 만들어 붙든다. 옮겨 다닌 자취는 워크트리의 HEAD 기록에 있다.
+    pub(crate) fn work_left_elsewhere(wt: &Path, branch: &str) -> Vec<String> {
+        let Some(git_dir) = worktree_git_dir(wt) else { return Vec::new() };
+        let read = |file: std::path::PathBuf| String::from_utf8_lossy(&std::fs::read(file).unwrap_or_default()).into_owned();
+        let log = read(git_dir.join("logs").join("HEAD"));
+        let (mut made, mut places, mut been) = (std::collections::HashSet::new(), std::collections::BTreeMap::new(), std::collections::HashSet::new());
+        for (ids, what) in log.lines().filter_map(|line| line.split_once('\t')) {
+            been.extend(ids.split(' ').take(2));
+            if let Some((from, to)) = what.strip_prefix("checkout: moving from ").and_then(|m| m.split_once(" to ")) {
+                // 자리마다 거기 있던 마지막 커밋.
+                places.extend([from, to].into_iter().zip(ids.split(' ')));
+            } else if !what.starts_with("reset:") && !what.ends_with("Fast-forward") {
+                made.extend(ids.split(' ').nth(1));
+            }
+        }
+        let is_id = |place: &str| place.len() >= 40 && place.chars().all(|c| c.is_ascii_hexdigit());
+        // `이름~1` · `이름@{1}` 을 꺼내 본 자리는 브랜치가 아니다 — git 은 `refs/heads/이름~1` 도 풀어 준다.
+        let tip_of = |place: &str| {
+            let is_name = !place.contains(['~', '^', ':']) && !place.contains("@{");
+            is_name.then(|| rev_parse(wt, &format!("refs/heads/{place}"))).flatten()
+        };
+        let mut left: Vec<String> = Vec::new();
+        for (place, last) in places.iter().map(|(p, last)| (*p, *last)).filter(|(p, _)| *p != branch) {
+            let now = if is_id(place) { None } else { tip_of(place) };
+            let tip = now.clone().unwrap_or_else(|| last.to_string());
+            if !made.contains(tip.as_str()) || brings_nothing(wt, branch, &tip) {
+                continue;
+            }
+            // 그 이름의 브랜치가 없으면 이름을 바꿨거나(그 커밋을 담은 브랜치가 있다) 버린 것이다.
+            let name = if now.is_some() { Some(place.to_string()) } else { branch_holding(wt, &tip) };
+            if name.is_some() || !is_id(place) {
+                left.extend(name.filter(|name| !left.contains(name)));
+                continue;
+            }
+            let number = left.iter().filter(|name| name.starts_with(&format!("{branch}-left"))).count() + 1;
+            let keep = if number == 1 { format!("{branch}-left") } else { format!("{branch}-left-{number}") };
+            let kept = crate::safe_git::output_within(
+                crate::safe_git::SafeGit::new(wt).command().args(["branch", keep.as_str(), tip.as_str()]),
+                crate::safe_git::GIT_QUICK_TIMEOUT,
+            );
+            left.push(if kept.is_ok_and(|o| o.status.success()) { keep } else { tip });
+        }
+        // stash 는 저장소가 함께 쓰는 목록 하나뿐이다 — 이 워크트리가 생긴 뒤 여기서 쓴 브랜치에서 치운 것만 고른다.
+        let made_at = |ids: &str| ids.rsplit(' ').nth(1).and_then(|at| at.parse::<i64>().ok());
+        let born = log.lines().next().and_then(|line| made_at(line.split('\t').next()?));
+        let common = git_dir.join(read(git_dir.join("commondir")).trim());
+        for (ids, what) in read(common.join("logs/refs/stash")).lines().filter_map(|line| line.split_once('\t')) {
+            let Some((on, _)) = what.strip_prefix("WIP on ").or(what.strip_prefix("On ")).and_then(|rest| rest.split_once(':')) else { continue };
+            // 옛 git 은 브랜치 이름의 마지막 마디만 적는다.
+            let here = match on {
+                // 이 워크트리가 브랜치를 떠난 적이 없으면 사용자가 자기 폴더에서 치운 것이다.
+                "(no branch)" => places.keys().any(|p| is_id(p)),
+                // `origin/main` 을 꺼내 본 것은 사용자의 `main` 과 상관없다.
+                _ => places.keys().chain([&branch]).any(|p| *p == on || p.rsplit('/').next() == Some(on) && tip_of(p).is_some()),
+            };
+            let Some(id) = ids.split(' ').nth(1).filter(|_| here && made_at(ids) >= born) else { continue };
+            // 다른 곳에서 치운 것이면 이 워크트리가 거친 커밋 위에 있지 않다.
+            if !rev_parse(wt, &format!("{id}^1")).is_some_and(|base| been.contains(base.as_str())) {
+                continue;
+            }
+            // 새 파일은 셋째 부모에 따로 있어 병합 결과로는 보이지 않는다.
+            if rev_parse(wt, &format!("{id}^3")).is_some() || !brings_nothing(wt, branch, id) {
+                // 숫자뿐인 번호는 git 이 `stash@{n}` 으로 읽는다.
+                let len = id.find(|c: char| c.is_ascii_alphabetic()).map_or(id.len(), |at| (at + 1).max(12));
+                left.push(format!("{STASH}{}", &id[..len]));
+            }
+        }
+        left
     }
 
     /// 워크트리 내부의 변경을 `git add -A` + `git commit` 으로 브랜치에 기록하고 변경 파일 목록을 반환한다.
@@ -268,7 +511,11 @@ pub struct SubagentResult {
     pub task_id: String,
     /// `completed` · `failed`.
     pub status: String,
+    /// 일한 폴더. 끝난 뒤 지웠으면 빈 글이다.
     pub worktree_path: String,
+    /// 바꾼 것을 담은 브랜치. 바꾼 것이 없으면 빈 글이다.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub branch: String,
     pub message: String,
     pub error: Option<String>,
     /// 리뷰 라운드 수.
@@ -307,6 +554,7 @@ impl SubagentRunner {
             task_id: task_id.to_string(),
             status: if ok { "completed" } else { "failed" }.to_string(),
             worktree_path: wt.to_string_lossy().into_owned(),
+            branch: String::new(),
             message: output.clone(),
             error: if ok { None } else { Some(output) },
             rounds: 1,

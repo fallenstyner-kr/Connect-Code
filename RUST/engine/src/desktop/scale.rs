@@ -70,6 +70,109 @@ pub fn encode(frame: &Frame, max_edge: u32, quality: Option<f32>) -> Result<(&'s
 /// plan2 P2-25: 첨부 이미지의 긴 변 한도와 크기 목표. 이 안이면 원본을 그대로 보낸다.
 const ATTACH_MAX_EDGE: u32 = 1_568;
 const ATTACH_MAX_BYTES: usize = 1_500_000;
+/// 이보다 화소가 많은 그림은 풀지도 보내지도 않는다(압축 폭탄).
+pub const MAX_PIXELS: u64 = 50_000_000;
+
+/// 파일 머리로 본 형식 — 확장자가 틀린 그림(이름만 `.png` 인 BMP)을 가린다.
+pub fn content_mime(bytes: &[u8]) -> Option<&'static str> {
+    const MARKS: &[(&[u8], &str)] = &[
+        (b"\x89PNG", "image/png"),
+        (b"\xFF\xD8\xFF", "image/jpeg"),
+        (b"GIF8", "image/gif"),
+        (b"BM", "image/bmp"),
+        (b"II*\0", "image/tiff"),
+        (b"MM\0*", "image/tiff"),
+        (b"\0\0\x01\0", "image/x-icon"),
+    ];
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return Some("image/webp");
+    }
+    MARKS.iter().find(|(mark, _)| bytes.starts_with(mark)).map(|(_, mime)| *mime)
+}
+
+/// 그림의 가로·세로 — 화소는 풀지 않는다. 읽지 못하면 `None`.
+pub fn pixel_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if let Some(meta) = crate::image_sniff::sniff(bytes) {
+        return Some((meta.width, meta.height));
+    }
+    #[cfg(windows)]
+    return super::windows::wic::size(bytes);
+    #[cfg(not(windows))]
+    None
+}
+
+/// TIFF 에 든 장 수. TIFF 가 아니면 0.
+pub fn tiff_pages(bytes: &[u8]) -> u32 {
+    let Some(tiff) = Tiff::new(bytes) else { return 0 };
+    let (mut at, mut pages) = (tiff.u32_at(4).unwrap_or(0) as usize, 0);
+    while at != 0 && pages < 1_000 {
+        let Some(count) = tiff.u16_at(at) else { break };
+        pages += 1;
+        at = tiff.u32_at(at + 2 + usize::from(count) * 12).unwrap_or(0) as usize;
+    }
+    pages
+}
+
+/// TIFF 머리(EXIF 도 같은 모양)를 읽는다.
+struct Tiff<'a> {
+    bytes: &'a [u8],
+    little: bool,
+}
+
+impl<'a> Tiff<'a> {
+    fn new(bytes: &'a [u8]) -> Option<Self> {
+        let little = bytes.starts_with(b"II*\0");
+        (little || bytes.starts_with(b"MM\0*")).then_some(Self { bytes, little })
+    }
+
+    fn u16_at(&self, i: usize) -> Option<u16> {
+        let b = self.bytes.get(i..i + 2)?;
+        Some(if self.little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    }
+
+    fn u32_at(&self, i: usize) -> Option<u32> {
+        let b = self.bytes.get(i..i + 4)?;
+        let raw = [b[0], b[1], b[2], b[3]];
+        Some(if self.little { u32::from_le_bytes(raw) } else { u32::from_be_bytes(raw) })
+    }
+
+    /// 첫 IFD 의 방향 표지(1~8), 없으면 0.
+    fn orientation(&self) -> u16 {
+        let Some(ifd) = self.u32_at(4).map(|v| v as usize) else { return 0 };
+        let count = self.u16_at(ifd).unwrap_or(0).min(64);
+        (0..usize::from(count))
+            .map(|n| ifd + 2 + n * 12)
+            .find(|&entry| self.u16_at(entry) == Some(0x0112))
+            .and_then(|entry| self.u16_at(entry + 8))
+            .unwrap_or(0)
+    }
+}
+
+/// 방향 표지를 바로 세우는 시계 방향 90° 회전 횟수. 뒤집힌 방향은 `None`.
+fn turns_for(orientation: u16) -> Option<u8> {
+    match orientation {
+        0 | 1 => Some(0),
+        3 => Some(2),
+        6 => Some(1),
+        8 => Some(3),
+        _ => None,
+    }
+}
+
+/// 아이콘에 든 것 중 가장 큰 그림의 `(순번, 바이트)` — 첫 장은 흔히 16×16 이다.
+fn largest_icon(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    let count = usize::from(u16::from_le_bytes([*bytes.get(4)?, *bytes.get(5)?]));
+    let entries = (0..count.min(256)).filter_map(|i| {
+        let e = bytes.get(6 + 16 * i..22 + 16 * i)?;
+        let edge = |v: u8| if v == 0 { 256u32 } else { u32::from(v) };
+        let depth = u16::from_le_bytes([e[6], e[7]]);
+        let size = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as usize;
+        let start = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as usize;
+        let data = bytes.get(start..start.checked_add(size)?)?;
+        Some(((edge(e[0]) * edge(e[1]), depth), i as u32, data))
+    });
+    entries.max_by_key(|(key, ..)| *key).map(|(_, index, data)| (index, data))
+}
 
 /// 큰 첨부 이미지를 줄인 JPEG — 줄일 필요가 없거나, 읽지 못하면 `None`(원본 사용). 화소가 한도 안이면
 /// 바이트가 줄어들 때만 바꾼다(화소가 넘으면 비전 토큰이 문제라 크기와 무관하게 줄인다).
@@ -78,24 +181,60 @@ pub fn shrink_for_model(bytes: &[u8]) -> Option<Vec<u8>> {
     #[cfg(windows)]
     {
         // 다시 인코딩하면 EXIF 가 사라진다 — 방향 표지는 미리 돌리고, 뒤집힌 방향은 손대지 않는다.
-        let turns = match exif_orientation(bytes) {
-            0 | 1 => 0,
-            3 => 2,
-            6 => 1,
-            8 => 3,
-            _ => return None,
-        };
+        let turns = turns_for(exif_orientation(bytes))?;
         let wide = crate::image_sniff::sniff(bytes).is_some_and(|m| m.width.max(m.height) > ATTACH_MAX_EDGE);
         if !wide && bytes.len() <= ATTACH_MAX_BYTES {
             return None;
         }
-        let (width, height, bgra) = super::windows::wic::decode(bytes, turns)?;
+        let (width, height, bgra) = super::windows::wic::decode(bytes, 0, turns)?;
         let (w, h, rgb) = downscale_to_rgb(&Frame { width, height, bgra }, ATTACH_MAX_EDGE);
         let mut jpeg = super::windows::wic::jpeg(w, h, &rgb, 0.8).ok()?;
         if jpeg.len() > ATTACH_MAX_BYTES {
             jpeg = super::windows::wic::jpeg(w, h, &rgb, 0.6).ok()?;
         }
         (wide || jpeg.len() < bytes.len()).then_some(jpeg)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+/// 서버가 받지 않는 형식(BMP·TIFF·ICO)을 PNG 로 — 크면 줄이고, PNG 가 커지면 JPEG 로. 읽지 못하거나
+/// Windows 밖이면 `None`.
+pub fn convert_for_model(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    #[cfg(windows)]
+    {
+        let (mut index, mut turns) = (0, 0);
+        match content_mime(bytes) {
+            Some("image/x-icon") => {
+                let (largest, data) = largest_icon(bytes)?;
+                // PNG 로 든 아이콘은 그대로 보낼 수 있다(WIC 는 32비트가 아닌 PNG 아이콘을 읽지 못한다).
+                if content_mime(data) == Some("image/png") {
+                    let (w, h) = pixel_size(data)?;
+                    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+                        return None;
+                    }
+                    return Some(match shrink_for_model(data) {
+                        Some(jpeg) => ("image/jpeg", jpeg),
+                        None => ("image/png", data.to_vec()),
+                    });
+                }
+                index = largest;
+            }
+            // 뒤집힌 방향은 드물어 그대로 둔다.
+            Some("image/tiff") => turns = Tiff::new(bytes).and_then(|t| turns_for(t.orientation())).unwrap_or(0),
+            _ => {}
+        }
+        let (width, height, bgra) = super::windows::wic::decode(bytes, index, turns)?;
+        let frame = Frame { width, height, bgra };
+        let (png, w, h) = to_png(&frame, ATTACH_MAX_EDGE).ok()?;
+        if png.len() <= ATTACH_MAX_BYTES {
+            return Some(("image/png", png));
+        }
+        let (_, _, rgb) = downscale_to_rgb(&frame, ATTACH_MAX_EDGE);
+        super::windows::wic::jpeg(w, h, &rgb, 0.85).ok().map(|jpeg| ("image/jpeg", jpeg))
     }
     #[cfg(not(windows))]
     {
@@ -112,22 +251,7 @@ fn exif_orientation(bytes: &[u8]) -> u16 {
     if !bytes.starts_with(&[0xFF, 0xD8]) {
         return 0;
     }
-    let tiff = &bytes[at + 6..];
-    let little = tiff.starts_with(b"II");
-    let u16_at = |i: usize| tiff.get(i..i + 2).map(|b| if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
-    let u32_at = |i: usize| {
-        tiff.get(i..i + 4).map(|b| {
-            let raw = [b[0], b[1], b[2], b[3]];
-            if little { u32::from_le_bytes(raw) } else { u32::from_be_bytes(raw) }
-        })
-    };
-    let Some(ifd) = u32_at(4).map(|v| v as usize) else { return 0 };
-    let count = u16_at(ifd).unwrap_or(0).min(64);
-    (0..usize::from(count))
-        .map(|n| ifd + 2 + n * 12)
-        .find(|&entry| u16_at(entry) == Some(0x0112))
-        .and_then(|entry| u16_at(entry + 8))
-        .unwrap_or(0)
+    Tiff::new(&bytes[at + 6..]).map_or(0, |tiff| tiff.orientation())
 }
 
 /// 프레임 → PNG(축소 포함). 반환: (png 바이트, 너비, 높이).

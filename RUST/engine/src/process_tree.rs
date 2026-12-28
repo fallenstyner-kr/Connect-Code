@@ -135,6 +135,22 @@ impl Drop for Held {
     }
 }
 
+/// `pid` 프로세스가 만들어진 때. 볼 수 없으면 `None`.
+pub fn started_at(pid: u32) -> Option<std::time::SystemTime> {
+    /// 1601-01-01 부터 1970-01-01 까지의 100ns 단위.
+    const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let since = Held::open(pid)?.created.checked_sub(UNIX_EPOCH_TICKS)?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(since * 100))
+}
+
+/// 데스크톱 창의 작업 객체에서 빠져나간 프로세스를 띄운다 — 창을 닫아도 함께 끝나지 않는다.
+/// 바깥 작업이 빠져나가는 것을 허용하지 않으면 그냥 띄운다.
+pub fn spawn_outside_job(command: &mut std::process::Command, flags: u32) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB).spawn().or_else(|_| command.creation_flags(flags).spawn())
+}
+
 /// `pid` 와 그 자손을 모두 끝낸다.
 pub fn kill(pid: u32) {
     let Some(root) = Held::open(pid) else { return };

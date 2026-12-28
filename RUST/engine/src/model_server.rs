@@ -647,6 +647,9 @@ mod tests {
             let asked = String::from_utf8_lossy(&buf);
             let body = if asked.starts_with("POST ") { r#"{"choices":[{"message":{"role":"assistant","content":"ANSWER-FROM-STARTED-SERVER"},"finish_reason":"stop"}]}"#.to_string() } else { body };
             let _ = write!(stream, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            // 요청을 다 읽지 않고 닫으면 연결이 재설정되어 보낸 답까지 잃는다.
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            while stream.read(&mut buf).unwrap_or(0) > 0 {}
         }
     }
 

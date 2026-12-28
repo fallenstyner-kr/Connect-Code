@@ -96,6 +96,22 @@ pub fn integral_numbers(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// 스키마가 숫자라고 한 자리에 글자로 온 숫자(`"300"`)를 숫자로 바꾼다. 도구는 숫자로만 읽어, 값이 있는데도
+/// 말없이 기본값을 썼다(`image_create` 의 `width: "30"` 이 1 이 됐다).
+pub fn numbers_from_text(schema: &serde_json::Value, input: &mut serde_json::Value) {
+    use serde_json::Value;
+    match input {
+        Value::Object(map) => map.iter_mut().for_each(|(key, value)| numbers_from_text(&schema["properties"][key.as_str()], value)),
+        Value::Array(items) => items.iter_mut().for_each(|item| numbers_from_text(&schema["items"], item)),
+        Value::String(text) if schema["type"] == "number" || schema["type"] == "integer" => {
+            if let Some(number) = text.trim().parse::<f64>().ok().filter(|n| n.is_finite()) {
+                *input = integral_numbers(&Value::from(number));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// 스키마 키 casing 복원 — 원본 `restoreSchemaKeyCasing`.
 /// `normalize_tool_input` 이 snake_case로 바꾼 톱-레벨 키 중,
 /// 스키마가 camelCase로 선언한 것을 원래 spelling으로 복원.
@@ -136,6 +152,17 @@ mod tests {
         assert_eq!(input["ratio"].as_f64(), Some(0.5));
     }
     use serde_json::json;
+
+    #[test]
+    fn numbers_written_as_text_become_numbers_where_the_schema_asks_for_one() {
+        let schema = json!({ "properties": {
+            "width": { "type": "number" }, "name": { "type": "string" },
+            "rows": { "type": "array", "items": { "properties": { "line": { "type": "integer" } } } }
+        } });
+        let mut input = json!({ "width": " 30 ", "name": "30", "other": "5", "rows": [{ "line": "7" }, { "line": "x" }] });
+        numbers_from_text(&schema, &mut input);
+        assert_eq!(input, json!({ "width": 30, "name": "30", "other": "5", "rows": [{ "line": 7 }, { "line": "x" }] }));
+    }
 
     #[test]
     fn to_snake_case_rules() {

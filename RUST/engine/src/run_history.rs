@@ -66,6 +66,9 @@ pub struct RunRecord {
     pub elapsed_ms: Option<u64>,
     #[serde(default, rename = "tokensPerSec")]
     pub tokens_per_sec: Option<f64>,
+    /// 이 실행을 돌리는 엔진 프로세스 — 호스트가 엔진을 끈 뒤 그 실행만 닫는다.
+    #[serde(default)]
+    pub pid: u32,
 }
 
 /// 통합 로그 디렉터리 — `exec_log::resolve_logs_dir` 사용.
@@ -77,6 +80,8 @@ fn log_dir(ws: &Path) -> std::path::PathBuf {
 pub struct RunHistory {
     records: Vec<RunRecord>,
     workspace: std::path::PathBuf,
+    /// 이 객체가 바꾼 실행 — 저장할 때 이것만 적는다.
+    touched: std::collections::HashSet<String>,
 }
 
 impl RunHistory {
@@ -93,6 +98,7 @@ impl RunHistory {
         RunHistory {
             records,
             workspace: workspace.to_path_buf(),
+            touched: Default::default(),
         }
     }
 
@@ -100,6 +106,7 @@ impl RunHistory {
         RunHistory {
             records: Vec::new(),
             workspace: workspace.to_path_buf(),
+            touched: Default::default(),
         }
     }
 
@@ -128,6 +135,7 @@ impl RunHistory {
                 ttft_ms: None,
                 elapsed_ms: None,
                 tokens_per_sec: None,
+                pid: std::process::id(),
             });
         let rec = with_entry(rec, "run-start", &safe_req, 0);
         self.upsert(rec);
@@ -137,6 +145,7 @@ impl RunHistory {
     /// 호출마다 이력 파일 전체를 다시 쓰지 않는다.
     pub fn add_tools(&mut self, run_id: &str, tools: Vec<(String, u32)>) {
         if let Some(r) = self.records.iter_mut().find(|r| r.run_id == run_id) {
+            self.touched.insert(run_id.to_string());
             r.timeline.extend(tools.into_iter().map(|(text, turn)| RunTimelineEntry {
                 kind: "tool".to_string(),
                 text: crate::exec_log::redact_secrets(&text),
@@ -168,7 +177,24 @@ impl RunHistory {
         }
     }
 
+    /// 호스트가 실행 중인 엔진 `pid` 를 강제로 끈 뒤 부른다 — 그 엔진이 이 폴더에서 끝을 적지 못한 실행을
+    /// `stop_reason` 으로 닫는다. 다른 창의 실행은 건드리지 않는다.
+    pub fn finish_interrupted(&mut self, pid: u32, stop_reason: &str) {
+        let workspace = workspace_key(&self.workspace.to_string_lossy());
+        let Some(last) = self
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.pid == pid && r.stop_reason.is_empty() && workspace_key(&r.workspace) == workspace)
+        else {
+            return;
+        };
+        let (run_id, iterations) = (last.run_id.clone(), last.iterations);
+        self.finish(&run_id, stop_reason, "", iterations);
+    }
+
     /// 실행 종료 — `run-end` + last-run.json.
+
     pub fn finish(&mut self, run_id: &str, stop_reason: &str, final_text: &str, iterations: u32) {
         self.finish_with_metrics(run_id, stop_reason, final_text, iterations, "", 0, 0, None, None, None);
     }
@@ -216,6 +242,7 @@ impl RunHistory {
     }
 
     fn upsert(&mut self, rec: RunRecord) {
+        self.touched.insert(rec.run_id.clone());
         match self.records.iter_mut().find(|r| r.run_id == rec.run_id) {
             Some(r) => *r = rec,
             None => self.records.push(rec),
@@ -225,27 +252,25 @@ impl RunHistory {
 
     /// DL-05(코드감사 2026-12-01): 이 파일은 사용자 공유 로그 디렉터리 하나를 모든
     /// 작업공간·동시 실행 프로세스가 같이 쓴다(`.jsonl` 이지만 실제로는 매 호출마다 전체를
-    /// 다시 쓴다). 메모리에 든 스냅샷만으로 통째로 덮어쓰면, 이 프로세스가 시작된 뒤
-    /// 다른 프로세스(다른 작업공간 · 다른 CLI 실행)가 남긴 기록이 사라진다 — 쓰기
-    /// 직전에 디스크를 다시 읽어, 이 프로세스가 모르는 다른 run_id 기록은 살리고
-    /// 이 프로세스가 아는 run_id(자기 자신의 진행 중인 실행)만 메모리 값으로 덮어써
-    /// 합친다. 완전한 해법(동시 쓰기 자체를 막는 파일 잠금)은 아니지만, 지금의 "항상
-    /// 전부 잃는다"를 "같은 run_id 를 동시에 쓰는 경우에만 좁게 경합한다"로 줄인다.
+    /// 다시 쓴다). 잠그고 디스크를 다시 읽어 **이 객체가 바꾼 실행만** 바꿔 적는다 — 시작할 때 읽어 둔
+    /// 다른 실행의 옛 값을 다시 쓰면, 그 사이에 적힌 끝(중지 사유)이 사라진다.
     pub fn save(&self) {
         let dir = log_dir(&self.workspace);
         if std::fs::create_dir_all(&dir).is_err() {
             return;
         }
         let path = dir.join(HISTORY_FILE);
-        let on_disk: Vec<RunRecord> = std::fs::read_to_string(&path)
+        let _lock = crate::session::SessionFileLock::acquire_blocking(&path);
+        let mut merged: Vec<RunRecord> = std::fs::read_to_string(&path)
             .ok()
             .map(|raw| raw.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
             .unwrap_or_default();
-        let mut merged: Vec<RunRecord> = on_disk
-            .into_iter()
-            .filter(|r| !self.records.iter().any(|m| m.run_id == r.run_id))
-            .collect();
-        merged.extend(self.records.iter().cloned());
+        for mine in self.records.iter().filter(|r| self.touched.contains(&r.run_id)) {
+            match merged.iter_mut().find(|r| r.run_id == mine.run_id) {
+                Some(r) => *r = mine.clone(),
+                None => merged.push(mine.clone()),
+            }
+        }
         if merged.len() > MAX_HISTORY_RECORDS {
             let excess = merged.len() - MAX_HISTORY_RECORDS;
             merged.drain(..excess);
@@ -537,5 +562,79 @@ mod tests {
         let s = r.to_string();
         assert!(!s.contains("secret123"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 호스트가 엔진을 강제로 끈 실행은 "중지" 로 닫는다 — 끝을 적은 실행은 건드리지 않는다.
+    #[test]
+    fn only_the_newest_unfinished_run_is_closed_as_interrupted() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-runstop-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut h = RunHistory::new(&dir);
+        h.start("run-old", "a");
+        h.start("run-new", "b");
+        h.finish_interrupted(std::process::id(), "aborted");
+        assert_eq!(h.lookup("run-new").unwrap().stop_reason, "aborted");
+        assert_eq!(h.lookup("run-old").unwrap().stop_reason, "");
+        h.finish("run-new", "completed", "done", 1);
+        h.finish("run-old", "completed", "done", 1);
+        h.finish_interrupted(std::process::id(), "aborted");
+        assert_eq!(h.lookup("run-new").unwrap().stop_reason, "completed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 실행 B 가 A 가 도는 동안 시작했다가 나중에 끝나도, 그 사이에 적힌 A 의 끝을 옛 값으로 되돌리지 않는다.
+    #[test]
+    fn a_run_that_started_earlier_does_not_take_back_how_another_run_ended() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-runsave-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut a = RunHistory::load(&dir);
+        a.start("run-a", "a");
+        let mut b = RunHistory::load(&dir);
+        b.start("run-b", "b");
+        a.finish("run-a", "aborted", "", 1);
+        b.finish("run-b", "completed", "ok", 1);
+        let after = RunHistory::load(&dir);
+        assert_eq!(after.lookup("run-a").unwrap().stop_reason, "aborted");
+        assert_eq!(after.lookup("run-b").unwrap().stop_reason, "completed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 한 창의 중지는 다른 창(다른 엔진)의 도는 실행을 닫지 않는다.
+    #[test]
+    fn stopping_one_engine_leaves_the_run_of_another_engine_open() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-runpid-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut mine = RunHistory::load(&dir);
+        mine.start("mine", "a");
+        let mut other = RunHistory::load(&dir);
+        other.start("other", "b");
+        let other_pid = std::process::id().wrapping_add(1);
+        other.records.iter_mut().find(|r| r.run_id == "other").unwrap().pid = other_pid;
+        other.save();
+        RunHistory::load(&dir).finish_interrupted(std::process::id(), "aborted");
+        let after = RunHistory::load(&dir);
+        assert_eq!(after.lookup("mine").unwrap().stop_reason, "aborted");
+        assert_eq!(after.lookup("other").unwrap().stop_reason, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 화면은 `streamEnd` 를 받으면 엔진을 끌 수 있다 — 실행의 끝은 그보다 먼저 적는다.
+    #[test]
+    fn the_run_is_recorded_before_the_host_is_told_it_ended() {
+        let agent = include_str!("agent.rs").replace("\r\n", "\n");
+        let written = agent.find("run_history.finish_with_metrics(").expect("history write");
+        let told = agent.find("renderer.summary(&final_text,").expect("summary");
+        assert!(written < told, "the run history must be written before the summary is sent");
+        for stopped in agent.match_indices("renderer.summary(\"\", false, \"aborted\")") {
+            let before = agent[..stopped.0].trim_end();
+            // 이어서 돌 지시가 있다는 표시는 기록 뒤에 온다.
+            let before = before.strip_suffix("renderer.continue_after_summary();").unwrap_or(before).trim_end();
+            // 시작하지 않은 지시를 버리는 자리는 적을 실행 기록이 없다.
+            let never_started = before.ends_with("renderer.ensure_started();");
+            assert!(never_started || before.ends_with("\"aborted\", \"\", iterations);"), "an early stop must record its reason first");
+        }
     }
 }

@@ -84,6 +84,9 @@
     appServer: null,
     profiles: [],
     availableMcpServers: [],
+    builtins: [],        // 기본 하위 에이전트 정의 — 지운 것을 되살릴 때 쓴다
+    invalid: {},         // 범위를 벗어나게 친 숫자 칸 — 탭이나 에이전트를 옮겨도 남고, 고치기 전에는 저장하지 않는다
+    lateLoad: null,      // 칸에 초점이 있을 때 온 설정 응답 — 칸을 벗어난 뒤에 반영한다
     loadWarning: null,
     localA2aServer: null,
     agentCards: {},
@@ -92,7 +95,7 @@
     a2aVerify: {},
     runs: [],            // 하위 에이전트 실행 (최근 것이 앞)
     selectedRunId: "",
-    runsOpen: true,
+    runsOpen: false,     // 편집 칸을 가리지 않게 한 줄로 두고, 누르면 펼친다. 고른 것은 앱을 끌 때까지 남는다
     selectedId: "main_agent",
     activeTab: "server", // server | skills | mcp | a2a | prompt
     mobilePane: "list",  // list | map | inspector
@@ -171,19 +174,20 @@
       ".cc-am-backdrop.is-open{display:flex}" +
       ".cc-am-win{width:min(1260px,96vw);height:min(840px,92vh);display:flex;flex-direction:column;border-radius:12px;border:1px solid var(--line,#2a3240);background:var(--panel,#141922);color:var(--text,#e6edf3);box-shadow:0 24px 64px rgba(0,0,0,.6);overflow:hidden;font-family:inherit;font-size:12.5px}" +
       "body.vscode-light .cc-am-win{background:var(--panel,#ffffff);color:var(--text,#1e293b);box-shadow:0 20px 52px rgba(15,23,42,.25)}" +
+      /* 색 글은 밝은 바탕에서 4.5:1 이 되는 색으로 바꾼다 — 아래 규칙은 var(--cc-…, 어두운 색) 를 쓴다 (49차 BUG-107). */
+      "body.vscode-light .cc-am-win{--cc-warn:#7c4f00;--cc-info:#1e40af;--cc-note:#1e40af;--cc-ok:#04603f;--cc-err:#a50011;--cc-teal:#0b5d56;--cc-off:#374151}" +
       /* Header */
       ".cc-am-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;background:var(--panel-2,#1b2230);border-bottom:1px solid var(--line,#2a3240);flex:0 0 auto}" +
       ".cc-am-title-wrap{display:flex;align-items:center;gap:10px;flex-wrap:wrap}" +
       ".cc-am-title{font-size:14px;font-weight:700;display:flex;align-items:center;gap:6px}" +
       ".cc-am-toggle{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:14px;border:1px solid var(--line,#2a3240);background:rgba(128,128,128,.08);cursor:pointer;font-size:11.5px;font-weight:600;user-select:none}" +
-      ".cc-am-toggle.is-on{border-color:#10b981;background:rgba(16,185,129,.16);color:#34d399}" +
-      "body.vscode-light .cc-am-toggle.is-on{color:#059669}" +
+      ".cc-am-toggle.is-on{border-color:#10b981;background:rgba(16,185,129,.16);color:var(--cc-ok,#34d399)}" +
       ".cc-am-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}" +
       ".cc-am-btn{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:6px;border:1px solid var(--line,#2a3240);background:var(--panel,#141922);color:var(--text,#e6edf3);font:inherit;font-size:12px;font-weight:600;cursor:pointer}" +
       ".cc-am-btn:hover{border-color:var(--accent,#28b6a6)}" +
       ".cc-am-btn.is-primary{background:var(--accent,#28b6a6);border-color:var(--accent,#28b6a6);color:#041a18}" +
       ".cc-am-btn.is-primary:hover{filter:brightness(1.06)}" +
-      ".cc-am-btn.is-danger{color:#f87171;border-color:rgba(248,113,113,.45)}" +
+      ".cc-am-btn.is-danger{color:var(--cc-err,#f87171);border-color:rgba(248,113,113,.45)}" +
       ".cc-am-btn.is-danger:hover{background:rgba(248,113,113,.14)}" +
       ".cc-am-btn:disabled{opacity:.45;cursor:not-allowed}" +
       /* Policy Strip */
@@ -191,8 +195,8 @@
       ".cc-am-policy label{display:inline-flex;align-items:center;gap:5px;color:var(--muted,#94a3b8)}" +
       ".cc-am-policy input[type='number']{width:54px;padding:2px 6px;border-radius:4px;border:1px solid var(--line,#2a3240);background:var(--panel,#141922);color:var(--text,#e6edf3);font:inherit}" +
       ".cc-am-toast{margin-left:auto;padding:2px 9px;border-radius:10px;font-size:11px;font-weight:600}" +
-      ".cc-am-toast.is-ok{background:rgba(16,185,129,.18);color:#34d399}" +
-      ".cc-am-toast.is-err{background:rgba(248,113,113,.18);color:#f87171}" +
+      ".cc-am-toast.is-ok{background:rgba(16,185,129,.18);color:var(--cc-ok,#34d399)}" +
+      ".cc-am-toast.is-err{background:rgba(248,113,113,.18);color:var(--cc-err,#fca5a5)}" +
       /* Mobile view tabs (<780px) */
       ".cc-am-mobile-tabs{display:none;gap:4px;padding:6px 10px;background:var(--panel-2,#1b2230);border-bottom:1px solid var(--line,#2a3240);flex:0 0 auto}" +
       ".cc-am-mtab{flex:1;padding:6px;border-radius:6px;border:1px solid var(--line,#2a3240);background:transparent;color:var(--muted,#94a3b8);font:inherit;font-size:12px;font-weight:600;cursor:pointer}" +
@@ -213,7 +217,7 @@
       ".cc-am-card{padding:9px 10px;border-radius:8px;border:1px solid var(--line,#2a3240);background:var(--panel,#141922);cursor:pointer;display:flex;flex-direction:column;gap:4px;transition:border-color .12s,background .12s}" +
       ".cc-am-card:hover{border-color:var(--accent,#28b6a6)}" +
       ".cc-am-card.is-sel{border-color:var(--accent,#28b6a6);background:rgba(40,182,166,.12)}" +
-      ".cc-am-card.is-disabled{opacity:.58}" +
+      ".cc-am-card.is-disabled{opacity:.75}body.vscode-light .cc-am-card.is-disabled{opacity:.85}" +
       ".cc-am-card:focus-visible{outline:2px solid #28b6a6;outline-offset:1px}" +
       ".cc-am-card-top{display:flex;align-items:center;justify-content:space-between;gap:6px}" +
       ".cc-am-card-name{font-weight:700;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:center;gap:6px}" +
@@ -223,19 +227,17 @@
       ".cc-am-dot.st-fallback{background:#f59e0b}" +
       ".cc-am-dot.st-error{background:#ef4444}" +
       ".cc-am-badge{padding:1px 6px;border-radius:10px;font-size:10px;font-weight:700;white-space:nowrap}" +
-      ".cc-am-badge.m-main{background:rgba(40,182,166,.2);color:#2dd4bf}" +
-      ".cc-am-badge.m-on{background:rgba(16,185,129,.2);color:#34d399}" +
-      ".cc-am-badge.m-auto{background:rgba(59,130,246,.2);color:#60a5fa}" +
-      ".cc-am-badge.m-off{background:rgba(107,114,128,.22);color:#9ca3af}" +
-      "body.vscode-light .cc-am-badge.m-main{color:#0f766e}body.vscode-light .cc-am-badge.m-on{color:#059669}body.vscode-light .cc-am-badge.m-auto{color:#2563eb}" +
+      ".cc-am-badge.m-main{background:rgba(40,182,166,.2);color:var(--cc-teal,#2dd4bf)}" +
+      ".cc-am-badge.m-on{background:rgba(16,185,129,.2);color:var(--cc-ok,#34d399)}" +
+      ".cc-am-badge.m-auto{background:rgba(59,130,246,.2);color:var(--cc-info,#7db8fc)}" +
+      ".cc-am-badge.m-off{background:rgba(107,114,128,.22);color:var(--cc-off,#b6bdc9)}" +
       ".cc-am-card-meta{font-size:11px;color:var(--muted,#94a3b8);display:flex;align-items:center;justify-content:space-between;gap:6px}" +
       ".cc-am-div{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted,#94a3b8);padding:4px 2px 2px;border-bottom:1px dashed var(--line,#2a3240)}" +
       /* Center Pane Graph */
       ".cc-am-map-wrap{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column;padding:10px;gap:8px}" +
       ".cc-am-svg{width:100%;min-height:280px;flex:1 1 auto;border-radius:8px;border:1px solid var(--line,#2a3240);background:radial-gradient(circle at 50% 18%,rgba(40,182,166,.08),transparent 62%),var(--surface-sunken,#0f141c)}" +
       "body.vscode-light .cc-am-svg{background:radial-gradient(circle at 50% 18%,rgba(40,182,166,.08),transparent 62%),#f8fafc}" +
-      ".cc-am-warn{padding:8px 10px;border-radius:8px;border:1px solid rgba(245,158,11,.5);background:rgba(245,158,11,.12);color:#fbbf24;font-size:11.5px;line-height:1.45}" +
-      "body.vscode-light .cc-am-warn{color:#b45309}" +
+      ".cc-am-warn{padding:8px 10px;border-radius:8px;border:1px solid rgba(245,158,11,.5);background:rgba(245,158,11,.12);color:var(--cc-warn,#fbbf24);font-size:11.5px;line-height:1.45}" +
       ".cc-am-legend{display:flex;flex-wrap:wrap;gap:10px;font-size:11px;color:var(--muted,#94a3b8);padding:2px 4px}" +
       /* Right Inspector */
       ".cc-am-insp-head{padding:10px 12px;border-bottom:1px solid var(--line,#2a3240);display:flex;flex-direction:column;gap:8px;flex:0 0 auto}" +
@@ -248,8 +250,8 @@
       ".cc-am-seg{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:3px;border-radius:8px;background:var(--surface-sunken,#0f141c);border:1px solid var(--line,#2a3240)}" +
       "body.vscode-light .cc-am-seg{background:#f1f5f9}" +
       ".cc-am-seg-btn{padding:6px 4px;border-radius:6px;border:none;background:transparent;color:var(--muted,#94a3b8);font:inherit;font-size:11.5px;font-weight:700;cursor:pointer}" +
-      ".cc-am-seg-btn.is-on{background:rgba(16,185,129,.22);color:#34d399}" +
-      ".cc-am-seg-btn.is-auto{background:rgba(59,130,246,.22);color:#60a5fa}" +
+      ".cc-am-seg-btn.is-on{background:rgba(16,185,129,.22);color:var(--cc-ok,#34d399)}" +
+      ".cc-am-seg-btn.is-auto{background:rgba(59,130,246,.22);color:var(--cc-info,#7db8fc)}" +
       ".cc-am-seg-btn.is-off{background:rgba(107,114,128,.26);color:var(--text,#e6edf3)}" +
       ".cc-am-tabs{display:flex;gap:4px;padding:6px 12px 0;border-bottom:1px solid var(--line,#2a3240);flex:0 0 auto}" +
       ".cc-am-tab{padding:6px 10px;border:none;border-bottom:2px solid transparent;background:transparent;color:var(--muted,#94a3b8);font:inherit;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;flex:0 0 auto}" +
@@ -257,6 +259,8 @@
       ".cc-am-grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}" +
       ".cc-am-grid2 > *{min-width:0}" +
       ".cc-am-field{display:flex;flex-direction:column;gap:4px;min-width:0}" +
+      ".cc-am-field-err{color:var(--cc-err,var(--danger-fg,#ff5c6c));font-size:11px;line-height:1.35}" +
+      "input[type=number][aria-invalid]{border-color:var(--danger,#ff5c6c)!important}" +
       ".cc-am-label{font-size:11px;font-weight:600;color:var(--muted,#94a3b8)}" +
       ".cc-am-test-box{padding:8px 10px;border-radius:6px;border:1px solid var(--line,#2a3240);background:var(--surface-sunken,#0f141c);font-size:11.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}" +
       "body.vscode-light .cc-am-test-box{background:#f8fafc}" +
@@ -274,14 +278,14 @@
       ".cc-am-live-chip{display:none;align-items:center;gap:6px;padding:3px 9px;border-radius:12px;border:1px solid var(--accent,#28b6a6)!important;background:rgba(16,42,40,.92)!important;color:#e6edf3!important;font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap}" +
       "body.vscode-light .cc-am-live-chip{background:rgba(240,253,250,.96)!important;color:#0f172a!important}" +
       ".cc-am-live-chip.is-show{display:inline-flex}" +
-      ".cc-am-runs{flex:0 0 auto;display:flex;flex-direction:column;max-height:46%;min-height:0;border-top:1px solid var(--line,#2a3240)}" +
+      ".cc-am-runs{flex:0 0 auto;display:flex;flex-direction:column;max-height:max(140px,min(46%,calc(100% - 420px)));overflow-y:auto;min-height:0;border-top:1px solid var(--line,#2a3240)}" +
       ".cc-am-run-bar{flex:0 0 auto;text-align:left;padding:7px 14px;background:rgba(128,128,128,.08);border:0;color:var(--text,#e6edf3);font:inherit;font-weight:700;cursor:pointer}" +
       ".cc-am-run-list{flex:0 1 auto;max-height:120px;min-height:34px;overflow-y:auto}" +
       ".cc-am-run-row{display:flex;gap:10px;align-items:center;width:100%;padding:5px 14px;background:transparent;border:0;border-bottom:1px solid rgba(128,128,128,.14);color:var(--text,#e6edf3);font:inherit;font-size:11.5px;text-align:left;cursor:pointer}" +
       ".cc-am-run-row:hover{background:var(--surface-hover,rgba(128,128,128,.1))}" +
       ".cc-am-run-row.is-active{background:rgba(40,182,166,.16)}" +
       ".cc-am-run-st{flex:0 0 72px;font-weight:700}" +
-      ".cc-am-run-row.is-running .cc-am-run-st{color:#38bdf8}.cc-am-run-row.is-done .cc-am-run-st{color:#34d399}.cc-am-run-row.is-error .cc-am-run-st{color:#f87171}" +
+      ".cc-am-run-row.is-running .cc-am-run-st{color:var(--cc-info,#38bdf8)}.cc-am-run-row.is-done .cc-am-run-st{color:var(--cc-ok,#34d399)}.cc-am-run-row.is-error .cc-am-run-st{color:var(--cc-err,#f87171)}" +
       ".cc-am-run-name{flex:0 0 150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
       ".cc-am-run-model{flex:0 0 130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted,#94a3b8)}" +
       ".cc-am-run-last{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted,#94a3b8)}" +
@@ -291,7 +295,7 @@
       ".cc-am-run-meta{font-size:11px;color:var(--muted,#94a3b8)}" +
       ".cc-am-run-h{margin-top:8px;font-size:11px;font-weight:700;color:var(--muted,#94a3b8)}" +
       ".cc-am-run-pre{margin:3px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font-family:inherit;font-size:12px;user-select:text}" +
-      ".cc-am-run-pre.is-err{color:#f87171}" +
+      ".cc-am-run-pre.is-err{color:var(--cc-err,#f87171)}" +
       ".cc-am-run-empty{padding:8px 14px;color:var(--muted,#94a3b8);font-size:11.5px}";
     document.head.appendChild(s);
   }
@@ -334,6 +338,7 @@
   function getSelectedAgent() {
     if (!state.config) return null;
     if (state.selectedId === state.config.main_agent.id || state.selectedId === "main_agent") {
+      state.selectedId = state.config.main_agent.id; // 잘못 친 값은 실제 id 로 기억한다
       return { isMain: true, agent: state.config.main_agent };
     }
     var subs = state.config.sub_agents || [];
@@ -346,16 +351,67 @@
     return { isMain: true, agent: state.config.main_agent };
   }
 
+  function toastHtml() {
+    return state.toast ? '<span class="cc-am-toast ' + (state.toast.isErr ? "is-err" : "is-ok") + '">' + esc(state.toast.text) + '</span>' : "";
+  }
+  // 알림은 그 자리만 바꾼다 — 창을 통째로 다시 그리면 입력 중인 글이 사라졌다 (49차 BUG-048).
+  function paintToast() {
+    var slot = document.getElementById("ccAmToastSlot");
+    if (slot) slot.innerHTML = toastHtml();
+  }
   function showToast(text, isErr) {
-    state.toast = { text: text, isErr: !!isErr };
-    render();
+    var shown = state.toast = { text: text, isErr: !!isErr };
+    paintToast();
     setTimeout(function () {
-      if (state.toast && state.toast.text === text) {
+      if (state.toast === shown) { // 같은 글을 다시 띄우면 앞의 타이머가 지우지 않는다
         state.toast = null;
-        // V-13: 창이 이미 닫혔으면 지울 필요만 있고 다시 그릴 것은 없다.
-        if (state.open) render();
+        paintToast();
       }
     }, 3500);
+  }
+
+  // 입력 칸을 쓰는 중인가. 그동안에는 저절로 다시 그리지 않는다.
+  // 끝점 주소가 비었거나 http 로 시작하지 않으면 통신 라이브러리는 "builder error" 라고만 한다 (49차 BUG-106).
+  function plainA2aError(message) {
+    var text = String(message || "");
+    if (!/builder error|URL is empty/i.test(text)) return text;
+    return ko ? "끝점 주소가 비어 있거나 http:// · https:// 로 시작하지 않습니다. 주소를 확인해 주세요."
+      : "The endpoint address is empty or does not start with http:// or https://. Check the address.";
+  }
+
+  // 메인 대화는 에이전트의 컨텍스트 창을 읽지 않는다 — 앱 설정의 값(없으면 서버가 알려 주는 값)을 보이기만 한다.
+  function contextWindowField(isMain, srv) {
+    var label = '<div class="cc-am-field"><span class="cc-am-label">Context Window</span><input class="cc-am-input" id="ccAmCtxWin" type="number" min="1024" max="2000000" ';
+    if (!isMain) return label + 'value="' + esc(srv.context_window != null ? srv.context_window : 32768) + '"/></div>';
+    var used = (state.appServer && state.appServer.contextWindow) || "";
+    return label + 'value="' + esc(used) + '" placeholder="' + esc(ko ? "서버가 알려 주는 값" : "Reported by the server") + '" disabled title="' +
+      esc(ko ? "설정의 '컨텍스트 창 최대 토큰'에서 바꿉니다." : "Change it in Settings, 'Context Window Max Tokens'.") + '"/></div>';
+  }
+
+  var DIRTY_MARK = '<span style="color:var(--cc-warn,#fbbf24);font-size:11px">●</span>';
+  // 초점이 있는 칸은 바꾸지 않는다 — 아직 치지 않았어도 골라 둔 칸이 새 것으로 바뀌면 치는 글이 옛 값 뒤에 붙는다.
+  function fieldHasFocus() {
+    var bd = document.getElementById("connectAgentManagerModal");
+    var a = document.activeElement;
+    return Boolean(bd && a && bd.contains(a) &&
+      a.matches("textarea, select, input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=file])"));
+  }
+  // 다시 그리기를 미루는 동안에도 머리말(저장 단추 · 저장 안 됨 표시)은 맞춰 둔다 — 안 그러면 저장 응답 뒤에도 단추가 눌리지 않는다.
+  function refreshHead() {
+    var bd = document.getElementById("connectAgentManagerModal");
+    var btn = bd && bd.querySelector("#ccAmSaveBtn");
+    var title = bd && bd.querySelector(".cc-am-title");
+    if (btn) btn.disabled = Boolean(state.saving);
+    if (!title) return;
+    var mark = title.querySelector("span");
+    if (!state.dirty) { if (mark) mark.remove(); }
+    else if (!mark) title.insertAdjacentHTML("beforeend", " " + DIRTY_MARK);
+  }
+  // 사용자가 누른 것이 아닌 다시 그리기(실행 상태 · 늦게 온 응답)는 칸을 벗어난 뒤에 한다.
+  function redraw() {
+    if (!state.open) return;
+    if (fieldHasFocus()) { state.redrawPending = true; refreshHead(); return; }
+    render();
   }
 
   function addSubAgent() {
@@ -418,12 +474,105 @@
     render();
   }
 
+  function sameId(a, b) { return String(a || "").toLowerCase() === String(b || "").toLowerCase(); }
+
+  // 목록에 없는 기본 에이전트.
+  function missingBuiltins() {
+    var subs = (state.config && state.config.sub_agents) || [];
+    return state.builtins.filter(function (b) { return !subs.some(function (s) { return sameId(s.id, b.id); }); });
+  }
+
+  function restoreBuiltins() {
+    var missing = missingBuiltins();
+    if (!missing.length) return;
+    missing.forEach(function (agent) { state.config.sub_agents.push(deepClone(agent)); });
+    state.selectedId = missing[0].id;
+    state.dirty = true;
+    render();
+    showToast(ko ? ("기본 에이전트 " + missing.length + "개를 다시 넣었습니다. [저장]을 눌러야 반영됩니다.") : ("Restored " + missing.length + " built-in agent(s). Click Save to apply."), false);
+  }
+
+  // 파일 가져오기 — 지금 목록에 있는 것이 파일에 없으면 말없이 지우지 않고, 더할지 통째로 바꿀지 묻는다 (49차 BUG-099).
+  function importConfig(parsed) {
+    if (!parsed || !parsed.main_agent) throw new Error("main_agent missing");
+    var incoming = ensureConfigShape(deepClone(parsed)).sub_agents;
+    var current = state.config.sub_agents;
+    var lost = current.filter(function (s) { return !incoming.some(function (n) { return sameId(n.id, s.id); }); });
+    var done = ko ? "설정을 불러왔습니다. [저장]을 눌러 적용하세요." : "Imported config. Click Save to apply.";
+    if (lost.length && window.confirm(ko
+      ? "파일의 하위 에이전트 " + incoming.length + "개를 지금 목록(" + current.length + "개)에 더할까요?\n같은 id 는 파일 것으로 바꾸고, 나머지 에이전트와 공통 설정은 그대로 둡니다.\n\n[취소]를 누르면 목록 전체를 바꿀지 묻습니다."
+      : "Add the " + incoming.length + " sub-agent(s) in the file to your " + current.length + "?\nAgents with the same id are replaced; the others and the common settings stay.\n\nCancel asks whether to replace the whole list.")) {
+      var added = 0;
+      incoming.forEach(function (agent) {
+        for (var i = 0; i < current.length; i++) if (sameId(current[i].id, agent.id)) { current[i] = agent; return; }
+        current.push(agent);
+        added++;
+      });
+      if (incoming.length) state.selectedId = incoming[0].id;
+      done = ko
+        ? added + "개를 더하고 " + (incoming.length - added) + "개를 바꿨습니다. [저장]을 눌러 적용하세요."
+        : "Added " + added + ", replaced " + (incoming.length - added) + ". Click Save to apply.";
+    } else if (!lost.length || window.confirm(ko
+      ? "목록 전체를 파일 내용으로 바꿀까요? 파일에 없는 에이전트 " + lost.length + "개가 사라집니다.\n\n[취소]를 누르면 가져오지 않습니다."
+      : "Replace the whole list with the file? " + lost.length + " agent(s) not in the file are removed.\n\nCancel imports nothing.")) {
+      parsed.savedRevision = state.config.savedRevision;
+      state.config = parsed;
+      state.invalid = {};
+      state.selectedId = parsed.main_agent.id || "main_agent";
+    } else {
+      showToast(ko ? "가져오지 않았습니다." : "Nothing was imported.", false);
+      return;
+    }
+    state.dirty = true;
+    render();
+    showToast(done, false);
+  }
+
   function deleteSubAgent(idx) {
     if (!state.config || !state.config.sub_agents[idx]) return;
+    var gone = state.config.sub_agents[idx];
+    var builtin = state.builtins.some(function (b) { return sameId(b.id, gone.id); });
+    if (!window.confirm(ko
+      ? "'" + (gone.name || gone.id) + "' 에이전트를 삭제할까요? 저장해야 반영됩니다." + (builtin ? "\n기본 에이전트는 '기본 에이전트 되살리기'로 다시 넣을 수 있습니다." : "")
+      : "Delete the agent '" + (gone.name || gone.id) + "'? It takes effect when you save." + (builtin ? "\nA built-in agent can be brought back with 'Restore built-in agents'." : ""))) return;
     state.config.sub_agents.splice(idx, 1);
     state.selectedId = state.config.main_agent.id;
     state.dirty = true;
     render();
+  }
+
+  // 전체 설정 칸은 어느 에이전트를 보든 같은 칸이다.
+  function numberKey(input) {
+    return (/^ccAmPol/.test(input.id) ? "" : state.selectedId) + "|" + input.id;
+  }
+
+  // 칸의 min · max 가 곧 설명한 범위다. 벗어나면 칸 옆에 알리고 true. step 에 소수점이 없으면 정수 칸이고,
+  // placeholder 가 있는 칸은 비워 둘 수 있다(공통값). `held` 는 앞서 잘못 친 값을 다시 보이는 중.
+  function checkNumber(input, edited, held) {
+    if (!input || !input.matches || !input.matches("input[type=number]")) return false;
+    var raw = input.value.trim(), value = Number(raw);
+    var min = Number(input.min), max = Number(input.max), whole = String(input.step).indexOf(".") < 0;
+    var bad = held || input.validity.badInput || (!raw && !input.placeholder) ||
+      (raw !== "" && (value < min || value > max || (whole && !Number.isInteger(value))));
+    var note = input.nextElementSibling && input.nextElementSibling.classList.contains("cc-am-field-err") ? input.nextElementSibling : null;
+    if (!bad) {
+      if (edited) delete state.invalid[numberKey(input)];
+      input.removeAttribute("aria-invalid");
+      if (note) note.remove();
+      return false;
+    }
+    input.setAttribute("aria-invalid", "true");
+    if (edited) state.invalid[numberKey(input)] = { raw: input.value, id: input.id, agent: state.selectedId, tab: state.activeTab };
+    if (!note) {
+      note = document.createElement("span");
+      note.className = "cc-am-field-err";
+      note.setAttribute("role", "alert");
+      input.parentNode.insertBefore(note, input.nextSibling);
+    }
+    note.textContent = ko
+      ? min + " ~ " + max + " 사이의 " + (whole ? "정수" : "수") + "를 넣어 주세요."
+      : "Enter a " + (whole ? "whole number" : "number") + " from " + min + " to " + max + ".";
+    return true;
   }
 
   function ensureModalDom() {
@@ -440,6 +589,22 @@
       if (ev.target === bd) closeModal();
     });
     document.body.appendChild(bd);
+
+    // 미뤄 둔 다시 그리기 — 마우스로 누르는 중에는 그리지 않는다(누르던 단추가 사라진다).
+    var pressing = false;
+    function flush() {
+      if (pressing || fieldHasFocus()) return;
+      var late = state.lateLoad;
+      if (late) { state.lateLoad = null; window.__connectAgentManagerUi.onConfigLoaded(late); }
+      else if (state.redrawPending) redraw();
+    }
+    bd.addEventListener("focusout", function () { setTimeout(flush, 0); });
+    document.addEventListener("mousedown", function () { pressing = true; }, true);
+    document.addEventListener("mouseup", function () { pressing = false; setTimeout(flush, 0); }, true);
+
+    // 숫자 칸의 범위를 벗어난 값은 칸의 처리기가 받기 전에 여기서 막는다 (49차 BUG-097).
+    bd.addEventListener("input", function (ev) { if (checkNumber(ev.target, true)) state.dirty = true; }, true);
+    bd.addEventListener("change", function (ev) { if (checkNumber(ev.target, true)) ev.stopPropagation(); }, true);
 
     document.addEventListener("keydown", function (ev) {
       if (ev.key === "Escape" && state.open) {
@@ -462,7 +627,14 @@
     state.open = true;
     state.loading = !state.config;
     render();
+    focusClose();
     postHost({ type: "agentManager:get" });
+  }
+
+  // 여는 순간 초점이 칸에 있으면 곧 오는 응답을 보이지 못한다.
+  function focusClose() {
+    var close = document.querySelector("#connectAgentManagerModal #ccAmCloseBtn");
+    if (close) close.focus({ preventScroll: true });
   }
 
   function openForAgent(agentId, tab, initialDraft) {
@@ -478,6 +650,7 @@
     state.open = true;
     state.loading = !state.config;
     render();
+    focusClose();
     postHost({ type: "agentManager:get" });
   }
 
@@ -493,6 +666,8 @@
     }
     state.open = false;
     state.pendingDraft = null;
+    state.lateLoad = null;
+    state.invalid = {};
     state.keyDrafts = {};
     var bd = document.getElementById("connectAgentManagerModal");
     if (bd) bd.classList.remove("is-open");
@@ -612,6 +787,7 @@
   function render() {
     var bd = document.getElementById("connectAgentManagerModal");
     if (!bd) return;
+    state.redrawPending = false;
     if (!state.open) {
       bd.classList.remove("is-open");
       return;
@@ -655,7 +831,7 @@
       '    <span class="cc-am-card-name"><span class="cc-am-dot st-' + esc(mainSt) + '"></span>' + esc(cfg.main_agent.name || "Main Orchestrator") + '</span>' +
       '    <span class="cc-am-badge m-main">MAIN</span>' +
       '  </div>' +
-      (cfg.main_agent.role ? '<div style="font-size:10.5px;color:#2dd4bf;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(cfg.main_agent.role) + '</div>' : "") +
+      (cfg.main_agent.role ? '<div style="font-size:10.5px;color:var(--cc-teal,#2dd4bf);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(cfg.main_agent.role) + '</div>' : "") +
       '  <div class="cc-am-card-meta"><span>' + esc(shownModel(cfg.main_agent, true) || (ko ? "기본 모델" : "Default")) + '</span><span>S:' + mainSkCount + ' · M:' + mainMcpCount + '</span></div>' +
       '</div>' +
       '<div class="cc-am-div" role="presentation">' + esc(ko ? ("하위 에이전트 (" + cfg.sub_agents.length + ")") : ("Sub-Agents (" + cfg.sub_agents.length + ")")) + '</div>';
@@ -678,12 +854,17 @@
         '    <span class="cc-am-card-name"><span class="cc-am-dot st-' + esc(st) + '"></span>' + esc(sub.name || sub.id) + '</span>' +
         '    <span class="cc-am-badge ' + bCls + '">' + esc(bLbl) + '</span>' +
         '  </div>' +
-        (sub.role ? '<div style="font-size:10.5px;color:#60a5fa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(sub.role) + '</div>' : "") +
+        (sub.role ? '<div style="font-size:10.5px;color:var(--cc-info,#60a5fa);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(sub.role) + '</div>' : "") +
         '  <div class="cc-am-card-meta"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(modelOrEp) + esc(stageTag) + '</span><span style="white-space:nowrap">' + esc(a2aTag) + ' · S:' + skCount + ' · M:' + mcpCount + '</span></div>' +
         '</div>';
     });
 
     leftHtml += '</div><button type="button" class="cc-am-btn is-primary" id="ccAmAddSubLeft" style="justify-content:center;margin-top:4px">+ ' + esc(ko ? "하위 에이전트 추가" : "Add Sub-Agent") + '</button>';
+    var missing = missingBuiltins().length;
+    if (missing) {
+      leftHtml += '<button type="button" class="cc-am-btn" id="ccAmRestoreBuiltins" style="justify-content:center;margin-top:4px">↺ ' +
+        esc(ko ? "기본 에이전트 되살리기 (" + missing + ")" : "Restore built-in agents (" + missing + ")") + '</button>';
+    }
 
     // Right inspector tab body
     var rightTabBody = "";
@@ -697,7 +878,7 @@
         if (testInfo.testing) {
           testBadge = '<span>⏳ ' + esc(ko ? "연결 확인 중..." : "Testing connection...") + '</span>';
         } else {
-          var badgeCol = testInfo.ok ? "#34d399" : "#f87171";
+          var badgeCol = testInfo.ok ? "var(--cc-ok,#34d399)" : "var(--cc-err,#f87171)";
           testBadge = '<span style="color:' + badgeCol + ';font-weight:700">' +
             (testInfo.ok ? "● " : "✕ ") + esc(testInfo.message || testInfo.status) +
             (testInfo.latencyMs != null ? (" (" + testInfo.latencyMs + "ms)") : "") + '</span>';
@@ -707,7 +888,7 @@
       }
 
       var remoteBanner = (!isMain && agentA2a.transport === "a2a_remote")
-        ? '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:#93c5fd">' +
+        ? '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:var(--cc-note,#93c5fd)">' +
           esc(ko ? "현재 이 에이전트는 [외부 A2A 서버(a2a_remote)] 모드로 설정되어 있습니다. 실제 호출은 [A2A 통신] 탭의 Endpoint URL로 전송됩니다." : "Remote A2A transport is active. Calls route to the Endpoint URL in the [A2A] tab.") +
           '</div>'
         : "";
@@ -720,7 +901,7 @@
         '  <span class="cc-am-label" style="margin:0">' + esc(ko ? "메인 에이전트와 같은 서버 · 모델 사용" : "Use the main agent's server and model") + '</span>' +
         '</label>';
       var blueNote = function (text) {
-        return '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:#93c5fd">' + esc(text) + '</div>';
+        return '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:var(--cc-note,#93c5fd)">' + esc(text) + '</div>';
       };
       var inheritNote = blueNote((ko ? "메인 에이전트(활성 프로필)의 서버를 그대로 씁니다: " : "Uses the main agent's (active profile's) server: ") + appServerText() +
         (ko ? ". 다른 모델이 필요하면 위 체크를 끄세요. 아래 값(온도·Top P·Top K·최대 토큰·컨텍스트)은 이 에이전트 전용입니다." : ". Uncheck above to pick another model. The values below (temperature, Top P, Top K, max tokens, context) belong to this agent."));
@@ -831,8 +1012,8 @@
         '  <div class="cc-am-field"><span class="cc-am-label">Temperature (0~2)</span><input class="cc-am-input" id="ccAmTemp" type="number" step="0.05" min="0" max="2" value="' + esc(srv.temperature != null ? srv.temperature : 0.2) + '"/></div>' +
         '  <div class="cc-am-field"><span class="cc-am-label">Top P (0~1)</span><input class="cc-am-input" id="ccAmTopP" type="number" step="0.05" min="0" max="1" value="' + esc(srv.top_p != null ? srv.top_p : 0.9) + '"/></div>' +
         '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "Top K (0 = 서버 기본)" : "Top K (0 = server default)") + '</span><input class="cc-am-input" id="ccAmTopK" type="number" step="1" min="0" max="1000" value="' + esc(srv.top_k != null ? srv.top_k : 0) + '"/></div>' +
-        '  <div class="cc-am-field"><span class="cc-am-label">Max Tokens</span><input class="cc-am-input" id="ccAmMaxTok" type="number" min="64" max="200000" value="' + esc(srv.max_tokens != null ? srv.max_tokens : 2048) + '"/></div>' +
-        '  <div class="cc-am-field"><span class="cc-am-label">Context Window</span><input class="cc-am-input" id="ccAmCtxWin" type="number" min="1024" max="2000000" value="' + esc(srv.context_window != null ? srv.context_window : 32768) + '"/></div>' +
+        '  <div class="cc-am-field"><span class="cc-am-label">Max Tokens</span><input class="cc-am-input" id="ccAmMaxTok" type="number" min="64" max="' + (isMain ? 2000000 : 200000) + '" value="' + esc(srv.max_tokens != null ? srv.max_tokens : 2048) + '"/></div>' +
+        contextWindowField(isMain, srv) +
         '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "이미지 크기 (이미지 서버 전용 · 비우면 새로 그릴 땐 512x512, 이미지를 고칠 땐 입력 크기)" : "Image size (image server only; empty = 512x512 for new pictures, the input size when editing)") + '</span><input class="cc-am-input" id="ccAmImgSize" type="text" placeholder="512x512" value="' + esc(srv.image_size || "") + '"/></div>' +
         '</div>' +
         '<div class="cc-am-test-box">' +
@@ -942,7 +1123,7 @@
         if (activeCheck.pending) {
           verBadge = '<span>⏳ ' + esc(ko ? "A2A 프로토콜 확인 중..." : "Checking A2A endpoint...") + '</span>';
         } else {
-          var vCol = activeCheck.ok ? "#34d399" : "#f87171";
+          var vCol = activeCheck.ok ? "var(--cc-ok,#34d399)" : "var(--cc-err,#f87171)";
           verBadge = '<span style="color:' + vCol + ';font-weight:700">' +
             (activeCheck.ok ? "● " : "✕ ") + esc(activeCheck.message || "") +
             (activeCheck.latencyMs != null ? (" (" + activeCheck.latencyMs + "ms)") : "") + '</span>';
@@ -959,7 +1140,7 @@
             ? ("✕ " + (ko ? "로컬 A2A 서버 오류: " : "Local A2A Server error: ") + ls.error)
             : (ko ? "로컬 A2A 서버 중지됨 (위에서 켜기)" : "Local A2A Server stopped (turn it on above)"));
         localSrvHtml = '<div class="cc-am-test-box" style="margin-bottom:4px">' +
-          '<span style="font-weight:600;color:' + (ls.running ? "#34d399" : (ls.error ? "#f87171" : "var(--muted,#94a3b8)")) + '">' + esc(lsText) + '</span>' +
+          '<span style="font-weight:600;color:' + (ls.running ? "var(--cc-ok,#34d399)" : (ls.error ? "var(--cc-err,#f87171)" : "var(--muted,#94a3b8)")) + '">' + esc(lsText) + '</span>' +
           (ls.running && ls.token
             ? '<div style="display:flex;align-items:center;gap:6px;margin-top:6px">' +
               '<span style="color:var(--muted,#94a3b8)">' + esc(ko ? "토큰(신뢰하는 원격 에이전트에 똑같이 설정):" : "Token (set the same value on a trusted remote agent):") + '</span>' +
@@ -970,7 +1151,7 @@
           '</div>';
       }
       var tasksHtml = (state.recentA2aTasks || []).slice(0, 8).map(function (t) {
-        var stCol = t.ok ? "#34d399" : "#f87171";
+        var stCol = t.ok ? "var(--cc-ok,#34d399)" : "var(--cc-err,#f87171)";
         return (
           '<div class="cc-am-skill-item" style="justify-content:space-between">' +
           '  <div class="cc-am-skill-info">' +
@@ -1054,7 +1235,7 @@
         '  <textarea class="cc-am-textarea" id="ccAmSysPrompt" placeholder="' + esc(ko ? "이 에이전트의 역할, 제약, 출력 형식을 지시합니다..." : "Define persona, constraints, and output format...") + '">' + esc(agent.system_prompt || "") + '</textarea>' +
         '</div>' +
         '<div class="cc-am-grid2">' +
-        '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "타임아웃 (초)" : "Timeout (sec)") + '</span><input class="cc-am-input" id="ccAmTimeout" type="number" min="5" max="600" value="' + esc(srv.timeout_sec != null ? srv.timeout_sec : 60) + '"/></div>' +
+        '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "타임아웃 (초)" : "Timeout (sec)") + '</span><input class="cc-am-input" id="ccAmTimeout" type="number" min="5" max="' + (isMain ? 86400 : 600) + '" value="' + esc(srv.timeout_sec != null ? srv.timeout_sec : 60) + '"/></div>' +
         (!isMain
           ? '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "최대 재시도 (Max Retries)" : "Max Retries") + '</span><input class="cc-am-input" id="ccAmRetries" type="number" min="0" max="5" value="' + esc(agent.max_retries != null ? agent.max_retries : 2) + '"/></div>'
           : '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "기본 역할" : "Role") + '</span><input class="cc-am-input" type="text" value="Orchestrator (Main)" disabled/></div>') +
@@ -1085,7 +1266,7 @@
         '<select class="cc-am-select" id="ccAmToolAccess">' +
         opts.map(function (o) { return '<option value="' + o[0] + '"' + (cur === o[0] ? " selected" : "") + '>' + esc(o[1]) + '</option>'; }).join("") +
         '</select>' +
-        (noWorkspaceTools(agent) ? '<span class="cc-am-hint" style="font-size:11px;color:#fbbf24">' + esc(ko ? "이 에이전트의 서버(OpenAI 호환이 아님)에서는 작업 폴더 도구가 없어 위 권한이 적용되지 않습니다." : "This agent's server is not OpenAI-compatible, so it gets no workspace tools and the access above has no effect.") + '</span>' : "") +
+        (noWorkspaceTools(agent) ? '<span class="cc-am-hint" style="font-size:11px;color:var(--cc-warn,#fbbf24)">' + esc(ko ? "이 에이전트의 서버(OpenAI 호환이 아님)에서는 작업 폴더 도구가 없어 위 권한이 적용되지 않습니다." : "This agent's server is not OpenAI-compatible, so it gets no workspace tools and the access above has no effect.") + '</span>' : "") +
         '<span class="cc-am-hint" style="font-size:11px;opacity:.75">' + esc(ko ? "쓰기·실행은 승인 없이 도는 모드(AUTO·전체 권한)에서만 동작하고, 읽기 전용·계획 모드에서는 읽기만 됩니다. 수정 권한은 메인과 같은 서버를 쓰는 에이전트만 적용됩니다." : "Writing and running only work in modes that run without approval (AUTO / full access); read-only and plan modes allow reading only. Edit access applies to agents that share the main server.") + '</span></div>';
     }
 
@@ -1118,7 +1299,7 @@
       '<div class="cc-am-win">' +
       '  <div class="cc-am-head">' +
       '    <div class="cc-am-title-wrap">' +
-      '      <span class="cc-am-title">🤖 ' + esc(ko ? "에이전트 · MCP · A2A 관리" : "Agent · MCP · A2A Manager") + (state.dirty ? ' <span style="color:#fbbf24;font-size:11px">●</span>' : "") + '</span>' +
+      '      <span class="cc-am-title">🤖 ' + esc(ko ? "에이전트 · MCP · A2A 관리" : "Agent · MCP · A2A Manager") + (state.dirty ? " " + DIRTY_MARK : "") + '</span>' +
       '      <label class="cc-am-toggle' + (cfg.enabled ? " is-on" : "") + '" id="ccAmMasterToggle">' +
       '        <input type="checkbox" id="ccAmEnabledChk"' + (cfg.enabled ? " checked" : "") + ' style="margin:0"/>' +
       '        <span>' + esc(cfg.enabled ? (ko ? "멀티에이전트 활성" : "Multi-Agent ON") : (ko ? "비활성 (단일 모드)" : "Disabled (Single)")) + '</span>' +
@@ -1143,10 +1324,10 @@
       '    <label>' + esc(ko ? "포트" : "Port") + ' <input type="number" id="ccAmPolLocalPort" min="1024" max="65535" value="' + esc(a2aGlobal.local_server_port || 18790) + '" style="width:72px"/></label>' +
       '    <label><input type="checkbox" id="ccAmPolRecordLog"' + (a2aGlobal.record_task_log !== false ? " checked" : "") + '/> ' + esc(ko ? "A2A 통신 이력 기록" : "Record A2A Task Log") + '</label>' +
       '    <label><input type="checkbox" id="ccAmPolToken"' + (a2aGlobal.require_token ? " checked" : "") + '/> ' + esc(ko ? "다른 프로그램의 접근을 토큰으로 제한" : "Restrict access with a token") + '</label>' +
-      (state.toast ? '<span class="cc-am-toast ' + (state.toast.isErr ? "is-err" : "is-ok") + '">' + esc(state.toast.text) + '</span>' : "") +
+      '<span id="ccAmToastSlot" style="display:contents">' + toastHtml() + '</span>' +
       '  </div>' +
       (state.loadWarning
-        ? '<div class="cc-am-policy" style="background:rgba(248,113,113,.12);color:#fca5a5;border-bottom-color:rgba(248,113,113,.35)">⚠ ' + esc(state.loadWarning) + '</div>'
+        ? '<div class="cc-am-policy" style="background:rgba(248,113,113,.12);color:var(--cc-err,#fca5a5);border-bottom-color:rgba(248,113,113,.35)">⚠ ' + esc(state.loadWarning) + '</div>'
         : "") +
       '  <div class="cc-am-mobile-tabs">' +
       '    <button type="button" class="cc-am-mtab' + (state.mobilePane === "list" ? " is-active" : "") + '" data-mpane="list">' + esc(ko ? "목록" : "List") + '</button>' +
@@ -1196,6 +1377,11 @@
       '</div>';
 
     bindEvents(bd, sel);
+    Array.prototype.forEach.call(bd.querySelectorAll("input[type=number]"), function (input) {
+      var held = state.invalid[numberKey(input)];
+      if (held) input.value = held.raw;
+      checkNumber(input, Boolean(held), Boolean(held));
+    });
     var runsBox = bd.querySelector("#ccAmRuns");
     if (runsBox) bindRunsPanel(runsBox);
     restoreView(bd, keptView);
@@ -1223,17 +1409,16 @@
     var key = viewKey();
     var view = { same: key === lastViewKey, scrolls: [], focus: "", sel: null };
     lastViewKey = key;
-    if (!view.same) return view;
-    Array.prototype.forEach.call(bd.querySelectorAll(".cc-am-scroll"), function (node) { view.scrolls.push(node.scrollTop); });
+    if (view.same) Array.prototype.forEach.call(bd.querySelectorAll(".cc-am-scroll"), function (node) { view.scrolls.push(node.scrollTop); });
     var active = document.activeElement;
     if (active && bd.contains(active)) {
       view.focus = focusSelector(active);
-      if (typeof active.selectionStart === "number") view.sel = [active.selectionStart, active.selectionEnd];
+      if (view.same && typeof active.selectionStart === "number") view.sel = [active.selectionStart, active.selectionEnd];
     }
     return view;
   }
   function restoreView(bd, view) {
-    if (!view || !view.same) return;
+    if (!view) return;
     Array.prototype.forEach.call(bd.querySelectorAll(".cc-am-scroll"), function (node, i) {
       if (view.scrolls[i]) node.scrollTo({ top: view.scrolls[i], behavior: "instant" });
     });
@@ -1262,6 +1447,9 @@
       render();
     });
 
+    var restoreBtn = bd.querySelector("#ccAmRestoreBuiltins");
+    if (restoreBtn) restoreBtn.addEventListener("click", restoreBuiltins);
+
     ["#ccAmAddSubTop", "#ccAmAddSubLeft"].forEach(function (q) {
       var b = bd.querySelector(q);
       if (b) b.addEventListener("click", addSubAgent);
@@ -1270,19 +1458,41 @@
     var saveBtn = bd.querySelector("#ccAmSaveBtn");
     if (saveBtn) saveBtn.addEventListener("click", function () {
       if (state.saving) return;
+      var wrong = Object.keys(state.invalid).map(function (key) { return state.invalid[key]; }).filter(function (v) {
+        return /^ccAmPol/.test(v.id) || v.agent === cfg.main_agent.id || (cfg.sub_agents || []).some(function (s) { return sameId(s.id, v.agent); });
+      })[0];
+      if (wrong) {
+        // 다른 탭 · 에이전트의 칸이면 그리로 가서 보인다.
+        state.selectedId = wrong.agent;
+        state.activeTab = wrong.tab;
+        state.mobilePane = "inspector";
+        render();
+        var field = document.querySelector("#connectAgentManagerModal #" + wrong.id);
+        if (!field) {
+          // 그사이 없어진 칸(켜기 설정을 끔 등)은 잊고 저장한다.
+          delete state.invalid[numberKey(wrong)];
+          document.querySelector("#connectAgentManagerModal #ccAmSaveBtn").click();
+          return;
+        }
+        field.focus();
+        showToast(ko ? "범위를 벗어난 칸이 있어 저장하지 않았습니다. 그 칸을 고쳐 주세요." : "Not saved: a number is out of range. Fix that field first.", true);
+        return;
+      }
+      // 저장 응답이 새 설정을 싣고 오므로, 그 전에 온 응답은 버린다.
+      state.lateLoad = null;
       var sent = JSON.stringify(cfg);
       state.saving = sent;
       saveBtn.disabled = true;
       postHost({ type: "agentManager:save", config: cfg });
       // 응답이 끝내 오지 않아도 단추는 다시 눌려야 한다.
       setTimeout(function () {
-        if (state.saving === sent) { state.saving = null; if (state.open) render(); }
+        if (state.saving === sent) { state.saving = null; redraw(); }
       }, 15000);
     });
 
     var exportBtn = bd.querySelector("#ccAmExportBtn");
     if (exportBtn) exportBtn.addEventListener("click", function () {
-      var blob = new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" });
+      var blob = new Blob([JSON.stringify(Object.assign({}, cfg, { savedRevision: undefined }), null, 2)], { type: "application/json" });
       var url = URL.createObjectURL(blob);
       var a = document.createElement("a");
       a.href = url;
@@ -1304,17 +1514,13 @@
         var reader = new FileReader();
         reader.onload = function () {
           try {
-            var parsed = JSON.parse(String(reader.result || "{}"));
-            if (!parsed || !parsed.main_agent) throw new Error("main_agent missing");
-            state.config = parsed;
-            state.selectedId = parsed.main_agent.id || "main_agent";
-            state.dirty = true;
-            showToast(ko ? "설정을 불러왔습니다. [저장]을 눌러 적용하세요." : "Imported config. Click Save to apply.", false);
+            importConfig(JSON.parse(String(reader.result || "{}")));
           } catch (e) {
             showToast((ko ? "JSON 불러오기 실패: " : "Import failed: ") + e.message, true);
           }
         };
         reader.readAsText(f);
+        impIn.value = ""; // 같은 파일을 다시 골라도 읽는다
       });
     }
 
@@ -1872,7 +2078,6 @@
       // 보고 있던 것이 끝난 실행이면 새 실행으로 옮긴다.
       var shown = state.runs.filter(function (r) { return r.runId === state.selectedRunId; })[0];
       if (!shown || shown.status !== "running") state.selectedRunId = run.runId;
-      state.runsOpen = true;
     }
     for (var key in msg) if (key !== "type") run[key] = msg[key];
     updateRunsPanel();
@@ -1892,7 +2097,7 @@
     });
     if (stuck) {
       updateLiveStatusChip();
-      if (state.open) render();
+      redraw();
     }
   }
 
@@ -1982,7 +2187,7 @@
       message: payload.message || ""
     };
     updateLiveStatusChip();
-    if (state.open) render();
+    redraw();
   }
 
   // Host response handlers
@@ -1992,6 +2197,8 @@
     close: closeModal,
     applyLanguage: applyLanguage,
     onConfigLoaded: function (data) {
+      // 칸에 초점이 있으면 객체도 화면도 바꾸지 않는다 — 벗어난 뒤에 반영한다.
+      if (fieldHasFocus()) { state.lateLoad = data; return; }
       state.loading = false;
       if (data && data.config) {
         if (state.pendingDraft) {
@@ -2000,7 +2207,13 @@
           state.pendingDraft = null;
         } else if (state.dirty && state.config) {
           // Y-19: 편집 중에 늦게 도착한 응답(창을 연 직후 · 다른 화면의 새로고침)이 저장하지 않은 편집을 덮지 않는다.
-          // 아래의 보조 정보(스킬 목록 · 카드 · 서버 상태)만 새로 받는다.
+          // 아래의 보조 정보(스킬 목록 · 카드 · 서버 상태)만 새로 받는다. 메인의 생성 값을 따로 정하지 않았으면
+          // 그 값은 앱 설정의 것이므로 그 칸들만 새로 받는다 — 서버 객체를 통째로 바꾸면 다른 칸의 편집이 사라진다.
+          var mine = state.config.main_agent && state.config.main_agent.server;
+          var theirs = data.config.main_agent && data.config.main_agent.server;
+          if (mine && theirs && !mine.base_url) {
+            ["temperature", "top_p", "top_k", "max_tokens", "timeout_sec"].forEach(function (k) { mine[k] = theirs[k]; });
+          }
         } else {
           state.config = ensureConfigShape(data.config);
           state.dirty = false;
@@ -2009,6 +2222,7 @@
         state.appServer = data.appServer && typeof data.appServer === "object" ? data.appServer : null;
         state.profiles = Array.isArray(data.profiles) ? data.profiles : [];
         state.availableMcpServers = Array.isArray(data.availableMcpServers) ? data.availableMcpServers : [];
+        state.builtins = Array.isArray(data.builtinAgents) ? data.builtinAgents : [];
         state.loadWarning = data.loadWarning || null;
         state.localA2aServer = data.localA2aServer || null;
         state.agentCards = (data.agentCards && typeof data.agentCards === "object") ? data.agentCards : {};
@@ -2016,14 +2230,17 @@
         state.configPath = data.configPath || "";
         if (!getSelectedAgent()) state.selectedId = state.config.main_agent.id;
       }
-      render();
+      redraw();
     },
     onConfigSaved: function (res) {
       // 응답을 기다리는 동안 고친 내용이 있으면 화면을 덮지 않는다.
       var edited = !!state.saving && !!state.config && JSON.stringify(state.config) !== state.saving;
       state.saving = null;
+      // 저장한 파일을 가리키는 값. 거절된 저장도 새 값을 받아, 한 번 더 누르면 덮어쓴다.
+      var revision = res && (res.ok ? res.config && res.config.savedRevision : res.savedRevision);
+      if (state.config && typeof revision === "string") state.config.savedRevision = revision;
       if (res && res.ok) {
-        if (res.config && !edited) state.config = ensureConfigShape(res.config);
+        if (res.config && !edited && !fieldHasFocus()) state.config = ensureConfigShape(res.config);
         if (res.agentCards && typeof res.agentCards === "object") state.agentCards = res.agentCards;
         if (res.localA2aServer !== undefined) state.localA2aServer = res.localA2aServer;
         state.loadWarning = null;
@@ -2038,6 +2255,7 @@
       } else {
         showToast((ko ? "저장 실패: " : "Save failed: ") + ((res && (res.message || (res.errors && res.errors.join(", ")))) || "error"), true);
       }
+      redraw();
     },
     onSecretSaved: function (res) {
       if (res && res.ok && state.config) {
@@ -2050,6 +2268,7 @@
           state.dirty = true;
         }
         showToast(res.apiKeyRef ? (ko ? "OS 키체인에 안전하게 저장되었습니다 (" + res.apiKeyRef + ")" : "Saved to keychain (" + res.apiKeyRef + ")") : (ko ? "키체인에서 키를 제거했습니다." : "Secret cleared."), false);
+        redraw();
       } else {
         showToast((ko ? "키체인 저장 실패: " : "Secret save failed: ") + ((res && res.message) || "error"), true);
       }
@@ -2073,7 +2292,7 @@
       if (Array.isArray(r.models) && r.models.length > 0) {
         state.modelsCache[id] = r.models;
       }
-      render();
+      redraw();
     },
     onSkillImported: function (res) {
       if (res && res.ok && res.skill) {
@@ -2095,6 +2314,7 @@
           state.dirty = true;
         }
         showToast(ko ? ("스킬 업로드 완료: " + res.skill.name) : ("Skill imported: " + res.skill.name), false);
+        redraw();
       } else {
         showToast((ko ? "스킬 업로드 실패: " : "Skill import failed: ") + ((res && res.message) || "error"), true);
       }
@@ -2113,9 +2333,9 @@
         ok: !!r.ok,
         latencyMs: r.latencyMs != null ? r.latencyMs : r.latency_ms,
         card: r.card || res.card || null,
-        message: r.message || res.message || ""
+        message: plainA2aError(r.message || res.message)
       };
-      render();
+      redraw();
     },
     onA2aVerifyResult: function (res) {
       if (!res) return;
@@ -2134,14 +2354,14 @@
         ok: !!r.ok,
         latencyMs: r.latencyMs != null ? r.latencyMs : r.latency_ms,
         card: r.card || res.card || null,
-        message: r.message || res.message || ""
+        message: plainA2aError(r.message || res.message)
       };
-      render();
+      redraw();
     },
     onA2aTasksLoaded: function (res) {
       if (res && Array.isArray(res.tasks)) {
         state.recentA2aTasks = res.tasks;
-        if (state.open) render();
+        redraw();
       }
     },
     onAgentStatus: handleAgentStatusEvent

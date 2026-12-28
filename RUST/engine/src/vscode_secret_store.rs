@@ -5,7 +5,7 @@
 //! VS Code 호스트와 통신한다. 여기서는 파일 기반 fallback 과 함께 VS Code secret API
 //! 연동 인터페이스를 구현한다.
 
-use crate::config::SecretStore;
+use crate::config::{KeyPlace, SecretStore};
 use serde_json::json;
 use std::io::Write;
 use std::path::Path;
@@ -43,8 +43,7 @@ impl VscodeSecretStore {
             let _ = out.flush();
         }
         // 파일 저장소에도 저장(fallback).
-        self.file_store.set(key, value);
-        self.file_store.save(workspace).map_err(|e| format!("Failed to save secrets: {}", e))
+        self.store(key, value, workspace)
     }
 
     /// VS Code secret API 로 값을 조회 — 원본 `SecretStore.get`.
@@ -84,8 +83,17 @@ impl VscodeSecretStore {
             let _ = out.flush();
         }
         // 파일 저장소에서 삭제.
-        self.file_store.set(key, "");
-        self.file_store.save(workspace).map_err(|e| format!("Failed to save secrets: {}", e))
+        self.store(key, "", workspace)
+    }
+
+    fn store(&mut self, key: &str, value: &str, workspace: &Path) -> Result<(), String> {
+        self.file_store.set(key, value);
+        KeyPlace::Folder(workspace.to_path_buf())
+            .update(|store| {
+                store.set(key, value);
+                true
+            })
+            .map_err(|e| format!("Failed to save secrets: {}", e))
     }
 
     /// 모든 secret 키 목록.

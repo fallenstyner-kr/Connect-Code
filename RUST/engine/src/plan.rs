@@ -124,19 +124,117 @@ impl PlanStore {
     }
 }
 
+/// 폴더 안에서 먼저 싣는 파일 — 프로젝트가 무엇인지 알려 주는 것.
+fn is_key_file(name: &str) -> bool {
+    name.starts_with("readme")
+        || name.ends_with(".sln")
+        || name.ends_with(".csproj")
+        || matches!(
+            name,
+            "package.json" | "cargo.toml" | "pyproject.toml" | "setup.py" | "requirements.txt" | "go.mod" | "pom.xml"
+                | "build.gradle" | "build.gradle.kts" | "makefile" | "cmakelists.txt" | "composer.json" | "gemfile"
+        )
+}
+
+/// 먼저 들어가 보는 폴더.
+fn is_source_folder(name: &str) -> bool {
+    matches!(name, "src" | "lib" | "app" | "apps" | "packages" | "crates")
+}
+
+/// 계획을 세울 때 함께 주는 프로젝트 개요 — 파일 목록(상한 있음)과 README 앞부분. 무시 목록(`.gitignore` 등),
+/// 숨김 파일, 민감한 경로는 싣지 않는다. 볼 것이 없으면 빈 글 (49차 BUG-075).
+pub fn project_outline(cwd: &Path) -> String {
+    const MAX_LINES: usize = 150;
+    const PER_FOLDER: usize = 15;
+    const MAX_DEPTH: usize = 6;
+    const MAX_FOLDERS: usize = 500;
+    const MAX_ENTRIES_PER_FOLDER: usize = 6_000;
+    const README_CHARS: usize = 1_500;
+    let started = std::time::Instant::now();
+    let sensitive = crate::permissions::SensitivePathOptions { case_insensitive: cfg!(any(windows, target_os = "macos")) };
+    // 너비 우선 — 파일 수천 개짜리 폴더 하나가 매니페스트와 소스 폴더를 밀어내지 않게 폴더마다 몇 개만 싣는다.
+    let mut folders = std::collections::VecDeque::from([(cwd.to_path_buf(), 0usize)]);
+    let mut lines: Vec<String> = Vec::new();
+    let mut readme_name: Option<String> = None;
+    let mut more = false;
+    let mut listed = 0usize;
+    while let Some((dir, depth)) = folders.pop_front() {
+        if lines.len() >= MAX_LINES || listed >= MAX_FOLDERS || started.elapsed() > std::time::Duration::from_secs(2) {
+            more = true;
+            break;
+        }
+        listed += 1;
+        let mut walk = crate::tools::workspace_walk_builder(&dir);
+        walk.hidden(true).max_depth(Some(1)).sort_by_file_name(|a, b| a.cmp(b));
+        let (mut files, mut subfolders) = (Vec::new(), Vec::new());
+        for (seen, entry) in walk.build().flatten().filter(|e| e.depth() == 1).enumerate() {
+            if seen >= MAX_ENTRIES_PER_FOLDER {
+                more = true;
+                break;
+            }
+            let Ok(rel) = entry.path().strip_prefix(cwd) else { continue };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            match entry.file_type() {
+                Some(t) if t.is_dir() => subfolders.push((!is_source_folder(&name), name, entry.into_path())),
+                Some(t) if t.is_file() && !crate::permissions::is_sensitive_relative_path(&rel, sensitive) => {
+                    files.push((!is_key_file(&name), name, rel))
+                }
+                _ => {}
+            }
+        }
+        files.sort();
+        subfolders.sort();
+        if depth == 0 {
+            readme_name = files.iter().find(|(_, name, _)| name.starts_with("readme")).map(|(_, _, rel)| rel.clone());
+        }
+        let hidden = files.len().saturating_sub(PER_FOLDER);
+        lines.extend(files.into_iter().take(PER_FOLDER).map(|(_, _, rel)| rel));
+        if hidden > 0 {
+            let folder = dir.strip_prefix(cwd).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            let folder = if folder.is_empty() { "project root".to_string() } else { format!("{folder}/") };
+            lines.push(format!("{folder} (+{hidden} more)"));
+        }
+        if depth + 1 < MAX_DEPTH {
+            folders.extend(subfolders.into_iter().map(|(_, _, path)| (path, depth + 1)));
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    more |= lines.len() > MAX_LINES;
+    lines.truncate(MAX_LINES);
+    let readme = readme_name
+        .filter(|f| cwd.join(f).metadata().is_ok_and(|m| m.len() <= 1_000_000))
+        .and_then(|f| std::fs::read_to_string(cwd.join(&f)).ok().map(|text| (f, text)));
+    let mut out = format!("Project files:\n{}", lines.join("\n"));
+    if more {
+        out.push_str("\n(more files not listed)");
+    }
+    if let Some((name, text)) = readme {
+        let head: String = text.trim_start_matches('\u{feff}').chars().take(README_CHARS).collect();
+        out.push_str(&format!("\n\nStart of {name}:\n{head}"));
+    }
+    out
+}
+
 /// LLM 분해 — 원본 `plan_decompose` (Plan 104 F-8a).
 /// 목적을 받아 모델이 단계 목록을 만든다. 실패하거나 취소되면 `None`.
 pub async fn decompose(
     objective: &str,
+    outline: &str,
     provider: &crate::provider::Provider,
     cancel_rx: &tokio::sync::watch::Receiver<bool>,
 ) -> Option<Vec<String>> {
     if *cancel_rx.borrow() {
         return None;
     }
-    let prompt = format!(
+    let mut prompt = format!(
         "다음 목적을 실행 단계(3~7개)로 분해해라. 각 단계는 한 줄 명령문이다. \n단계만 줄 단위로 출력하고 설명을 붙이지 마라.\n\n목적: {objective}"
     );
+    if !outline.is_empty() {
+        prompt.push_str(&format!("\n\n이미 있는 파일과 모듈을 이용해 계획해라.\n\n{outline}"));
+    }
     let history = vec![serde_json::json!({ "role": "user", "content": prompt })];
     let turn = provider.chat(&history, &[], cancel_rx).await.ok()?;
     let phases: Vec<String> = turn
@@ -352,6 +450,49 @@ mod tests {
         let s = crate::config::Settings::default();
         let provider = crate::provider::Provider::connect(&s);
         let (_tx, rx) = tokio::sync::watch::channel(true);
-        assert!(decompose("sample objective", &provider, &rx).await.is_none());
+        assert!(decompose("sample objective", "", &provider, &rx).await.is_none());
+    }
+
+    /// 49차 BUG-075: 파일 수천 개짜리 폴더가 있어도 매니페스트와 소스 폴더는 개요에 남는다.
+    #[test]
+    fn a_folder_with_thousands_of_files_does_not_push_the_sources_out_of_the_outline() {
+        let dir = std::env::temp_dir().join(format!("connect-outline-big-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::create_dir_all(dir.join("src/login")).unwrap();
+        for i in 0..5_200 {
+            std::fs::write(dir.join(format!("assets/icon{i:05}.svg")), "").unwrap();
+        }
+        for file in ["package.json", "README.md", "src/app.js", "src/login/form.js"] {
+            std::fs::write(dir.join(file), "x").unwrap();
+        }
+        let outline = project_outline(&dir);
+        for wanted in ["package.json", "src/app.js", "src/login/form.js", "assets/icon00000.svg", "assets/ (+5185 more)"] {
+            assert!(outline.lines().any(|l| l == wanted), "{wanted} missing:\n{outline}");
+        }
+        assert!(outline.lines().count() < 40, "{outline}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-075: 개요에는 파일 목록·README 앞부분이 들고, 민감 파일과 무시한 파일은 빠진다.
+    #[test]
+    fn the_project_outline_lists_files_and_the_readme_but_not_secret_or_ignored_ones() {
+        let dir = std::env::temp_dir().join(format!("connect-outline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+        std::fs::write(dir.join("src").join("inventory.rs"), "").unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(dir.join("README.md"), "# Shop tool").unwrap();
+        std::fs::write(dir.join(".env"), "KEY=dummy").unwrap();
+        std::fs::write(dir.join(".gitignore"), "ignored_dir/\n").unwrap();
+        std::fs::write(dir.join("ignored_dir").join("hidden.txt"), "").unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let outline = project_outline(&dir);
+        for expected in ["src/inventory.rs", "Cargo.toml", "Start of README.md", "# Shop tool"] {
+            assert!(outline.contains(expected), "{expected}: {outline}");
+        }
+        for hidden in [".env", "KEY=dummy", "hidden.txt"] {
+            assert!(!outline.contains(hidden), "{hidden}: {outline}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

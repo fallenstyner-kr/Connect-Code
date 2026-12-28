@@ -18,6 +18,10 @@ use crate::tty_output::TtyOutput;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+/// 시험용 — `run_command` 안의 화면 메시지를 그 실행을 돌리는 스레드 것만 모은다.
+#[cfg(test)]
+pub(crate) static RUN_EVENTS: std::sync::Mutex<Option<(std::thread::ThreadId, Vec<Value>)>> = std::sync::Mutex::new(None);
+
 /// 웹뷰로 내보내는 렌더러.
 pub struct WebviewRenderer {
     language: Language,
@@ -39,6 +43,8 @@ pub struct WebviewRenderer {
     /// 이번 차례가 처리하는 호스트 화면 지시 id (원본 `turnPromptIds`). `Some` 이면 `streamStart` 에 `promptIds` 로 싣는다 —
     /// 웹뷰 출력 전용(빈 배열도 싣는다: 화면이 "id 를 아는 엔진" 임을 구분하는 표지).
     turn_prompt_ids: Option<Vec<String>>,
+    /// 이번 `streamEnd` 뒤에도 같은 실행이 이어진다 — [`Self::continue_after_summary`].
+    continues: bool,
     #[cfg(test)]
     pub(crate) captured: Option<Vec<Value>>,
 }
@@ -50,6 +56,25 @@ fn cleanup_before_forced_exit() {
     if let Ok(mut mgr) = crate::p15_mcp_skill::shared_manager().try_lock() {
         mgr.stop_all();
     }
+}
+
+/// 실패한 하위 에이전트를 알리는 한 줄. 실패가 아닌 상태면 `None`.
+fn agent_failure_line(event: &Value) -> Option<String> {
+    let status = event["status"].as_str()?;
+    if !matches!(status, "error" | "failed" | "fallback") {
+        return None;
+    }
+    let name = event["name"].as_str().or_else(|| event["agentId"].as_str()).unwrap_or("?");
+    let reason = event["message"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+    let next = if status == "fallback" {
+        i18n::tr(" 메인 에이전트가 대신 처리합니다.", " The main agent handles it instead.")
+    } else {
+        String::new()
+    };
+    Some(i18n::tr(
+        &format!("connect-engine: 하위 에이전트 '{name}' 실패: {reason}{next}"),
+        &format!("connect-engine: sub-agent '{name}' failed: {reason}{next}"),
+    ))
 }
 
 impl WebviewRenderer {
@@ -74,6 +99,7 @@ impl WebviewRenderer {
             shown_reply: None,
             attempt_text: String::new(),
             turn_prompt_ids: None,
+            continues: false,
             #[cfg(test)]
             captured: None,
         }
@@ -124,6 +150,13 @@ impl WebviewRenderer {
         if let Some(buf) = &mut self.captured {
             buf.push(message);
             return;
+        }
+        #[cfg(test)]
+        if let Some((thread, buf)) = RUN_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if *thread == std::thread::current().id() {
+                buf.push(message);
+                return;
+            }
         }
         if let Some(tty) = &mut self.tty {
             if tty
@@ -176,10 +209,21 @@ impl WebviewRenderer {
         }
     }
 
+    /// 곧 낼 `streamEnd` 에 `continues` 를 싣는다 — 대기하던 지시로 같은 실행이 이어져, 호스트는 끝으로 읽지 않는다.
+    pub fn continue_after_summary(&mut self) {
+        self.continues = true;
+    }
+
     pub fn event(&mut self, event: &Value) {
         let typ = event["type"].as_str().unwrap_or("");
         let was_started = self.started;
         self.ensure_started();
+        // 명령줄에서는 하위 에이전트의 실패를 stderr 에도 적는다 — 화면 호스트는 에이전트 카드로 보인다.
+        if typ == "agentStatus" && (self.json_mode || self.tty.is_some()) {
+            if let Some(line) = agent_failure_line(event) {
+                eprintln!("{line}");
+            }
+        }
         match typ {
             "text-delta" => {
                 let text = event["text"].as_str().or(event["delta"].as_str()).unwrap_or("");
@@ -565,6 +609,11 @@ impl WebviewRenderer {
         self.attempt_text.clear();
     }
 
+    /// 지금 시도가 화면에 낸 글 (49차 BUG-032).
+    pub fn attempt_text(&self) -> &str {
+        &self.attempt_text
+    }
+
     /// 같은 답을 다시 요청하기 전에, 실패한 시도가 흘린 부분 답을 화면에서 거둔다. 거두지 않으면 끊긴 글과
     /// 다시 받은 글이 나란히 남았다 (43차 QA). 중단·최종 실패 때는 부르지 않는다 — 부분 답이 남아야 한다.
     pub fn discard_attempt(&mut self) {
@@ -632,7 +681,10 @@ impl WebviewRenderer {
             }
         }
         self.settle_relit();
-        let msg = crate::webview_protocol::make_stream_end();
+        let mut msg = crate::webview_protocol::make_stream_end();
+        if std::mem::take(&mut self.continues) {
+            msg["continues"] = json!(true);
+        }
         self.write(msg);
         if self.json_mode {
             let mut line = json!({
@@ -729,36 +781,42 @@ fn http_status_hint(err: &str, is_en: bool) -> &'static str {
     match (status("404"), status("413"), status("429") || status("503") || status("529")) {
         (true, _, _) => if is_en { "Check that baseUrl ends with /v1 and that the model name exists on the server." } else { "서버 주소가 /v1 로 끝나는지, 모델 이름이 서버에 있는지 확인하세요." },
         (_, true, _) => if is_en { "The request is too large for the server. Compact the chat (/compact) or start a new one." } else { "요청이 서버 한도보다 큽니다. /compact 로 대화를 줄이거나 새 대화를 시작하세요." },
-        (_, _, true) => if is_en { "The server stayed busy through every retry. Wait a moment and try again." } else { "서버가 재시도 내내 바빴습니다. 잠시 뒤 다시 시도하세요." },
+        (_, _, true) => if is_en { "The server is busy. Wait a moment and try again." } else { "서버가 바쁩니다. 잠시 뒤 다시 시도하세요." },
         _ => "",
     }
 }
 
-/// `provider 500 Internal Server Error: …` 처럼 모델 서버가 5xx 를 돌려준 오류의 상태 코드.
-fn server_error_status(err: &str) -> Option<u16> {
+/// `provider 500 Internal Server Error: …` 에서 모델 서버가 돌려준 상태 코드. 오류 글 속의 다른 숫자(`Used 39401`)는 보지 않는다.
+fn provider_status(err: &str) -> Option<u16> {
     let rest = err.to_lowercase();
     let at = rest.find("provider ")? + "provider ".len();
     let digits: String = rest[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
-    let code: u16 = digits.parse().ok()?;
-    (digits.len() == 3 && (500..600).contains(&code)).then_some(code)
+    digits.parse().ok().filter(|_| digits.len() == 3)
+}
+
+/// 모델 서버가 5xx 나 429(바쁨)를 돌려준 오류의 상태 코드.
+pub(crate) fn server_error_status(err: &str) -> Option<u16> {
+    provider_status(err).filter(|code| *code == 429 || (500..600).contains(code))
+}
+
+/// 실행이 오류로 끝날 때 요약이 보일 설명 — 터미널이 원문보다 먼저 같은 글을 쓴다.
+pub(crate) fn explain_error(err: &str) -> Option<String> {
+    let lang = if crate::i18n::tr("ko", "en") == "ko" { Language::Ko } else { Language::En };
+    describe_run_stop("error", Some(err), lang)
 }
 
 /// 원본 `describeRunStop` 의 핵심 — 설정 오류와 연결 오류를 가른다.
 fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language) -> Option<String> {
     let err = last_error.unwrap_or("");
     let is_en = lang == Language::En;
-    let (message, hint) = if err.contains("401") || err.contains("403") {
-        if is_en {
-            (
-                "API key was rejected.",
-                "Check the API key: Settings › Profiles in the app, or `set-api-key` / CONNECT_CODE_API_KEY for the command line.",
-            )
+    let status = provider_status(err);
+    let (message, hint) = if matches!(status, Some(401 | 403)) {
+        // 서버가 적은 이유(`model not allowed` 등)도 보인다 — 키 문제가 아닐 수 있다.
+        return Some(if is_en {
+            format!("API key was rejected.\nCheck the API key: Settings › Profiles in the app, or `set-api-key` / CONNECT_CODE_API_KEY for the command line.\n({err})")
         } else {
-            (
-                "API 키가 거부되었습니다.",
-                "API 키를 확인하세요 (앱: 설정 › 프로필 / 명령줄: `set-api-key` 또는 환경변수 CONNECT_CODE_API_KEY).",
-            )
-        }
+            format!("API 키가 거부되었습니다.\nAPI 키를 확인하세요 (앱: 설정 › 프로필 / 명령줄: `set-api-key` 또는 환경변수 CONNECT_CODE_API_KEY).\n({err})")
+        });
     } else if err.contains("error decoding response body") {
         // reqwest 가 스트림 중간에 끊긴 소켓(RST 등)을 이 문구로 낸다. 서버는 응답을 시작했으므로
         // 주소·키 문제가 아니다 — "연결할 수 없음"으로 안내하면 엉뚱한 설정을 뒤진다 (F-8).
@@ -767,11 +825,15 @@ fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language
         } else {
             format!("모델 서버가 답하는 도중 연결을 끊어 답이 중간에서 끊겼습니다.\n서버가 응답을 시작했으므로 주소·API 키 문제는 아닙니다. 서버가 종료되었거나 메모리가 부족했을 수 있으니 서버 로그를 확인한 뒤 다시 시도하세요.\n({err})")
         });
-    } else if err.contains("fetch failed")
-        || err.contains("connection")
-        || err.contains("error sending request")
-        || err.contains("builder error")
-    {
+    } else if err.contains(crate::provider::CONNECTION_CLOSED) {
+        // 연결은 됐는데 답이 없었다. https 서버를 http 로 적었을 때도 그렇다.
+        let text = if is_en {
+            "The model server closed the connection without answering.\nThe address is reachable, so the server may have crashed on this request, run out of memory, or been restarted. Check the server log and try again. If it happens on every request, check http/https and the port in baseUrl."
+        } else {
+            "모델 서버가 답을 보내지 않고 연결을 끊었습니다.\n주소에는 연결됐으므로, 서버가 이 요청을 처리하다 종료되었거나 메모리가 부족했을 수 있습니다. 서버 로그를 확인한 뒤 다시 시도하세요. 요청마다 그러면 baseUrl 의 http/https 와 포트를 확인하세요."
+        };
+        return Some(if err.starts_with(text) { err.to_string() } else { format!("{text}\n({err})") });
+    } else if status.is_none() && ["fetch failed", "connection", "error sending request", "(baseUrl)"].iter().any(|sign| err.contains(sign)) {
         // 원인 글도 함께 보인다 — 주소 오타인지 서버가 꺼졌는지 구분할 수 있어야 한다.
         return Some(if is_en {
             format!(
@@ -803,13 +865,13 @@ fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language
     } else if stop_reason == "error" {
         // 서버가 5xx 를 돌려줬다 — 영어 원문만 보이지 않게 현재 언어로 먼저 알리고 원문은 괄호로 남긴다(48차 BUG-008).
         if let Some(status) = server_error_status(err) {
-            let lead = if is_en {
-                format!("The model server returned an error (HTTP {status}). Check the server log, then continue.")
-            } else {
-                format!("모델 서버가 오류(HTTP {status})를 돌려줬습니다. 서버 로그를 확인한 뒤 이어서 진행하세요.")
+            let lead = match (matches!(status, 429 | 503 | 529), is_en) {
+                (true, true) => format!("The model server is busy (HTTP {status}). Wait a moment, then continue."),
+                (true, false) => format!("모델 서버가 바쁩니다(HTTP {status}). 잠시 뒤 이어서 진행하세요."),
+                (false, true) => format!("The model server returned an error (HTTP {status}). Check the server log, then continue."),
+                (false, false) => format!("모델 서버가 오류(HTTP {status})를 돌려줬습니다. 서버 로그를 확인한 뒤 이어서 진행하세요."),
             };
-            let hint = http_status_hint(err, is_en);
-            return Some(if hint.is_empty() { format!("{lead}\n({err})") } else { format!("{lead}\n{hint}\n({err})") });
+            return Some(format!("{lead}\n({err})"));
         }
         (
             if err.is_empty() {
@@ -1218,7 +1280,7 @@ mod tests {
         let d = |e: &str| describe_run_stop("error", Some(e), Language::Ko).unwrap();
         assert!(d("provider 404 Not Found: x").contains("/v1"));
         assert!(d("provider 413 Payload Too Large: x").contains("/compact"));
-        assert!(d("provider 503 Service Unavailable: x").contains("바빴"));
+        assert!(d("provider 503 Service Unavailable: x").contains("바쁩니다"));
         // 토큰 수 속 숫자(40413)나 다른 상태(400)에는 안내를 붙이지 않는다.
         assert_eq!(d("provider 400 Bad Request: 40413 tokens"), "provider 400 Bad Request: 40413 tokens");
     }
@@ -1245,10 +1307,26 @@ mod tests {
         assert!(ko.ends_with("(provider 500 Internal Server Error: boom)"), "{ko}");
         let en = describe_run_stop("error", Some("provider 502 Bad Gateway: x"), Language::En).unwrap();
         assert!(en.starts_with("The model server returned an error (HTTP 502)"), "{en}");
-        // 400 번대는 그대로 둔다(기존 시험) — 5xx 만 바꾼다.
+        let busy = describe_run_stop("error", Some("provider 429 Too Many Requests: slow"), Language::Ko).unwrap();
+        assert!(busy.starts_with("모델 서버가 바쁩니다(HTTP 429)") && busy.ends_with("(provider 429 Too Many Requests: slow)"), "{busy}");
+        // 429 말고 400 번대는 그대로 둔다(기존 시험).
         assert_eq!(server_error_status("provider 400 Bad Request: x"), None);
         assert_eq!(server_error_status("provider 5000 x"), None);
         assert_eq!(server_error_status("no status here"), None);
+        // 오류 글 속의 숫자나 낱말이 아니라 상태 코드로 가른다.
+        for (error, status) in [
+            ("provider 429 Too Many Requests: Limit 40000, Used 39401", 429),
+            ("provider 503 Service Unavailable: upstream connect error, reset reason: connection failure", 503),
+            ("provider 529 Overloaded: request id 7f403", 529),
+        ] {
+            let text = describe_run_stop("error", Some(error), Language::Ko).unwrap();
+            assert!(text.starts_with(&format!("모델 서버가 바쁩니다(HTTP {status})")), "{text}");
+        }
+        let key = describe_run_stop("error", Some("provider 401 Unauthorized: connection refused"), Language::Ko).unwrap();
+        assert!(key.starts_with("API 키가 거부") && key.ends_with("(provider 401 Unauthorized: connection refused)"), "{key}");
+        // 주소 속의 숫자는 상태 코드가 아니다.
+        let off = describe_run_stop("error", Some("connection refused: http://127.0.0.1:4010/401/v1"), Language::Ko).unwrap();
+        assert!(off.contains("통신하지 못해"), "{off}");
     }
 
     #[test]
@@ -1265,6 +1343,14 @@ mod tests {
     fn describe_stop_mid_stream_reset_says_the_reply_was_cut_not_unreachable() {
         let d = describe_run_stop("error", Some("error decoding response body"), Language::Ko).unwrap();
         assert!(d.contains("도중 연결을 끊어") && !d.contains("통신하지 못해"), "원문 그대로 노출되면 안 된다: {d}");
+    }
+
+    #[test]
+    fn describe_stop_closed_without_an_answer_says_so_once() {
+        let raw = format!("error sending request for url (http://127.0.0.1:1/v1) ({})", crate::provider::CONNECTION_CLOSED);
+        let d = describe_run_stop("error", Some(&raw), Language::Ko).unwrap();
+        assert!(d.starts_with("모델 서버가 답을 보내지 않고") && d.ends_with(&format!("({raw})")) && !d.contains("통신하지 못해"), "{d}");
+        assert_eq!(describe_run_stop("error", Some(&d), Language::Ko).unwrap(), d, "already explained");
     }
 
     #[test]
@@ -1396,6 +1482,17 @@ mod tests {
         assert_eq!(summaries.len(), 2);
         assert!(summaries[0]["error"].as_str().unwrap_or("").contains("timeout"), "{}", summaries[0]);
         assert!(summaries[1].get("error").is_none(), "{}", summaries[1]);
+    }
+
+    #[test]
+    fn a_turn_that_goes_on_marks_only_that_stream_end() {
+        let mut renderer = WebviewRenderer::new_capturing(&Settings::default());
+        renderer.continue_after_summary();
+        renderer.summary("", true, "completed");
+        renderer.summary("", true, "completed");
+        let messages = renderer.captured.take().unwrap();
+        let seen: Vec<bool> = messages.iter().filter(|m| m["type"] == "streamEnd").map(|m| m["continues"] == true).collect();
+        assert_eq!(seen, [true, false]);
     }
 
     #[test]

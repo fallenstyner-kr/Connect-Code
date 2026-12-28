@@ -32,12 +32,7 @@ pub fn doctor(workspace: &Path) -> StoreDoctor {
 /// 켜져 있지 않으면 저장소를 **열지 않는다**, 그리고 진단은 저장소를 **만들지 않는다**
 /// (원본 `createIfMissing: false`) — 아직 없으면 그 코드만 말한다.
 pub fn doctor_json(settings_raw: &Value, workspace: &Path) -> Value {
-    let enabled = settings_raw
-        .get("contextStore")
-        .and_then(|c| c.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !enabled {
+    if !crate::context_store::enabled(settings_raw) {
         return json!({ "enabled": false, "detailCode": "setting-off" });
     }
     if !crate::context_store::ContextStore::db_path(workspace).exists() {
@@ -71,7 +66,7 @@ mod tests {
     fn doctor_json_off_does_not_touch_the_store() {
         let dir = std::env::temp_dir().join(format!("connect-ledger-off-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
-        let v = doctor_json(&json!({}), &dir);
+        let v = doctor_json(&json!({ "contextStore": { "enabled": false } }), &dir);
         assert_eq!(v["enabled"], false);
         assert_eq!(v["detailCode"], "setting-off");
         assert!(
@@ -86,6 +81,13 @@ mod tests {
             "진단이 저장소를 만들면 안 된다"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 적지 않으면 저장은 켜져 있다 — 진단도 그렇게 말해야 한다.
+    #[test]
+    fn doctor_json_reports_the_store_as_on_when_the_setting_is_absent() {
+        let dir = std::env::temp_dir().join(format!("connect-ledger-default-{}", uuid::Uuid::new_v4()));
+        assert_eq!(doctor_json(&json!({}), &dir)["enabled"], true);
     }
 
     /// 배선 검증 — 켜져 있으면 실제 저장소 숫자를 보고서에 싣는다.

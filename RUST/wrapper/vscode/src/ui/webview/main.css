@@ -893,6 +893,8 @@ select {
 
 .msg {
   display: grid;
+  /* 긴 코드 한 줄이 대화를 옆으로 넓히지 않고 코드 상자 안에서 밀린다 (49차 BUG-063). */
+  grid-template-columns: minmax(0, 1fr);
   gap: 7px;
   margin: 0 0 16px;
   animation: msgIn 160ms ease-out;
@@ -935,6 +937,8 @@ select {
 }
 
 .msg-user .msg-body {
+  /* 친 줄바꿈을 그대로 보인다 (49차 BUG-081). */
+  white-space: pre-wrap;
   background: var(--surface-user-msg);
   border-color: rgba(40, 182, 166, 0.4);
 }

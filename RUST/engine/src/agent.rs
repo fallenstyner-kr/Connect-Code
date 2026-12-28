@@ -80,12 +80,15 @@ const COMMAND_FAILED: &str = "command-failed";
 /// RC5-6: `/plan-execute` · `/autopilot` 이 도구를 하나도 실행하지 않고 끝났다.
 const PLAN_NOT_EXECUTED: &str = "plan-not-executed";
 
-/// RC5-7: `/plan-execute` · `/autopilot` 단계당 턴 상한 — `--phase-max-iterations` →
-/// `CONNECT_CODE_PLAN_PHASE_MAX_ITERATIONS` → 설정 `plan.phaseMaxIterations` → 40 (1..=999, 원본 `buildCliSettings`).
+/// RC5-7: `/plan-execute` · `/autopilot` 단계당 턴 상한 — `--phase-max-iterations` → 설정 `plan.phaseMaxIterations` →
+/// `CONNECT_CODE_PLAN_PHASE_MAX_ITERATIONS` → 40 (1..=999, 원본 `buildCliSettings`).
 fn phase_max_iterations(args: &crate::args::CliArgs, settings: &Settings) -> u32 {
     args.phase_max_iterations
         .clone()
-        .or_else(|| std::env::var("CONNECT_CODE_PLAN_PHASE_MAX_ITERATIONS").ok())
+        .or_else(|| {
+            let from_file = settings.raw_get("plan.phaseMaxIterations").is_some_and(|v| v.is_number());
+            (!from_file).then(|| std::env::var("CONNECT_CODE_PLAN_PHASE_MAX_ITERATIONS").ok()).flatten()
+        })
         .and_then(|v| v.trim().parse::<f64>().ok())
         .map(|v| v as u64)
         .unwrap_or_else(|| settings.raw_u64("plan.phaseMaxIterations", 40))
@@ -104,31 +107,46 @@ fn offers_continue(stop_reason: &str) -> bool {
 /// `--prompt-file` 인자를 검증(절대 경로 · 비심볼릭링크 · 일반 파일 · <=64MB · BOM/UTF-16 디코딩 · 비어 있지 않음)하고 읽는다.
 pub fn validate_and_read_prompt_file(p: &Path) -> Result<String, String> {
     if p.as_os_str().is_empty() || !p.is_absolute() {
-        return Err(format!("--prompt-file requires an absolute file path: {}", p.display()));
+        return Err(crate::i18n::tr(
+            &format!("--prompt-file 에는 전체 경로를 적어야 합니다: {}", p.display()),
+            &format!("--prompt-file requires an absolute file path: {}", p.display()),
+        ));
     }
-    let meta = std::fs::symlink_metadata(p)
-        .map_err(|e| format!("cannot read prompt file {}: {e}", p.display()))?;
+    let unreadable = |e: std::io::Error| {
+        crate::i18n::tr(&format!("지시 파일을 읽을 수 없습니다: {} ({e})", p.display()), &format!("cannot read prompt file {}: {e}", p.display()))
+    };
+    let meta = std::fs::symlink_metadata(p).map_err(unreadable)?;
     if meta.file_type().is_symlink() {
-        return Err(format!("--prompt-file cannot be a symbolic link: {}", p.display()));
+        return Err(crate::i18n::tr(
+            &format!("--prompt-file 에는 심볼릭 링크를 줄 수 없습니다: {}", p.display()),
+            &format!("--prompt-file cannot be a symbolic link: {}", p.display()),
+        ));
     }
     if !meta.is_file() {
-        return Err(format!("--prompt-file is not a regular file: {}", p.display()));
+        return Err(crate::i18n::tr(
+            &format!("--prompt-file 이 파일이 아닙니다: {}", p.display()),
+            &format!("--prompt-file is not a regular file: {}", p.display()),
+        ));
     }
     if meta.len() > 64 * 1024 * 1024 {
-        return Err(format!("--prompt-file exceeds 64 MB limit: {}", p.display()));
+        return Err(crate::i18n::tr(
+            &format!("--prompt-file 이 64MB 를 넘습니다: {}", p.display()),
+            &format!("--prompt-file exceeds 64 MB limit: {}", p.display()),
+        ));
     }
-    let bytes = std::fs::read(p)
-        .map_err(|e| format!("cannot read prompt file {}: {e}", p.display()))?;
-    let text = decode_prompt_bytes(&bytes)
-        .map_err(|e| format!("cannot read prompt file {}: {e}", p.display()))?;
+    let bytes = std::fs::read(p).map_err(unreadable)?;
+    let text = decode_prompt_bytes(&bytes).map_err(unreadable)?;
     if text.contains('\0') {
-        return Err(format!(
-            "--prompt-file appears to be a binary file (contains NUL bytes): {}",
-            p.display()
+        return Err(crate::i18n::tr(
+            &format!("--prompt-file 이 글이 아닌 파일입니다(NUL 바이트가 있음): {}", p.display()),
+            &format!("--prompt-file appears to be a binary file (contains NUL bytes): {}", p.display()),
         ));
     }
     if text.trim().is_empty() {
-        return Err(format!("no prompt to send — prompt file was empty: {}", p.display()));
+        return Err(crate::i18n::tr(
+            &format!("보낼 지시가 없습니다 — 지시 파일이 비어 있습니다: {}", p.display()),
+            &format!("no prompt to send — prompt file was empty: {}", p.display()),
+        ));
     }
     Ok(text)
 }
@@ -148,15 +166,18 @@ pub fn read_stdin_prompt(input: impl std::io::Read) -> Result<String, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read prompt from stdin: {e}"))?;
     if bytes.len() as u64 > LIMIT {
-        return Err("standard input exceeds 64 MB limit".to_string());
+        return Err(crate::i18n::tr("표준 입력이 64MB 를 넘습니다", "standard input exceeds 64 MB limit"));
     }
     let text = decode_prompt_bytes(&bytes)
         .map_err(|e| format!("cannot read prompt from stdin: {e}"))?;
     if text.contains('\0') {
-        return Err("standard input appears to contain binary data (NUL bytes)".to_string());
+        return Err(crate::i18n::tr(
+            "표준 입력이 글이 아니라 이진 데이터로 보입니다(NUL 바이트가 있습니다)",
+            "standard input appears to contain binary data (NUL bytes)",
+        ));
     }
     if text.trim().is_empty() {
-        return Err("no prompt to send — standard input was empty".to_string());
+        return Err(crate::i18n::tr("보낼 지시가 없습니다 — 표준 입력이 비어 있습니다", "no prompt to send — standard input was empty"));
     }
     Ok(text)
 }
@@ -173,6 +194,156 @@ pub fn models_equivalent(requested: &str, served: &str) -> bool {
     r == sn || s == rn
 }
 
+const FINISH_THE_REQUEST: &str = "Complete the user's entire request thoroughly before finishing. Do not stop with a partial progress update or plan when more tool calls or edits are needed; keep invoking tools until all requested steps are done and verified.";
+
+/// 모드마다 다른 작업 지시. 한 실행 안에서는 바뀌지 않는다(프롬프트 캐시).
+fn mode_instructions(settings: &Settings, args: &crate::args::CliArgs) -> String {
+    match settings.mode {
+        // 49차 BUG-025: "계획에서 멈추지 말라" 가 PLAN 에서도 실려, 실행하라는 말에 거절될 도구를 되풀이해 불렀다.
+        crate::config::RunMode::Plan => format!(
+            "PLAN mode only reads: you cannot change files or run commands. Read what you need and answer with a concrete plan. When the user asks you to carry it out, call no tools for that: say in one or two sentences that the mode has to be switched to EDIT or RUN {} and that the request can then be sent again.",
+            mode_switch_hint(args)
+        ),
+        // 49차 BUG-026: MULTI-EDIT 는 EDIT 와 `Mode:` 줄만 달라 아무것도 나눠 맡기지 않았다.
+        crate::config::RunMode::MultiEdit => format!(
+            "{FINISH_THE_REQUEST}\n\nMULTI-EDIT mode: when the work has independent parts in different files, hand each part to a sub-agent: one delegate_task per part, all in the same turn (at most {} at once), each with a complete prompt and its write_scope. Do not change any file yourself before the merge. Then bring the results together with apply_agent_merge, with the taskIds you got back, check them, and only after that make changes of your own. A small single-file change needs no sub-agent: make it yourself. If a note with the request says sub-agents cannot be used, do all of the work yourself.",
+            multi_edit_max_agents(settings)
+        ),
+        _ => FINISH_THE_REQUEST.to_string(),
+    }
+}
+
+fn mode_switch_hint(args: &crate::args::CliArgs) -> &'static str {
+    if args.output_format == "webview" { "(menu at the top left)" } else { "(--mode edit or --mode run)" }
+}
+
+fn multi_edit_max_agents(settings: &Settings) -> u64 {
+    settings.raw_u64("multiEdit.maxAgents", 2).clamp(1, 16)
+}
+
+/// PLAN 이 무언가를 막았거나 실행을 거절할 때 사용자에게 보이는 안내 (49차 BUG-025).
+fn plan_mode_notice(args: &crate::args::CliArgs) -> String {
+    if args.output_format == "webview" {
+        crate::i18n::tr(
+            "PLAN 모드는 읽기만 해서 실행하지 않습니다. 실행하려면 왼쪽 위 메뉴에서 모드를 EDIT 또는 RUN 으로 바꾼 뒤 다시 보내 주세요.",
+            "PLAN mode only reads, so nothing is run. To run it, switch the mode to EDIT or RUN (menu at the top left) and send the request again.",
+        )
+    } else {
+        crate::i18n::tr(
+            "PLAN 모드는 읽기만 해서 실행하지 않습니다. 실행하려면 --mode edit 또는 --mode run 으로 다시 실행해 주세요.",
+            "PLAN mode only reads, so nothing is run. To run it, run again with --mode edit or --mode run.",
+        )
+    }
+}
+
+/// 모델에게 줄 도구의 범위 — 정책(`permissions.rs`)이 거절할 것은 처음부터 내지 않는다.
+fn visibility_for(settings: &Settings) -> tools::VisibilityMode {
+    if settings.permission_mode == crate::config::PermissionMode::ReadOnly {
+        tools::VisibilityMode::ReadOnly
+    } else if settings.mode == crate::config::RunMode::Plan {
+        tools::VisibilityMode::Plan
+    } else {
+        tools::VisibilityMode::Full
+    }
+}
+
+/// MULTI-EDIT 에서 하위 에이전트에게 나눠 맡길 수 없는 까닭 — (모델에게 줄 말, 사용자에게 보일 말).
+/// 하위 에이전트는 git 워크트리에서 일하고, 결과 병합은 커밋 안 한 변경이 없어야 한다.
+fn delegation_blocker(cwd: &Path) -> Option<(String, String)> {
+    let no_answer = || {
+        (
+            "Sub-agents cannot be used now (git did not answer in time): do all of the work yourself.".to_string(),
+            crate::i18n::tr(
+                "git 이 제때 답하지 않아 하위 에이전트에게 나눠 맡기지 않고 직접 작업합니다. 나눠 맡기려면 잠시 뒤 다시 지시해 주세요.",
+                "git did not answer in time, so the work is done directly instead of by sub-agents. To split it, ask again in a moment.",
+            ),
+        )
+    };
+    let refused = |why: &str| {
+        (
+            format!("Sub-agents cannot be used in this folder (git does not open the repository: {why}): do all of the work yourself."),
+            crate::i18n::tr(
+                &format!("git 이 이 저장소를 열지 않아 하위 에이전트에게 나눠 맡기지 않고 직접 작업합니다 ({why})"),
+                &format!("git does not open this repository, so the work is done directly instead of by sub-agents ({why})"),
+            ),
+        )
+    };
+    match crate::multiedit::head_state(cwd) {
+        crate::multiedit::HeadState::Commit => {}
+        crate::multiedit::HeadState::NoAnswer => return Some(no_answer()),
+        crate::multiedit::HeadState::Refused(why) => return Some(refused(&why)),
+        crate::multiedit::HeadState::NoCommit => {
+            return Some((
+                "Sub-agents cannot be used in this folder (not a git repository with a commit): do all of the work yourself.".to_string(),
+                crate::i18n::tr(
+                    "이 폴더는 커밋이 있는 git 저장소가 아니어서 하위 에이전트에게 나눠 맡기지 않고 직접 작업합니다. 나눠 맡기려면 git init 뒤에 커밋해 주세요.",
+                    "This folder is not a git repository with a commit, so the work is done directly instead of by sub-agents. To split it, run git init and commit first.",
+                ),
+            ));
+        }
+    }
+    let Ok(changes) = crate::p13_merge::execute_git_status_in(Some(cwd)).map(|f| f.len()) else { return Some(no_answer()) };
+    (changes > 0).then(|| {
+        (
+            format!("Sub-agents cannot be used now ({changes} uncommitted change(s), which they would not see): do all of the work yourself."),
+            crate::i18n::tr(
+                &format!("커밋하지 않은 변경 {changes}개는 하위 에이전트에게 보이지 않아 직접 작업합니다. 커밋한 뒤 다시 지시하면 나눠 맡깁니다."),
+                &format!("Sub-agents would not see the {changes} uncommitted change(s), so the work is done directly. Commit them and ask again to split the work."),
+            ),
+        )
+    })
+}
+
+/// 하위 모듈이 있으면 그 폴더의 일은 맡기지 않게 한다 — 워크트리에는 그 내용이 없다 (49차 BUG-026).
+fn submodule_reminder(cwd: &Path) -> Option<String> {
+    let paths = crate::multiedit::submodule_paths(crate::multiedit::repo_root(cwd)?);
+    (!paths.is_empty()).then(|| {
+        format!(
+            "Do not hand work inside these git submodule folders to sub-agents (their changes there are lost): {}. Change files there yourself, after the merge.",
+            paths.join(", ")
+        )
+    })
+}
+
+/// 같은 대화에서 같은 안내를 지시마다 되풀이하지 않는다.
+fn delegation_notice_due(session: &Path, notice: &str) -> bool {
+    static SHOWN: std::sync::Mutex<Vec<(std::path::PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if shown.iter().any(|(s, n)| s == session && n == notice) {
+        return false;
+    }
+    shown.push((session.to_path_buf(), notice.to_string()));
+    true
+}
+
+/// 읽기만 하는 모드에서는 편집 하위 에이전트도 읽기만 한다 — 도구 설명이 다르게 말하지 않게 한다.
+fn read_only_sub_agent_tool(def: &Value) -> Value {
+    let mut def = def.clone();
+    if let Some(text) = def["function"]["description"].as_str() {
+        let text = text
+            .replace(" [edits files in a worktree]", " [reads files]")
+            .replace(", writes docs]", "]")
+            .replace(", runs checks]", "]");
+        def["function"]["description"] = json!(text);
+    }
+    def
+}
+
+/// 위임 도구 호출의 경로를 정한다. 읽기만 하는 모드에서는 워크트리 편집 위임으로 바꾸지 않는다.
+fn route_delegation(cfg: &crate::agent_manager::AgentsConfig, name: &mut String, input: &mut Value, cwd: &Path, read_only: bool) {
+    if !read_only {
+        crate::agent_manager::route_delegate_call(cfg, name, input, cwd);
+        return;
+    }
+    if let Some(call) = crate::agent_manager::delegate_as_sub_agent_call(cfg, name, input) {
+        *name = "call_sub_agent".to_string();
+        *input = call;
+    }
+    if name == "call_sub_agent" {
+        crate::agent_manager::fill_sub_agent_objective(input);
+    }
+}
+
 /// plan/03 §3.1: 불변 시스템 프리픽스(`static_system`)와 턴별 동적 리마인더(`SecondBrain` 검색 결과 등)를 분리한다.
 /// `history[0]` (`role: "system"`)에는 프롬프트에 의존하지 않는 `static_system`만 넣어
 /// 다중 턴 및 `--daemon` 후속 턴에서 로컬 LLM KV-캐시와 Anthropic Prompt Cache가 깨지지 않게 유지한다.
@@ -182,12 +353,13 @@ fn build_static_system_prompt(
     args: &crate::args::CliArgs,
 ) -> String {
     let mut system_prompt = format!(
-        "You are Connect Code, a private AI coding agent. You have access to tools for file operations, bash commands, web search, and more. Use them as needed to help the user.\n\
-         Complete the user's entire request thoroughly before finishing. Do not stop with a partial progress update or plan when more tool calls or edits are needed; keep invoking tools until all requested steps are done and verified.\n\n\
+        "You are Connect Code, a private AI coding agent. You have access to tools for file operations, bash commands, web search, and more. Use them as needed to help the user.\n\n\
+         {}\n\n\
          Mode: {}\n\
          Permission mode: {}\n\
          Working directory: {}\n\
          Output language: {}",
+        mode_instructions(settings, args),
         settings.mode.as_str(),
         settings.permission_mode.as_str(),
         cwd.display(),
@@ -539,6 +711,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut settings = Settings::load(&args.config)?;
     settings.select_profile(args)?;
     settings.apply_cli(args);
+    if let Some(why) = settings.mode_problem() {
+        anyhow::bail!(why.to_string());
+    }
     crate::startup_prof::enable(args.profile_startup);
     crate::startup_prof::mark("config_loaded");
     // plan2 P2-1: 원격 서버면 TCP·TLS 연결을 디스크 작업과 겹쳐 미리 연다.
@@ -572,13 +747,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         .clone()
         .unwrap_or_else(|| session::default_session_file(&args.cwd));
     crate::hooks::set_session_file(&session_file);
+    // 잠긴 대화 파일을 읽기 전에 먼저 기다린다 — 뒤에서 읽는 곳마다 못 읽었다고 알리지 않게 (49차 BUG-083).
+    wait_for_session_file(&session_file, tokio::time::Instant::now() + crate::session::LOCKED_WAIT).await;
     let control_file = args
         .control_file
         .clone()
         .unwrap_or_else(|| session_file.with_file_name("control.json"));
 
-    // 실행 시작 직전에 낡은 조종을 지운다 — 원본 `ClearStale`.
-    control::clear_stale(&control_file);
+    // 이전 실행이 남긴 조종을 지운다 — 원본 `ClearStale`.
+    control::clear_from_earlier_runs(&control_file);
     // plan/05 §3.3: `notify` OS 파일시스템 이벤트 워처 등록 (드롭 시 자동 해제).
     let _control_watcher_guard = control::register_watcher(&control_file);
 
@@ -731,6 +908,21 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     crate::session::repair_unanswered_tool_calls(&session_file);
     // 대화 이력 — 세션 파일에서 이 작업공간의 대화를 계속한다.
     let mut history: Vec<Value> = load_history(&session_file);
+    // 이 실행이 들고 있는 대화 — 저장은 이 대화로 간다.
+    crate::session::bind_active_chat(&session_file);
+    set_window_session(&session_file, args.daemon);
+    set_save_debt(&session_file, |d| *d = SaveDebt::default());
+    // 기다려도 못 읽으면 이전 대화 없이 답한다 — 저장할 때 디스크의 대화를 바꾸지 않는다.
+    if history.is_empty() && !crate::session::is_readable(&session_file) {
+        set_save_debt(&session_file, |d| d.unread = true);
+        eprintln!(
+            "connect-engine: {}",
+            crate::i18n::tr(
+                "대화 기록 파일을 읽지 못해 이전 대화 없이 답합니다. 답은 저장할 때 현재 대화 끝에 이어 붙입니다.",
+                "The conversation file could not be read, so this is answered without the earlier chat. The answer is appended to the current chat when it is saved.",
+            )
+        );
+    }
     // 셸 시간 초과의 기억은 요청 하나 동안만이다.
     crate::shell_timeouts::new_run(&cwd);
     // plan_skydive P0: 이전 실행의 스크린샷은 이어 가기 전에 모두 "생략됨"으로 — 화면부터 다시 본다.
@@ -790,20 +982,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             ), "level": "warning" },
         }));
     }
-    // 27차 QA(2026-12-06, UX-05): 손상된 hooks.json 을 그대로 두고 실행해도 지금까지
-    // 아무 경고가 없었다 — 훅이 하나도 안 돌아도 사용자가 알 길이 없는 Silent Failure였다.
-    // `corrupt_session_notice`와 같은 방식으로 한 번만 경고한다(매 턴 재로드되는
-    // 2차 호출부에서는 반복 경고하지 않는다 — 깨진 파일을 고치지 않는 한 매 턴 반복돼 소음이 된다).
-    for err in hooks.parse_errors() {
+    if !hooks.unsupported_types().is_empty() {
+        let types = hooks.unsupported_types().join(", ");
         renderer.ensure_started();
-        eprintln!("[hooks] {err}");
         renderer.event(&json!({
             "type": "userMessage",
-            "event": { "message": crate::i18n::tr(&format!("훅 설정을 읽지 못했습니다 — 문법 오류로 무시됩니다: {err}"), &format!("Could not read the hook settings — ignored because of a syntax error: {err}")), "level": "warning" },
+            "event": { "message": crate::i18n::tr(&format!("이 종류(type)의 훅은 여기서 지원하지 않아 실행되지 않습니다: {types}"), &format!("Hooks of this type are not supported here and will not run: {types}")), "level": "info" },
         }));
     }
-    if !hooks.unsupported_events().is_empty() {
-        let events = hooks.unsupported_events().join(", ");
+    if !hooks.unrun_claude_events().is_empty() {
+        let events = hooks.unrun_claude_events().join(", ");
         renderer.ensure_started();
         renderer.event(&json!({
             "type": "userMessage",
@@ -917,6 +1105,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 이 실행에서 슬래시 명령이 아닌 실제 요청이 돌았는가 — Undo 의 중지 안내를 지울지 정한다.
     let mut model_request_ran = false;
     let mut verified_in_loop = false;
+    // `/hooks` 목록에는 명령줄이 담긴다 — 화면에만 보이고 실행 이력 · `last-run.json` 에는 남기지 않는다.
+    let mut unrecorded_reply: Option<String> = None;
     let mut final_text = String::new();
     let mut model_substituted: Option<(String, String)> = None;
     let mut aborted_text: Option<String> = None;
@@ -933,6 +1123,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut goal_token_start: u64 = 0;
     let mut goal_prev_text = String::new();
     let mut next_is_goal_continuation = false;
+    // 이미 있었거나 알린 위임 작업 — 실행이 끝날 때 작업 폴더에 들어오지 않은 새 작업만 알린다.
+    let mut known_agent_tasks: Option<std::collections::HashSet<String>> = None;
     let mut active_plan_id: Option<(String, Vec<String>)> = None;
     // RC5-6(실행 QA 5차): `/plan-execute` · `/autopilot` 실행 중 실제로 실행된 도구 호출 수 — 0 이면
     // 단계를 "done" 으로 일괄 표시하지 않는다.
@@ -940,6 +1132,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // RC5-7: `--phase-max-iterations` — (계획 시작 시 iterations, 계획 전체 턴 상한 = 단계당 상한 × 단계 수).
     let mut plan_iteration_cap: Option<(u32, u32)> = None;
     let mut warned_large_undo: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut warned_damaged: std::collections::HashSet<String> = std::collections::HashSet::new();
     // plan(진행) 이벤트 중복 제거 — 원본 `ttyRenderer`(터미널 렌더러).
     // 작은 창에서 `tool_search` 로 찾아 "풀어 준" 도구 이름 — 이번 실행 내내 유지된다
     // (사용자 지시, 2026-12-03: 창이 작아 도구를 줄였다는 안내를 매번 띄우는 대신,
@@ -986,7 +1179,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             for stopped in queue.take_matching(|p| held.contains(&p.id)) {
                 record_unanswered_turn(&mut history, &stopped.text, "[중단됨]");
             }
-            // 새 지시가 딸려 왔으면 그것을 이어서 돌리고, 빈 중지면 아무것도 돌리지 않는다.
+            // 새 지시가 딸려 왔으면 그것을 이어서 돌리고, 빈 중지면 아무것도 돌리지 않는다 — 훅이 도는 동안
+            // 보낸 지시도 마찬가지다.
+            if !queue.has_redirect() {
+                drop_stopped_prompts(&mut queue, &mut history, &mut renderer);
+            }
             session_start_aborted = queue.is_empty();
             if session_start_aborted {
                 stop_reason = "aborted".to_string();
@@ -996,6 +1193,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         }
     }
 
+    // 함께 돌린 위임 — 루프를 중간에 나와도 그 카드를 닫을 수 있게 밖에 둔다.
+    let mut delegated_ahead: std::collections::BTreeMap<usize, DelegateAhead> = Default::default();
     'daemon_session: loop {
     // 대체 모델로 바꿨으면 원래 모델 — 그 지시에만 쓴다(provider 는 상주 엔진에서 계속 쓴다). 되돌리는 곳은
     // 둘: 다음 지시 시작, 그리고 `'outer` 를 중간에 나온 경우까지 거치는 실행 기록 뒤.
@@ -1015,6 +1214,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         next_prompt(&mut queue)
     } {
         stop_reason = "completed".to_string();
+        crate::provider::reset_waiting_notice();
+        provider.restore_thinking_off();
         if let Some(model) = fallback_from.take() {
             provider.set_model(&model);
         }
@@ -1037,9 +1238,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         }
         run_history.start(&run_id, &prompt);
         let is_goal_cont = std::mem::take(&mut next_is_goal_continuation);
+        // `/goal` 이 이어 가는 회차는 같은 요청이다 — 앞 회차의 위임 결과를 "지난 요청 것" 으로 빼지 않는다.
+        if !is_goal_cont {
+            tools::note_prompt_start(&cwd);
+        }
+        known_agent_tasks.get_or_insert_with(|| tools::agent_task_ids(&cwd));
         if is_goal_cont {
             active_workflow = Some("goal".to_string());
         } else {
+            // 사용자가 `@` 로 가리킨 파일은 이번 지시에서 묻지 않고 읽는다 (49차 BUG-018). 자동 이어 가기는 직전 것을 잇는다.
+            settings.user_named_files = crate::permissions::user_named_files(&prompt, &cwd);
             active_workflow = None;
             workflow_objective.clear();
             goal_session_id = None;
@@ -1051,6 +1259,24 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             active_plan_id = None;
             plan_tool_calls = 0;
             plan_iteration_cap = None;
+        }
+
+        // 49차 BUG-021: 깨진 훅 파일 · 모르는 이벤트는 실행마다 알린다 — 한 번만 알리면 꺼진 줄 모른다.
+        // `/goal` 이 스스로 이어 가는 차례는 같은 실행이다.
+        for msg in if is_goal_cont { Vec::new() } else { hooks.warnings() } {
+            renderer.ensure_started();
+            renderer.event(&json!({
+                "type": "userMessage",
+                "event": { "message": msg, "level": "warning" },
+            }));
+        }
+
+        if let Some(msg) = (!is_goal_cont).then(|| crate::brain::off_notice(&cwd, &settings)).flatten() {
+            renderer.ensure_started();
+            renderer.event(&json!({
+                "type": "userMessage",
+                "event": { "message": msg, "level": "info" },
+            }));
         }
 
         if let Some(msg) = corrupt_session_notice.take() {
@@ -1115,10 +1341,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             if workflow == "compact" {
                 undo.drop_last_checkpoint();
                 renderer.ensure_started();
-                let vis = match settings.permission_mode {
-                    crate::config::PermissionMode::ReadOnly => tools::VisibilityMode::ReadOnly,
-                    _ => tools::VisibilityMode::Full,
-                };
+                let vis = visibility_for(&settings);
                 let mut compact_tools = tools::visible_definitions_for_workspace(vis, &settings.raw, &cwd);
                 compact_tools.extend(mcp_defs.iter().cloned());
                 let tools_tokens = crate::compact::estimate_tools_tokens(&compact_tools);
@@ -1196,10 +1419,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 let reg = crate::slash::SlashCommandRegistry::new();
                 let mut lines = vec![crate::i18n::tr("사용 가능한 슬래시 명령어:", "Available slash commands:")];
                 for c in &reg.commands {
-                    lines.push(format!("  {} — {}", c.name, c.description));
+                    lines.push(format!("  {} — {}", c.name, c.text()));
                 }
-                for (name, description) in crate::slash::DIRECT_COMMANDS {
-                    lines.push(format!("  {name} — {description}"));
+                for (name, ko, en) in crate::slash::DIRECT_COMMANDS {
+                    lines.push(format!("  {name} — {}", crate::i18n::tr(ko, en)));
                 }
                 let msg = lines.join("\n");
                 renderer.command_reply(&msg, false);
@@ -1230,7 +1453,21 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     final_text = err_msg;
                     continue;
                 }
-                active_workflow = Some(workflow.to_string());
+                // 49차 BUG-025: PLAN 에서 실행 워크플로는 계획만 세우거나(`/plan-execute` · `/autopilot`), 시작하지 않는다.
+                let plan_only = settings.mode == crate::config::RunMode::Plan;
+                if plan_only && !matches!(workflow, "plan-execute" | "autopilot") {
+                    undo.drop_last_checkpoint();
+                    renderer.ensure_started();
+                    stop_reason = COMMAND_FAILED.to_string();
+                    let notice = plan_mode_notice(args);
+                    renderer.command_reply(&notice, true);
+                    record_unanswered_turn(&mut history, &prompt, &notice);
+                    final_text = notice;
+                    continue;
+                }
+                if !plan_only {
+                    active_workflow = Some(workflow.to_string());
+                }
                 workflow_objective = obj.to_string();
                 if matches!(workflow, "plan-execute" | "autopilot") {
                     let max_phases = settings.raw_u64("plan.maxPhases", 8).clamp(1, 99) as usize;
@@ -1248,8 +1485,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             }
                         });
                         // H-7: 계획 분해는 모델 호출 한 번이라 느린 서버에서는 오래 걸린다 — 대기 안내를 낸다.
+                        let outline = crate::plan::project_outline(&cwd);
                         let decomp = with_wait_beat(
-                            crate::plan::decompose(obj, &provider, &cancel_rx),
+                            crate::plan::decompose(obj, &outline, &provider, &cancel_rx),
                             &settings,
                             &mut renderer,
                             "계획을 분해하는 중".to_string(),
@@ -1279,7 +1517,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     };
                     phases.truncate(max_phases);
                     let phases_str = phases.join(" → ");
-                    if settings.raw_bool("plan.confirmDecomposition", true)
+                    if !plan_only
+                        && settings.raw_bool("plan.confirmDecomposition", true)
                         && !args.yes
                         && (args.terminal || args.interactive_control)
                     {
@@ -1327,6 +1566,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             _ => {}
                         }
                     }
+                    if plan_only {
+                        renderer.event(&json!({ "type": "userMessage", "event": { "message": plan_mode_notice(args), "level": "info" } }));
+                        prompt = format!(
+                            "[워크플로 /{workflow}] 목표: {obj}\n계획 단계: {phases_str}\nPLAN 모드이므로 실행하지 말고, 필요한 파일을 읽어 단계별로 구체적인 실행 계획을 작성하세요."
+                        );
+                    } else {
                     let mut plan_store = crate::plan::PlanStore::load(&cwd);
                     let plan_id = plan_store.create(obj, phases.clone());
                     if !phases.is_empty() {
@@ -1351,6 +1596,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     prompt = format!(
                         "[워크플로 /{workflow}] 목표: {obj}\n실행 단계: {phases_str}\n위 단계를 순서대로 실제 도구로 수행·검증하고 최종 결과만 보고하세요."
                     );
+                    }
                 } else {
                     if workflow == "goal" {
                         goal_target_iters = goal_max_iterations(&settings);
@@ -1379,9 +1625,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "[워크플로 /ponytail] 목표: {obj}\n불필요한 변경을 피하고 최소 범위 코드만 도구로 수정한 뒤 검증하세요."
                         );
                     } else if matches!(workflow, "multi-edit" | "ultrawork") {
-                        let max_agents = settings.raw_u64("multiEdit.maxAgents", 2).clamp(1, 16);
+                        let max_agents = multi_edit_max_agents(&settings);
                         prompt = format!(
-                            "[워크플로 /{workflow}] 목표: {obj}\n최대 병렬 에이전트 상한: {max_agents}개 (delegate_task 동시 위임 시 준수)\n도구를 사용해 작업을 실행하고 테스트/검증으로 목표 완결을 확인하세요."
+                            "[워크플로 /{workflow}] 목표: {obj}\n서로 다른 파일에서 독립된 부분은 부분마다 delegate_task 하나씩, 같은 턴에 맡기고(동시에 최대 {max_agents}개), 돌려받은 taskIds 로 apply_agent_merge 를 불러 합친 뒤 확인하세요. 직접 고칠 것은 병합을 마친 다음에 고치세요. 한 파일의 작은 변경은 맡기지 말고 직접 하세요.\n도구를 사용해 작업을 실행하고 테스트/검증으로 목표 완결을 확인하세요."
                         );
                     } else if workflow == "goal" {
                         prompt = format!(
@@ -1437,6 +1683,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     .map(String::from)
                     .unwrap_or_else(|| result.to_string());
                 final_text = detail_str.clone();
+                if workflow == "hooks" {
+                    unrecorded_reply = Some(detail_str.clone());
+                }
                 renderer.reply_shown(&detail_str, !ok);
                 renderer.event(&json!({
                     "type": "progress",
@@ -1469,6 +1718,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     unlocked_tools.clear();
                     frozen_mcp_schemas.clear();
                     skill_activation = crate::p11_runtime::SkillActivationRegistry::from_skills(activation_index.list());
+                    crate::session::bind_active_chat(&session_file);
+                    set_save_debt(&session_file, |d| *d = SaveDebt::default());
+                    continue;
+                }
+                // 49차 BUG-021: 훅 목록 · 승인 대기에는 명령줄이 담긴다 — `/help` 처럼 모델에 보내는 대화에는 넣지 않는다.
+                if workflow == "hooks" {
                     continue;
                 }
                 // BUG-005(13차 QA): `role: "assistant"` 만 history에 추가하면 `system -> assistant` 또는
@@ -1504,7 +1759,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     .commands
                     .iter()
                     .map(|c| c.name)
-                    .chain(crate::slash::DIRECT_COMMANDS.iter().map(|(name, _)| *name))
+                    .chain(crate::slash::DIRECT_COMMANDS.iter().map(|(name, _, _)| *name))
                     .collect();
                 let list = valid_cmds.join(", ");
                 let msg = crate::i18n::tr(
@@ -1551,6 +1806,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 record_unanswered_turn(&mut history, &prompt, "[중단됨]");
                 if consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await {
                     undo.commit_open();
+                    run_history.finish(&run_id, "aborted", "", iterations);
+                    renderer.continue_after_summary();
                     renderer.summary("", false, "aborted");
                     continue 'outer;
                 }
@@ -1678,6 +1935,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             record_unanswered_turn(&mut history, &prompt, "[중단됨]");
             if consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await {
                 undo.commit_open();
+                run_history.finish(&run_id, "aborted", "", iterations);
+                renderer.continue_after_summary();
                 renderer.summary("", false, "aborted");
                 continue 'outer;
             }
@@ -2046,6 +2305,19 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         // 해당 `user` 메시지 직전 `<system-reminder>` 로 배치해 KV-캐시 프리픽스를 보존한다.
         let mut dynamic_reminders = build_dynamic_turn_reminders(&cwd, &settings, &prompt);
         dynamic_reminders.extend(system_delta.take());
+        let multi_edit = settings.mode == crate::config::RunMode::MultiEdit || matches!(active_workflow.as_deref(), Some("multi-edit" | "ultrawork"));
+        if multi_edit && settings.permission_mode != crate::config::PermissionMode::ReadOnly {
+            // 49차 BUG-026: 창이 작아 도구를 줄여도 나눠 맡기는 도구는 남긴다.
+            unlocked_tools.extend(["delegate_task".to_string(), "apply_agent_merge".to_string()]);
+            if let Some((for_model, for_user)) = delegation_blocker(&cwd) {
+                dynamic_reminders.push(for_model);
+                if delegation_notice_due(&session_file, &for_user) {
+                    renderer.event(&json!({ "type": "userMessage", "event": { "message": for_user, "level": "info" } }));
+                }
+            } else {
+                dynamic_reminders.extend(submodule_reminder(&cwd));
+            }
+        }
         let user_msg_content = attach_turn_reminders_to_user_prompt(&effective_prompt, &dynamic_reminders);
         history.push(json!({ "role": "user", "content": user_msg_content }));
 
@@ -2075,6 +2347,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             history.push(json!({ "role": "assistant", "content": "[중단됨]" }));
             if consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await {
                 undo.commit_open();
+                run_history.finish(&run_id, "aborted", "", iterations);
+                renderer.continue_after_summary();
                 renderer.summary("", false, "aborted");
                 continue 'outer;
             }
@@ -2140,6 +2414,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let (mut budget_checks, mut budget_last_used, mut budget_last_delta) = (0u32, 0u64, 0u64);
         let mut had_tool_calls_in_prompt = false;
         let mut latest_todos: Vec<Value> = Vec::new();
+        let mut plan_notice_shown = false;
+        // 49차 BUG-032: 끊긴 시도가 화면에 낸 마지막 글 — 다시 시도가 끝내 실패하거나 중지되면 화면과 대화에 남긴다.
+        let mut lost_answer = String::new();
         verified_in_loop = false;
         let mut pre_drained: Option<ControlDrain> = None;
         // plan/03 §3.2: 동일 프롬프트 내 다중 `'turn_loop` 반복에서 매 턴 50+개 도구 스키마를
@@ -2271,13 +2548,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
 
             // 모드별 도구 노출 (L-13) — 8K 이하 소형 창에서는 경량 코어 도구 + 시스템 프롬프트 상한을 적용(BUG-001).
-            let visibility = match settings.permission_mode {
-                crate::config::PermissionMode::ReadOnly => tools::VisibilityMode::ReadOnly,
-                _ => tools::VisibilityMode::Full,
-            };
+            let visibility = visibility_for(&settings);
+            let read_only_run = visibility != tools::VisibilityMode::Full;
             let vis_tag: u8 = match visibility {
                 tools::VisibilityMode::ReadOnly => 1,
                 tools::VisibilityMode::Full => 2,
+                tools::VisibilityMode::Plan => 3,
             };
             // 서버가 `tools/list_changed` 를 보냈으면 블로킹 호출을 워커 풀로 분리해 도구를 갱신한다(P1-16).
             let changed_mcp: Vec<(String, std::sync::Arc<crate::mcp::McpClient>)> = mcp
@@ -2372,11 +2648,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             let (tools_schema, tools_tokens) = cached.unwrap_or_else(|| {
                 let mut defs = tools::visible_definitions_for_workspace(visibility, &settings.raw, &cwd);
                 defs.extend(desktop_defs.iter().cloned());
-                defs.extend(mcp_defs.iter().cloned());
+                // PLAN · 읽기 전용은 MCP 도구를 거절한다(`permissions.rs`) — 목록에도 넣지 않는다.
+                if !read_only_run {
+                    defs.extend(mcp_defs.iter().cloned());
+                    defs.extend(skill_defs.iter().cloned());
+                }
                 defs.extend(plugin_defs.iter().cloned());
-                defs.extend(skill_defs.iter().cloned());
                 if let Some(ref sub_tool) = auto_routing_tool_def {
-                    defs.push(sub_tool.clone());
+                    defs.push(if read_only_run { read_only_sub_agent_tool(sub_tool) } else { sub_tool.clone() });
                 }
                 let external: std::collections::HashSet<&str> =
                     mcp_defs.iter().chain(plugin_defs.iter()).filter_map(|d| d["function"]["name"].as_str()).collect();
@@ -2396,13 +2675,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     "compaction.enabled",
                     settings.raw_bool("contextWindow.autoCompact", true),
                 ),
-                trigger_ratio: settings
-                    .raw
-                    .pointer("/compaction/triggerRatio")
-                    .and_then(|v| v.as_f64())
-                    .or_else(|| settings.raw.pointer("/contextWindow/warnThresholdRatio").and_then(|v| v.as_f64()))
-                    .or_else(|| settings.raw.pointer("/contextWindow/warningRatio").and_then(|v| v.as_f64()))
-                    .unwrap_or(0.78),
+                trigger_ratio: compaction_trigger_ratio(&settings),
                 target_ratio: settings
                     .raw
                     .pointer("/compaction/targetRatio")
@@ -2423,7 +2696,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             {
                 last_assistant_at = now_secs;
                 if history.len().saturating_sub(leading_system_count(&history)) > saved_cursor {
-                    let _ = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await;
+                    if let Err(e) = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await {
+                        eprintln!("connect-engine: {e}");
+                    }
                 }
                 let repo = crate::gate::ArtifactRepository::open(&cwd);
                 let keep = settings.raw_u64("compaction.timeBased.keepRecent", 5).min(100) as usize;
@@ -2463,7 +2738,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 || est_now.saturating_mul(2) >= effective_window as u64)
                 && history.len().saturating_sub(leading_system_count(&history)) > saved_cursor
             {
-                let _ = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await;
+                if let Err(e) = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await {
+                    eprintln!("connect-engine: {e}");
+                }
             }
             // plan/03 §3.5-2: 전체 대화 압축이 일어날 경우 복원할 최근 작업 파일 5개를 압축 전 스냅샷에서 추출.
             let recent_files_before_compact = crate::compact::collect_recent_touched_files(&history, 5);
@@ -2634,12 +2911,26 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 "compacted": pre.compacted,
                 "detail": pre.note,
             }));
+            if pre.verdict != "block" {
+                if let Some(percent) = context_warning_due(&settings, &session_file, pre.total_tokens as u64, pre.window as u64, pre.compacted) {
+                    renderer.event(&json!({
+                        "type": "userMessage",
+                        "event": {
+                            "message": crate::i18n::tr(
+                                &format!("이 대화가 컨텍스트 창의 {percent}% 를 쓰고 있습니다. 그대로 이어 가도 되며, 줄이려면 /compact 를 실행하거나 새 대화를 시작하세요."),
+                                &format!("This conversation uses {percent}% of the context window. You can carry on; to shrink it run /compact or start a new conversation."),
+                            ),
+                            "level": "warning",
+                        },
+                    }));
+                }
+            }
             if pre.verdict == "block" {
                 renderer.event(&json!({
                     "type": "userMessage",
                     "event": {
                         "message": format!(
-                            "컨텍스트 창 초과 — 압축으로도 답할 자리가 없습니다 (창 {} / 요청 {} 토큰). 새 대화을 시작하세요.",
+                            "컨텍스트 창 초과 — 압축으로도 답할 자리가 없습니다 (창 {} / 요청 {} 토큰). 새 대화를 시작하세요.",
                             pre.window, pre.total_tokens
                         ),
                         "level": "error",
@@ -2779,19 +3070,21 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         provider.set_retry_after_silence(false);
                         provider.prepare_retry("");
                         overload_streak = 0;
+                        if !t.0.text.is_empty() || !t.0.tool_calls.is_empty() {
+                            lost_answer.clear();
+                        }
                         break (t, prefetched);
                     }
                     Err(e) => {
                         provider.set_retry_after_silence(false);
+                        if !renderer.attempt_text().trim().is_empty() {
+                            lost_answer = renderer.attempt_text().to_string();
+                        }
                         if *cancel_rx.borrow() {
                             stop_reason = "aborted".to_string();
+                            keep_lost_answer(&mut renderer, &mut turn_text, &mut segment_break, &lost_answer);
                             final_text = turn_text.clone();
-                            let partial = if turn_text.trim().is_empty() {
-                                "[중단됨]".to_string()
-                            } else {
-                                format!("{turn_text}\n\n[중단됨]")
-                            };
-                            history.push(json!({ "role": "assistant", "content": partial }));
+                            history.push(json!({ "role": "assistant", "content": aborted_partial(&lost_answer) }));
                             break 'outer;
                         }
                         let msg = e.to_string();
@@ -2875,7 +3168,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 max_tool_result_chars: compactor.config.max_tool_result_chars.min(2_000),
                             });
                             if history.len().saturating_sub(leading_system_count(&history)) > saved_cursor {
-                                let _ = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await;
+                                if let Err(e) = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await {
+                                    eprintln!("connect-engine: {e}");
+                                }
                             }
                             let (did_shrink, before_t, after_t, _) =
                                 crate::compact::manual_compact_with_budget(
@@ -2916,11 +3211,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         // 스트림은 끝까지 왔는데 도구 인자가 JSON 이 아니다 — 모델의 출력 문제이고, 위의 인자
                         // 복구(힌트를 붙여 2번)를 이미 다 썼다. 같은 요청을 전송 재시도로 또 보내면 화면에
                         // "1/2" 다음 "n/3" 두 카운터가 이어 보였다 (37차 QA BUG-1210-009). 여기서 끝낸다.
-                        let kind = if msg.contains("invalid tool call arguments JSON") {
-                            crate::recovery::FailureKind::Permanent
-                        } else {
-                            crate::recovery::FailureKind::from_error(&msg)
-                        };
+                        let kind = run_failure_kind(&msg);
                         recovery.record(&run_id, &msg, kind, attempt);
                         provider.prepare_retry(&msg);
                         // plan2 P2-34: 같은 모델이 과부하로 3번 연속 실패하면 `runtime.fallbackModel` 로 바꾼다. 가벼운 모델에
@@ -2958,19 +3249,21 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         let retry_after = crate::recovery::parse_retry_after_secs(&msg)
                             .or_else(|| crate::recovery::parse_retry_after_ms_tag(&msg).map(|ms| ms.div_ceil(1000)));
                         let delay = retry_policy.jittered_delay_ms_for(attempt, kind, retry_after);
+                        let (max_attempts, delay) = retry_bounds(&msg, retry_policy.max_attempts_for(kind), delay);
                         let in_time = request_deadline
                             .map_or(true, |deadline| tokio::time::Instant::now() + Duration::from_millis(delay) < deadline);
-                        // 연결된 서버가 첫 토큰을 못 낸 요청은 다시 보내도 대화를 처음부터 다시 읽는다 — 한 번만 더 해 본다.
-                        let max_attempts = match retry_policy.max_attempts_for(kind) {
-                            max if msg.contains(crate::provider::SERVER_CONNECTED) => max.min(2),
-                            max => max,
-                        };
                         if in_time && attempt < max_attempts && recovery.can_retry(&run_id, &retry_policy) {
                             // 재시도 안내도 UI 언어를 따른다 (39차 QA BUG-005).
                             let retry_secs = delay as f64 / 1000.0;
+                            let reason = first_token_timeout_text(&msg)
+                                .or_else(|| crate::provider::stream_timeout_text(&msg))
+                                .or_else(|| unsent_text(&msg, &settings.base_url))
+                                .or_else(|| server_error_text(&msg))
+                                .or_else(|| cut_off_text(&msg))
+                                .unwrap_or_else(|| msg.clone());
                             let error_summary = crate::i18n::tr(
-                                &format!("{} ({retry_secs:.1}s 후 재시도)", first_token_timeout_text(&msg).unwrap_or_else(|| msg.clone())),
-                                &format!("{} (retrying in {retry_secs:.1}s)", first_token_timeout_text(&msg).unwrap_or_else(|| msg.clone())),
+                                &format!("{reason} ({retry_secs:.1}s 후 재시도)"),
+                                &format!("{reason} (retrying in {retry_secs:.1}s)"),
                             );
                             renderer.discard_attempt();
                             renderer.event(&json!({
@@ -2993,24 +3286,26 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             };
                             if cancelled {
                                 stop_reason = "aborted".to_string();
+                                keep_lost_answer(&mut renderer, &mut turn_text, &mut segment_break, &lost_answer);
                                 final_text = turn_text.clone();
-                                let partial = if turn_text.trim().is_empty() {
-                                    "[중단됨]".to_string()
-                                } else {
-                                    format!("{turn_text}\n\n[중단됨]")
-                                };
-                                history.push(json!({ "role": "assistant", "content": partial }));
+                                history.push(json!({ "role": "assistant", "content": aborted_partial(&lost_answer) }));
                                 break 'outer;
                             }
                             continue;
                         }
                         // 오류 종료 경로 통일 (L-09, P1-8): 데몬/비데몬 모두 공용 마무리(Stop/SessionEnd 훅,
                         // Plan/Goal/Undo/백그라운드 작업/메트릭 정리)로 합류한다.
+                        // 49차 BUG-032: 받은 글은 화면에도 대화에도 중지와 같은 표식으로 남긴다.
+                        let kept = keep_lost_answer(&mut renderer, &mut turn_text, &mut segment_break, &lost_answer);
                         renderer.event(&json!({
                             "type": "error",
-                            "event": { "message": friendly_run_error(&e.to_string()), "level": "error" },
+                            "event": { "message": friendly_run_error(&e.to_string(), &settings.base_url), "level": "error" },
                         }));
-                        note_unanswered_request(&mut history, &turn_text, &e.to_string());
+                        if kept {
+                            history.push(json!({ "role": "assistant", "content": aborted_partial(&lost_answer) }));
+                        } else {
+                            note_unanswered_request(&mut history, &turn_text, &e.to_string());
+                        }
                         stop_reason = "error".to_string();
                         final_text = turn_text.clone();
                         break 'outer;
@@ -3060,14 +3355,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             // L-03: 조각은 스트리밍 중에 이미 나갔다 — 여기서 전체를 한 번 더 보내면 중복이다.
             if turn.tool_calls.is_empty() {
                 if *cancel_rx.borrow() {
+                    keep_lost_answer(&mut renderer, &mut turn_text, &mut segment_break, &lost_answer);
                     break_segment(&mut turn_text, &mut segment_break, &turn.text);
                     append_dedup_overlap(&mut turn_text, &turn.text);
-                    let partial = if turn_text.trim().is_empty() {
-                        "[중단됨]".to_string()
-                    } else {
-                        format!("{turn_text}\n\n[중단됨]")
-                    };
-                    history.push(json!({ "role": "assistant", "content": partial }));
+                    let mut unsaved = std::mem::take(&mut lost_answer);
+                    append_dedup_overlap(&mut unsaved, &turn.text);
+                    history.push(json!({ "role": "assistant", "content": aborted_partial(&unsaved) }));
                     stop_reason = "aborted".to_string();
                     break;
                 }
@@ -3124,11 +3417,17 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
                 // 2) 도구 호출도 텍스트도 없는 빈 응답.
                 if turn.text.trim().is_empty() {
+                    // 49차 BUG-032: 끊긴 답을 다시 받았는데 비어 있다 — 받은 부분을 남기고, 사고 설정 탓으로 돌리지 않는다.
+                    let cut_off = std::mem::take(&mut lost_answer);
+                    let cut = keep_lost_answer(&mut renderer, &mut turn_text, &mut segment_break, &cut_off);
                     if can_continue
                         && empty_recovery_on
                         && empty_attempts < 3
                         && crate::hooks::empty_response_recovery(&turn.text, false).is_some()
                     {
+                        if cut {
+                            history.push(json!({ "role": "assistant", "content": cut_off }));
+                        }
                         match drain_control(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await {
                             ControlDrain::None => {}
                             other => {
@@ -3138,15 +3437,31 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }
                         empty_attempts += 1;
                         auto_continues += 1;
+                        // 49차 BUG-036: 사고를 끈 요청에 빈 답만 내는 모델이 있다 — 다음 시도는 끔 신호를 빼고 한 번 알린다.
+                        if !cut && provider.drop_thinking_off() {
+                            renderer.event(&json!({
+                                "type": "userMessage",
+                                "event": {
+                                    "message": crate::i18n::tr(
+                                        "이 모델은 사고를 끈 요청에 빈 답을 보내서, 사고 설정 없이 다시 요청했습니다. 계속 이러면 사고를 켜 주세요(명령줄은 --think low).",
+                                        "This model returned an empty answer with thinking turned off, so the request was sent again without that setting. If it keeps happening, turn thinking on (--think low on the command line).",
+                                    ),
+                                    "level": "warning",
+                                },
+                            }));
+                        }
                         // 엄격한 역할 교대를 유지하기 위해 마지막이 assistant 가 아니면 빈 assistant 를 먼저 둔다.
                         if history.last().and_then(|m| m["role"].as_str()) != Some("assistant") {
                             history.push(json!({ "role": "assistant", "content": "" }));
                         }
+                        let what = if cut {
+                            "Your previous answer was cut off and the resend came back empty. Continue from where the text above stops, without repeating it, and complete the user's request."
+                        } else {
+                            "Your last response was empty. Continue and complete the user's request with tool calls or a complete final answer."
+                        };
                         history.push(json!({
                             "role": "user",
-                            "content": format!(
-                                "[Empty Response Recovery] attempt {empty_attempts}/3: Your last response was empty. Continue and complete the user's request with tool calls or a complete final answer."
-                            ),
+                            "content": format!("[Empty Response Recovery] attempt {empty_attempts}/3: {what}"),
                         }));
                         journal.record(
                             crate::journal::RULE,
@@ -3155,9 +3470,35 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         );
                         continue;
                     }
-                    history.push(json!({ "role": "assistant", "content": turn.text }));
-                    if empty_attempts > 0 {
+                    if cut {
+                        history.push(json!({ "role": "assistant", "content": aborted_partial(&cut_off) }));
                         stop_reason = "empty-response".to_string();
+                        renderer.event(&json!({
+                            "type": "userMessage",
+                            "event": {
+                                "message": crate::i18n::tr(
+                                    "서버 연결이 끊긴 뒤 다시 받은 답이 비어 있어 받은 부분까지만 남겼습니다. 이어서 하려면 '계속'이라고 보내 주세요.",
+                                    "The connection broke and the resent request returned an empty answer, so only the text received so far is kept. Send 'continue' to go on.",
+                                ),
+                                "level": "warning",
+                            },
+                        }));
+                        break;
+                    }
+                    history.push(json!({ "role": "assistant", "content": turn.text }));
+                    // 49차 BUG-084: 복구를 끄면 빈 말풍선만 남았다 — 답이 비었다고 말하고 할 일을 알린다.
+                    if empty_attempts > 0 || turn_text.trim().is_empty() {
+                        stop_reason = "empty-response".to_string();
+                        renderer.event(&json!({
+                            "type": "userMessage",
+                            "event": {
+                                "message": crate::i18n::tr(
+                                    "모델이 빈 답을 보냈습니다. 다시 보내 주세요. 대화가 길면 /compact 로 줄이고, 그래도 같으면 사고 설정이나 모델을 바꿔 보세요.",
+                                    "The model returned an empty answer. Please send the request again; shorten a long conversation with /compact, or change the thinking setting or the model if it repeats.",
+                                ),
+                                "level": "warning",
+                            },
+                        }));
                     }
                     break;
                 }
@@ -3170,7 +3511,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     && !last_auto_text.is_empty()
                     && turn.text.trim() == last_auto_text.trim();
 
-                if todo_cont_on && can_continue && todo_attempts < 3 {
+                // PLAN 은 실행하지 않는다 — 실행을 재촉하는 이어 가기와 검증 명령도 하지 않는다 (49차 BUG-025).
+                let plan_mode = settings.mode == crate::config::RunMode::Plan;
+                if todo_cont_on && !plan_mode && can_continue && todo_attempts < 3 {
                     if let Some(todo_msg) = crate::hooks::todo_continuation(&latest_todos) {
                         match drain_control(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await {
                             ControlDrain::None => {}
@@ -3209,6 +3552,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
 
                 if had_tool_calls_in_prompt
+                    && !plan_mode
                     && can_continue
                     && promise_attempts < 2
                     && detect_unfinished_promise(&turn.text)
@@ -3248,7 +3592,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     continue;
                 }
 
-                if !verifier.is_empty() {
+                if !verifier.is_empty() && !plan_mode {
                     let v = verify_listening(&verifier, &cwd, &control_file, &cancel_tx).await;
                     verified_in_loop = true;
                     if *cancel_rx.borrow() {
@@ -3335,7 +3679,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
             if let Some(cfg) = &am_cfg {
                 for tc in turn.tool_calls.iter_mut() {
-                    crate::agent_manager::route_delegate_call(cfg, &mut tc.name, &mut tc.input, &cwd);
+                    route_delegation(cfg, &mut tc.name, &mut tc.input, &cwd, read_only_run);
                 }
             }
 
@@ -3446,11 +3790,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     fill_missing_aborted_tool_responses(
                         &mut history,
                         &turn.tool_calls,
-                        "사용자가 실행을 중지했습니다.",
+                        &crate::i18n::stopped_by_user(),
                     );
                     stop_reason = "aborted".to_string();
                     final_text = turn_text.clone();
-                    history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                    history.push(json!({ "role": "assistant", "content": aborted_partial("") }));
                     break 'outer;
                 }
                 stream_outcomes = map;
@@ -3458,6 +3802,31 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             let turn_tools_start = history.len();
             // 실행 로그에 적은 호출의 순번 — 실행 전에 막힌 나머지는 턴 끝에 한 번에 적는다.
             let mut logged_calls: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            delegated_ahead.clear();
+            if multi_edit && !read_only_run && !hooks.has_event(crate::hooks::PRE_TOOL_USE) && !*cancel_rx.borrow() {
+                let group = delegates_to_run_together(&turn.tool_calls);
+                let used = tool_call_counts.get("delegate_task").copied().unwrap_or(0) as usize;
+                if group.len() >= 2 && used + group.len() <= tool_cap_for_name(&settings, "delegate_task") as usize {
+                    delegated_ahead = run_delegates_together(
+                        &group,
+                        &turn.tool_calls,
+                        &mut renderer,
+                        &control_file,
+                        &settings,
+                        delegate_settings.as_ref().unwrap_or(&settings),
+                        args,
+                        &cwd,
+                        executor.registry().get("delegate_task").map(|s| s.permission.clone()),
+                        &mut trust,
+                        &mut allow_for_run,
+                        &hooks,
+                        &mut exec_gate,
+                        &mut queue,
+                        &cancel_tx,
+                    )
+                    .await?;
+                }
+            }
             for batch in tool_batches {
                 let batch_indices: Vec<usize> = match batch {
                     tools::ExecutionBatch::Parallel(idxs) => idxs,
@@ -3510,11 +3879,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         fill_missing_aborted_tool_responses(
                             &mut history,
                             &turn.tool_calls,
-                            "사용자가 실행을 중지했습니다.",
+                            &crate::i18n::stopped_by_user(),
                         );
                         stop_reason = "aborted".to_string();
                         final_text = turn_text.clone();
-                        history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                        history.push(json!({ "role": "assistant", "content": aborted_partial("") }));
                         break 'outer;
                     }
                     map
@@ -3639,7 +4008,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     // 지연 도구 브리지로 부른 `delegate_task` 도 같은 규칙을 따른다.
                     let bridged_tc = bridged_tc.map(|mut tc| {
                         if let Some(cfg) = am_cfg.as_ref() {
-                            crate::agent_manager::route_delegate_call(cfg, &mut tc.name, &mut tc.input, &cwd);
+                            route_delegation(cfg, &mut tc.name, &mut tc.input, &cwd, read_only_run);
                         }
                         tc
                     });
@@ -3675,10 +4044,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     if pre.aborted || sub_agent_hooks.values().any(|r| r.aborted) {
                         close_remaining_subagent_cards(prefetched_sub_agents, &mut renderer);
                         let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
-                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
+                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &crate::i18n::stopped_by_user());
                         stop_reason = "aborted".to_string();
                         final_text = turn_text.clone();
-                        history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                        history.push(json!({ "role": "assistant", "content": aborted_partial("") }));
                         break 'outer;
                     }
                     if let Some(reason) = pre.blocked {
@@ -3911,10 +4280,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     if post_aborted || *cancel_rx.borrow() {
                         close_remaining_subagent_cards(prefetched_sub_agents, &mut renderer);
                         let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
-                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
+                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &crate::i18n::stopped_by_user());
                         stop_reason = "aborted".to_string();
                         final_text = turn_text.clone();
-                        history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                        history.push(json!({ "role": "assistant", "content": aborted_partial("") }));
                         break 'outer;
                     }
                     continue;
@@ -3923,10 +4292,21 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 // 병합은 승인을 묻기 전에 끝나 있던 작업만 "확인받은 것" 으로 친다.
                 let merge_reviewed = (tc.name == "apply_agent_merge").then(|| tools::completed_agent_task_ids(&cwd));
                 let mut permission_note: Option<String> = None;
+                let mut ahead = delegated_ahead.remove(&tc_idx);
+                let decided_ahead = ahead.as_mut().and_then(|a| {
+                    permission_note = a.note.take();
+                    a.decision.take()
+                });
                 // plan_skydive: 데스크톱 도구는 일반 승인 경로를 지나지 않는다 — 화면 동의·입력 승인은 desktop
                 // 실행 경로가 직접 묻는다(ASK-4·ASK-10). 여기서는 통과시키고 실행 분기에서 처리한다.
-                let permission_decision = if crate::desktop::is_desktop_tool(&tc.name) {
+                let permission_decision = if let Some(decision) = decided_ahead {
+                    decision
+                } else if crate::desktop::is_desktop_tool(&tc.name) || tools::normalize_tool_name(&tc.name) == "todo_write" {
+                    // 49차 BUG-074: 할 일 목록은 모델의 내부 메모다 — 어느 모드에서도 묻지 않고 PLAN·읽기 전용에서도 쓴다.
                     PermissionDecision::Allowed
+                } else if read_only_run && changes_state_through_light_tool(&executor, &tc.name, &input) {
+                    // 49차 BUG-025: 위임 · 작업 만들기가 PLAN 에서 승인 카드를 띄우고 워크트리를 만들었다.
+                    PermissionDecision::PolicyDenied(if visibility == tools::VisibilityMode::Plan { "plan" } else { "readOnly" })
                 } else {
                     check_permission_with_note(
                     &mut renderer,
@@ -3962,14 +4342,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     PermissionDecision::Aborted => {
                         // 승인 대기 중 중단 — 미소비 abort 정리 + 미응답 tool_calls 채움 + `[중단됨]` 표식 (`R-02`).
                         let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
-                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
+                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &crate::i18n::stopped_by_user());
                         stop_reason = "aborted".to_string();
                         final_text = turn_text.clone();
-                        let partial = if turn_text.trim().is_empty() {
-                            "[중단됨]".to_string()
-                        } else {
-                            format!("{turn_text}\n\n[중단됨]")
-                        };
+                        let partial = aborted_partial("");
                         history.push(json!({ "role": "assistant", "content": partial }));
                         break 'outer;
                     }
@@ -3991,7 +4367,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         continue;
                     }
                     PermissionDecision::Unanswered(why) => {
-                        let (for_model, for_user) = if why == "timeout" {
+                        let (for_model, for_user) = if why != "timeout" && args.yes {
+                            (
+                                "Permission was not granted: --yes does not approve this action and this run cannot ask anyone. Do not retry it; ask the user.",
+                                crate::i18n::tr(
+                                    "--yes 로도 승인되지 않는 작업인데 물어볼 수 없어 실행하지 않았습니다. 대화형으로 실행해 직접 승인하세요.",
+                                    "Not run: --yes does not approve this and nobody can be asked. Run interactively and approve it yourself.",
+                                ),
+                            )
+                        } else if why == "timeout" {
                             (
                                 "Permission was not granted: nobody answered the approval request in time. Do not retry the same action; ask the user instead.",
                                 crate::i18n::tr(
@@ -4020,30 +4404,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         continue;
                     }
                     PermissionDecision::PolicyDenied(why) => {
-                        let msg = match why {
-                            "readOnly" => "Permission denied by readOnly mode.",
-                            "plan" => "Permission denied in plan mode.",
-                            "outsideRead" => "Permission denied: reading outside the workspace needs approval.",
-                            _ => "Permission denied by non-interactive safety policy. This action needs approval and nobody can answer; it runs only with --yes, in AUTO mode, or in an interactive session.",
-                        };
+                        let (msg, for_user) = policy_denied_text(why);
                         history.push(json!({
                             "role": "tool",
                             "tool_call_id": tc.id,
                             "content": msg
                         }));
-                        // 모델에게는 위 영어 원문, 화면에는 UI 언어 문구 (48차 BUG-007).
-                        let for_user = match why {
-                            "readOnly" => crate::i18n::tr("읽기 전용 모드라 실행하지 않았습니다.", "Not run: read-only mode blocks this."),
-                            "plan" => crate::i18n::tr("PLAN 모드라 실행하지 않았습니다.", "Not run: plan mode blocks this."),
-                            "outsideRead" => crate::i18n::tr(
-                                "작업 폴더 밖을 읽으려면 승인이 필요해 실행하지 않았습니다.",
-                                "Not run: reading outside the workspace needs approval.",
-                            ),
-                            _ => crate::i18n::tr(
-                                "승인이 필요한 작업인데 물어볼 수 없는 실행이라 실행하지 않았습니다. 허용하려면 --yes 를 쓰거나 AUTO 모드·대화형으로 실행하세요.",
-                                "Not run: this needs approval and nobody can answer. Use --yes, AUTO mode, or run interactively.",
-                            ),
-                        };
                         renderer.event(&json!({
                             "type": "tool-error",
                             "toolCallId": tc.id,
@@ -4052,6 +4418,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "message": for_user,
                             "policyDenied": why
                         }));
+                        if why == "plan" && !plan_notice_shown {
+                            plan_notice_shown = true;
+                            renderer.event(&json!({ "type": "userMessage", "event": { "message": plan_mode_notice(args), "level": "warning" } }));
+                        }
                         continue;
                     }
                     PermissionDecision::Allowed => {
@@ -4062,13 +4432,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }
                     }
                 }
-                // toolStart 이벤트 (L-07).
-                renderer.event(&json!({
-                    "type": "tool-call",
-                    "toolCallId": tc.id,
-                    "name": tc.name,
-                    "input": event_input,
-                }));
+                // toolStart 이벤트 (L-07). 먼저 돌려 둔 위임은 시작할 때 이미 냈다.
+                if ahead.as_ref().is_none_or(|a| a.card.is_none()) {
+                    renderer.event(&json!({
+                        "type": "tool-call",
+                        "toolCallId": tc.id,
+                        "name": tc.name,
+                        "input": event_input,
+                    }));
+                }
 
                 // ask_user_question 은 질문 흐름.
                 if tc.name == "ask_user_question" {
@@ -4104,14 +4476,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         None => {
                             // 질문 대기 중 중단 (`R-02`).
                             let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
-                            fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
+                            fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &crate::i18n::stopped_by_user());
                             stop_reason = "aborted".to_string();
                             final_text = turn_text.clone();
-                            let partial = if turn_text.trim().is_empty() {
-                                "[중단됨]".to_string()
-                            } else {
-                                format!("{turn_text}\n\n[중단됨]")
-                            };
+                            let partial = aborted_partial("");
                             history.push(json!({ "role": "assistant", "content": partial }));
                             break 'outer;
                         }
@@ -4190,19 +4558,19 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
-                        "content": json!({ "ok": false, "aborted": true, "error": "사용자가 실행을 중지했습니다." }).to_string(),
+                        "content": json!({ "ok": false, "aborted": true, "error": crate::i18n::stopped_by_user() }).to_string(),
                     }));
-                    fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
+                    fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &crate::i18n::stopped_by_user());
                     renderer.event(&json!({
                         "type": "tool-error",
                         "toolCallId": tc.id,
                         "name": tc.name,
                         "input": event_input,
-                        "message": crate::i18n::tr("사용자가 실행을 중지했습니다.", "You stopped the run."),
+                        "message": crate::i18n::stopped_by_user(),
                     }));
                     stop_reason = "aborted".to_string();
                     final_text = turn_text.clone();
-                    history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                    history.push(json!({ "role": "assistant", "content": aborted_partial("") }));
                     break 'outer;
                 }
                 if let Some(reason) = pre_hooks.blocked {
@@ -4225,7 +4593,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     continue;
                 }
                 // undo — 쓰기/패치/오피스/변환 도구의 모든 대상 경로에 before 스냅샷 (BUG-007).
-                let undo_targets: Vec<String> = undo_target_paths(&tc.name, &input);
+                let mut undo_targets: Vec<String> = undo_target_paths(&tc.name, &input);
+                if tools::normalize_tool_name(&tc.name) == "apply_agent_merge" {
+                    // 49차 BUG-026: 병합한 파일도 `/undo` 로 되돌린다. 아직 도는 작업은 끝난 뒤에 찍어야 빠지지 않는다.
+                    wait_for_merge_tasks(&input, &cwd, &settings, &control_file, &cancel_tx, &mut renderer).await;
+                    undo_targets = tools::agent_merge_changed_files(&input, &cwd);
+                }
                 for p in &undo_targets {
                     undo.record_before(p);
                 }
@@ -4244,7 +4617,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 let bash_pre_snap = if (tools::normalize_tool_name(&tc.name) == "bash" && !bash_is_readonly)
                     || undo_uses_workspace_snapshot(&tc.name)
                 {
-                    save_undo_or_warn(&undo, &cwd);
                     // 큰 작업 폴더에서는 이 단계가 수십 초 걸린다 — 한 번 느렸으면 다음부터 시작 전에 알린다(35차 BUG-015).
                     let announced_snapshot = SLOW_UNDO_SNAPSHOT.load(std::sync::atomic::Ordering::Relaxed);
                     if announced_snapshot {
@@ -4254,6 +4626,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                     let snapshot_started = std::time::Instant::now();
                     let pre = undo.capture_workspace_snapshot(bash_cmd_str);
+                    // 캡처가 되돌릴 자리를 옮겼을 수 있다(49차 BUG-017) — 저장은 그 뒤, 실행 전 상태를 남기기 전.
+                    save_undo_or_warn(&undo, &cwd);
                     if snapshot_started.elapsed() > Duration::from_millis(1_500) {
                         SLOW_UNDO_SNAPSHOT.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -4262,7 +4636,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                     // 복구 기준 시각은 실제로 허용하는 한도를 따른다 — 요청값(1200초까지)을 `admit` 이 600초로 낮추는데
                     // 요청값을 적으면 그 사이 사용자가 만든 파일까지 명령이 만든 것으로 본다.
-                    let requested = std::time::Duration::from_secs(tools::clamp_timeout(input["timeout"].as_u64()));
+                    let requested = std::time::Duration::from_secs(tools::clamp_timeout(tools::whole_number(&input["timeout"])));
                     let limit = match tools::normalize_tool_name(&tc.name).as_str() {
                         "bash" => crate::shell_timeouts::admit(&cwd, bash_cmd_str, requested).unwrap_or(requested),
                         _ => requested,
@@ -4276,23 +4650,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     None
                 };
                 // 런당 도구별 호출 상한 (`runtime.max*CallsPerRun` / `maxToolCallsPerRunDefault`).
-                let cap_key = match tc.name.as_str() {
-                    "read_file" => "runtime.maxFileReadsPerRun",
-                    "bash" => "runtime.maxBashCallsPerRun",
-                    "shell" => "runtime.maxShellCallsPerRun",
-                    "write_file" => "runtime.maxWriteFileCallsPerRun",
-                    "edit_file" => "runtime.maxEditFileCallsPerRun",
-                    "patch_file" => "runtime.maxPatchFileCallsPerRun",
-                    "glob" => "runtime.maxGlobCallsPerRun",
-                    "grep" => "runtime.maxGrepCallsPerRun",
-                    "brain_query" => "runtime.maxBrainQueryCallsPerRun",
-                    "brain_read" => "runtime.maxBrainReadCallsPerRun",
-                    "brain_write" => "runtime.maxBrainWriteCallsPerRun",
-                    _ => "runtime.maxToolCallsPerRunDefault",
-                };
-                let tool_cap = settings
-                    .raw_u64(cap_key, settings.raw_u64("runtime.maxToolCallsPerRunDefault", 999))
-                    .max(1) as u32;
+                let tool_cap = tool_cap_for_name(&settings, &tc.name);
                 let cur_count = tool_call_counts.entry(tc.name.clone()).or_insert(0);
                 *cur_count += 1;
                 plan_tool_calls = plan_tool_calls.saturating_add(1);
@@ -4343,7 +4701,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }));
                         stop_reason = "aborted".to_string();
                         final_text = turn_text.clone();
-                        history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                        history.push(json!({ "role": "assistant", "content": aborted_partial("") }));
                         break 'outer;
                     }
                     if tools::normalize_tool_name(&tc.name) == "read_file" {
@@ -4406,11 +4764,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 }));
                                 stop_reason = "aborted".to_string();
                                 final_text = turn_text.clone();
-                                let partial = if turn_text.trim().is_empty() {
-                                    "[중단됨]".to_string()
-                                } else {
-                                    format!("{turn_text}\n\n[중단됨]")
-                                };
+                                let partial = aborted_partial("");
                                 history.push(json!({ "role": "assistant", "content": partial }));
                                 break 'outer;
                             }
@@ -4541,11 +4895,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 }));
                                 stop_reason = "aborted".to_string();
                                 final_text = turn_text.clone();
-                                let partial = if turn_text.trim().is_empty() {
-                                    "[중단됨]".to_string()
-                                } else {
-                                    format!("{turn_text}\n\n[중단됨]")
-                                };
+                                let partial = aborted_partial("");
                                 history.push(json!({ "role": "assistant", "content": partial }));
                                 break 'outer;
                             }
@@ -4557,7 +4907,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         tools::ToolOutcome::denied("readOnly mode: bash is disabled")
                     } else {
                         let bash_cmd = input["command"].as_str().unwrap_or("").to_string();
-                        let bash_timeout = std::time::Duration::from_secs(tools::clamp_timeout(input["timeout"].as_u64()));
+                        let bash_timeout = std::time::Duration::from_secs(tools::clamp_timeout(tools::whole_number(&input["timeout"])));
                         let cwd_c = cwd.clone();
                         let ctrl_c = control_file.clone();
                         let rx_c = cancel_rx.clone();
@@ -4617,11 +4967,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             }));
                             stop_reason = "aborted".to_string();
                             final_text = turn_text.clone();
-                            let partial = if turn_text.trim().is_empty() {
-                                "[중단됨]".to_string()
-                            } else {
-                                format!("{turn_text}\n\n[중단됨]")
-                            };
+                            let partial = aborted_partial("");
                             history.push(json!({ "role": "assistant", "content": partial }));
                             break 'outer;
                         }
@@ -4692,13 +5038,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             &cancel_tx,
                         )
                         .await;
-                        let message = "사용자가 실행을 중지했습니다.";
+                        let message = crate::i18n::stopped_by_user();
                         history.push(json!({
                             "role": "tool",
                             "tool_call_id": tc.id,
                             "content": json!({ "ok": false, "aborted": true, "error": message }).to_string(),
                         }));
-                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, message);
+                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &message);
                         renderer.event(&json!({
                             "type": "tool-error",
                             "toolCallId": tc.id,
@@ -4709,7 +5055,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }));
                         stop_reason = "aborted".to_string();
                         final_text = turn_text.clone();
-                        history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                        history.push(json!({ "role": "assistant", "content": aborted_partial("") }));
                         break 'outer;
                     }
                     out
@@ -4753,8 +5099,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }
                     }
                     let delegate_with = settings_for_delegate(delegate_settings.as_ref().unwrap_or(&settings), args.yes);
+                    let done_ahead = ahead.as_mut().and_then(|a| a.outcome.take());
                     let delegated = with_wait_beat(
                         async {
+                            if let Some(done) = done_ahead {
+                                return done;
+                            }
                             // 승인 카드에서 중지했으면 위임하지 않는다 — 아래의 중지 마감이 받는다.
                             if *cancel_rx.borrow() {
                                 return tools::ToolOutcome::err("aborted", json!({ "aborted": true }));
@@ -4773,13 +5123,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         // B-1: 중단 신호를 소비하고, 같은 턴의 나머지 도구 호출에도 짝 응답을 채워
                         // 다음 턴이 `tool_call_id` 짝 불일치(HTTP 400/500)로 깨지지 않게 한다.
                         let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
-                        let message = "사용자가 실행을 중지했습니다.";
+                        let message = crate::i18n::stopped_by_user();
                         history.push(json!({
                             "role": "tool",
                             "tool_call_id": tc.id,
                             "content": json!({ "ok": false, "aborted": true, "error": message }).to_string(),
                         }));
-                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, message);
+                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &message);
                         renderer.event(&json!({
                             "type": "tool-error",
                             "toolCallId": tc.id,
@@ -4790,7 +5140,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }));
                         stop_reason = "aborted".to_string();
                         final_text = turn_text.clone();
-                        history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                        history.push(json!({ "role": "assistant", "content": aborted_partial("") }));
                         break 'outer;
                     }
                     delegated
@@ -4804,9 +5154,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     // mcp_defs·am_cfg 를 모른다).
                     let query = input["query"].as_str().unwrap_or("").trim().to_lowercase();
                     let mut full_catalog = tools::visible_definitions_for_workspace(visibility, &settings.raw, &cwd);
-                    full_catalog.extend(mcp_defs.iter().cloned());
+                    if !read_only_run {
+                        full_catalog.extend(mcp_defs.iter().cloned());
+                        full_catalog.extend(skill_defs.iter().cloned());
+                    }
                     full_catalog.extend(executor.plugin_definitions(visibility));
-                    full_catalog.extend(skill_defs.iter().cloned());
                     if let Some(ref sub_tool) = auto_routing_tool_def {
                         full_catalog.push(sub_tool.clone());
                     }
@@ -4862,13 +5214,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }),
                         None => {
                             let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
-                            let message = "사용자가 실행을 중지했습니다.";
+                            let message = crate::i18n::stopped_by_user();
                             history.push(json!({
                                 "role": "tool",
                                 "tool_call_id": tc.id,
                                 "content": json!({ "ok": false, "aborted": true, "error": message }).to_string(),
                             }));
-                            fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, message);
+                            fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &message);
                             renderer.event(&json!({
                                 "type": "tool-error",
                                 "toolCallId": tc.id,
@@ -4879,7 +5231,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             }));
                             stop_reason = "aborted".to_string();
                             final_text = turn_text.clone();
-                            history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                            history.push(json!({ "role": "assistant", "content": aborted_partial("") }));
                             break 'outer;
                         }
                     }
@@ -4902,13 +5254,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         DesktopRun::Aborted => {
                             // 승인 대기·캡처 중 중지 — 위 느린 읽기 도구의 중지 처리와 같다.
                             let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
-                            let message = "사용자가 실행을 중지했습니다.";
+                            let message = crate::i18n::stopped_by_user();
                             history.push(json!({
                                 "role": "tool",
                                 "tool_call_id": tc.id,
                                 "content": json!({ "ok": false, "aborted": true, "error": message }).to_string(),
                             }));
-                            fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, message);
+                            fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &message);
                             renderer.event(&json!({
                                 "type": "tool-error",
                                 "toolCallId": tc.id,
@@ -4919,7 +5271,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             }));
                             stop_reason = "aborted".to_string();
                             final_text = turn_text.clone();
-                            history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                            history.push(json!({ "role": "assistant", "content": aborted_partial("") }));
                             break 'outer;
                         }
                     }
@@ -4936,7 +5288,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     crate::shell_timeouts::files_changed(&cwd);
                 }
                 // undo — after 스냅샷 + 즉시 디스크 반영 (BUG-007 · BUG-016 · BUG-015).
-                if is_undo_tracked_tool(&tc.name) && !undo_targets.is_empty() {
+                if changes_files(&tc.name) && !undo_targets.is_empty() {
                     for p in &undo_targets {
                         // 실패해도 일부를 썼을 수 있다 — 지금 내용을 읽고, 그대로면 기록을 지운다.
                         undo.record_after(p);
@@ -4983,7 +5335,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
                 // RC5-4(실행 QA 5차): 위임 · 병합 결과가 작업 폴더에 적용되지 않았으면(비-git) 사용자에게도
                 // 경고로 보인다 — 전체 요약이 "성공" 이어도 변경이 워크트리에 남았다는 것을 알 수 있게.
-                if matches!(tc.name.as_str(), "delegate_task" | "apply_agent_merge" | "worker_task") {
+                // 깨진 글자가 있는 파일도 알린다(BUG-003). 읽을 때는 파일마다 한 번만.
+                let warn_user = match tools::normalize_tool_name(&tc.name).as_str() {
+                    "delegate_task" | "apply_agent_merge" | "worker_task" | "write_file" | "bash" => true,
+                    // 문서를 다 읽지 못한 것도 모델만 알게 두지 않는다(BUG-009).
+                    "pdf_read" | "pdf_create" | "docx_read" => true,
+                    "read_file" => {
+                        outcome.result["lossy"] == json!(true)
+                            && warned_damaged.insert(input["path"].as_str().unwrap_or("").to_string())
+                    }
+                    _ => false,
+                };
+                if warn_user {
                     if let Some(warning) = outcome.result["warning"].as_str() {
                         renderer.event(&json!({
                             "type": "userMessage",
@@ -5101,10 +5464,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 // 도구 결과를 남긴 뒤에 멈춘다 — 호출에 대한 응답이 빠지면 다음 요청이 깨진다.
                 if post_hooks.aborted {
                     let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
-                    fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
+                    fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &crate::i18n::stopped_by_user());
                     stop_reason = "aborted".to_string();
                     final_text = turn_text.clone();
-                    history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                    history.push(json!({ "role": "assistant", "content": aborted_partial("") }));
                     break 'outer;
                 }
                 // 원본은 내장 훅을 설정 없이 항상 등록한다 (hooks/impls/index.ts) — 편집 실패 복구
@@ -5570,7 +5933,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         }
         // stdin 중재 — 터미널 모드에서 후속 프롬프트 · 중단(원본 `StdinArbiter`).
         if args.terminal {
-            if let Some(line) = read_terminal_steer() {
+            // 승인 · 질문 전에 친 줄(49차)은 모두, 그 밖의 입력은 한 줄 읽는다.
+            let typed = crate::tty::take_typed_ahead();
+            for line in typed.into_iter().chain(read_terminal_steer()) {
                 match crate::tty::arbitrate_steer(&line) {
                     crate::tty::SteerAction::Abort => {
                         // 넣어 둔 반복 지시를 버리므로 표시도 거둔다 — 남기면 다음 사용자 지시가 `/goal` 반복이 된다.
@@ -5579,11 +5944,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         stop_reason = "aborted".to_string();
                         final_text = turn_text.clone();
                         if !history.last().map(|m| m["role"] == "assistant" && m["content"].as_str().unwrap_or("").contains("[중단됨]")).unwrap_or(false) {
-                            let partial = if turn_text.trim().is_empty() {
-                                "[중단됨]".to_string()
-                            } else {
-                                format!("{turn_text}\n\n[중단됨]")
-                            };
+                            let partial = aborted_partial("");
                             history.push(json!({ "role": "assistant", "content": partial }));
                         }
                         break 'outer;
@@ -5637,11 +5998,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 last["content"] = json!(updated);
                             }
                         } else {
-                            let partial = if turn_text.trim().is_empty() {
-                                "[중단됨]".to_string()
-                            } else {
-                                format!("{turn_text}\n\n[중단됨]")
-                            };
+                            let partial = aborted_partial("");
                             history.push(json!({ "role": "assistant", "content": partial }));
                         }
                     }
@@ -5649,13 +6006,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
                 let redirect_ids = aborted_ids.take().unwrap_or_default();
                 aborted_text = None;
-                queue.enqueue_front_ids(
-                    &text,
-                    crate::p16_admission::QueuedPromptMode::Queue,
-                    None,
-                    false,
-                    redirect_ids,
-                );
+                queue.enqueue_redirect(&text, None, false, redirect_ids);
+                renderer.continue_after_summary();
                 renderer.summary(&turn_text, false, "aborted");
                 stop_reason = "completed".to_string();
                 let _ = cancel_tx.send(false);
@@ -5668,6 +6020,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     if !next_is_goal_continuation {
                         // 이전 턴 스트림을 마감(streamEnd + started=false)해 다음 프롬프트가
                         // 자기 promptIds 로 새 streamStart 를 열어 말풍선 아래에 답을 그리게 한다.
+                        renderer.continue_after_summary();
                         renderer.summary(&turn_text, true, "completed");
                     }
                     continue;
@@ -5684,12 +6037,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 undo.commit_completed();
                 save_undo_or_warn(&undo, &cwd);
                 if !next_is_goal_continuation {
+                    renderer.continue_after_summary();
                     renderer.summary(&turn_text, true, "completed");
                 }
                 continue;
             }
         }
     }
+
+    close_delegated_ahead(&mut delegated_ahead, &mut renderer);
 
     // 긴급 중단 감시를 끝낸다 — 다음 사용자 메시지의 실행은 새로 시작한다(결정 E-5).
     let mut emergency_stopped = false;
@@ -5699,7 +6055,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             renderer.event(&json!({ "type": "desktop-emergency-stop", "hooksLost": lost }));
             // 비상 정지는 대기 중인 지시까지 끊는다(E-5) — 남겨 두면 곧바로 이어서 실행된다.
             emergency_stopped = true;
-            while queue.dequeue().is_some() {}
+            // 아직 조종 inbox 에 있는 지시도 함께 끊는다 — 남기면 유휴 루프가 꺼내 실행한다.
+            let _ = drain_control(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
+            queue.take_matching(|q| goal_queued.contains(&q.id));
+            drop_stopped_prompts(&mut queue, &mut history, &mut renderer);
         }
     }
     crate::desktop::close_capture();
@@ -5714,8 +6073,28 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 프롬프트도 누락·무한 대기하지 않도록 `!queue.is_empty()` 를 함께 확인한다.
     // 종료 요청이 와 있으면 남은 지시로 이어 가지 않는다 — 이어 가면 위 `'outer` 가 지시를 꺼내지 않아
     // 빈 실행이 끝없이 돌았다(37차 QA BUG-1210-003 수정 중 발견). 유휴 루프가 종료를 처리한다.
-    let redirected = !emergency_stopped
-        && (take_leftover_abort(&control_file, &mut queue) || !queue.is_empty())
+    // 새 지시 없이 멈췄으면 대기하던 지시("지금 반영" 등)는 실행하지 않는다 — 1.4.10 은 곧바로 죽는 엔진에서
+    // 버려졌고, 같은 실행이 이어지는 지금은 남겨 두면 중지 뒤에 도구가 돈다.
+    if !emergency_stopped {
+        let stopped = take_leftover_abort(&control_file, &mut queue)
+            .map_or_else(|| stop_reason == "aborted" && !queue.has_redirect(), |with_text| !with_text);
+        if stopped {
+            if !queue.take_matching(|q| goal_queued.contains(&q.id)).is_empty() {
+                next_is_goal_continuation = false;
+                if let Some(ref gid) = goal_session_id {
+                    crate::goal::GoalStore::load(&cwd).update(gid, "aborted", goal_iter, "aborted");
+                }
+            }
+            drop_stopped_prompts(&mut queue, &mut history, &mut renderer);
+        }
+    }
+    // 호스트는 중지 뒤 잠깐만 기다리고 엔진을 끝낸다 — 아래 훅이 오래 돌면 끝의 저장까지 가지 못한다.
+    // 여기서 실패해도 끝에서 다시 저장하고, 알리는 것도 거기서 한다.
+    if emergency_stopped || stop_reason == "aborted" {
+        let _ = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await;
+    }
+    let mut redirected = !emergency_stopped
+        && !queue.is_empty()
         && !RUN_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
         && !(args.daemon && control::shutdown_requested(&control_file));
     if redirected {
@@ -5729,7 +6108,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let (stop_cancel_tx, stop_cancel_rx) = tokio::sync::watch::channel(false);
         let _stop_watch = AbortWatch::spawn(&control_file, &stop_cancel_tx);
         let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
-        let _ = crate::exec_gate::run_hooks(
+        let mut hooks_stopped = crate::exec_gate::run_hooks(
             &mut exec_gate,
             &mut renderer,
             &gate_ctx,
@@ -5741,9 +6120,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             &mut queue,
             &stop_cancel_tx,
         )
-        .await;
+        .await
+        .aborted;
         if !args.daemon && !redirected {
-            let _ = crate::exec_gate::run_hooks(
+            hooks_stopped |= crate::exec_gate::run_hooks(
                 &mut exec_gate,
                 &mut renderer,
                 &gate_ctx,
@@ -5755,7 +6135,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 &mut queue,
                 &stop_cancel_tx,
             )
-            .await;
+            .await
+            .aborted;
+        }
+        // 훅이 도는 동안 누른 중지도 기다리던 지시를 끊는다. 상주하지 않는 실행은 여기서 새 지시로 이어 갈 수 없다.
+        if hooks_stopped {
+            let _ = take_leftover_abort(&control_file, &mut queue);
+            if !queue.has_redirect() || (!args.daemon && !redirected) {
+                queue.take_matching(|q| goal_queued.contains(&q.id));
+                next_is_goal_continuation = false;
+                drop_stopped_prompts(&mut queue, &mut history, &mut renderer);
+                redirected = false;
+            }
         }
     }
     // RC5-7: 턴 상한 등으로 루프를 조기 탈출하면 위의 PlanStore 기록을 건너뛴다 — 단계가 "running" 에
@@ -5811,29 +6202,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     }
     let mut success = stop_reason == "completed";
     // 완료 검증 — 원본 `CompletionVerifier`. 설정된 검증 명령이 있으면 실행 (루프 내부에서 이미 검증하지 않은 경우).
-    if success && !verifier.is_empty() && !verified_in_loop {
+    if success && !verifier.is_empty() && !verified_in_loop && settings.mode != crate::config::RunMode::Plan {
         let v = verify_listening(&verifier, &cwd, &control_file, &cancel_tx).await;
         if *cancel_tx.borrow() {
             // 검증 중에 중지했다 — 신호를 꺼내 두지 않으면 다음 실행이 곧바로 멈춘다.
             let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
             stop_reason = "aborted".to_string();
             success = false;
-            // 상주하지 않는 실행은 여기서 이어 갈 수 없다(세션 종료 훅까지 돌았다) — 중지와 함께 온 지시는
-            // 실행하지 않은 턴으로 남긴다. 상주 실행은 대기열에 둔 채 유휴 루프가 이어 돌린다.
-            if !args.daemon && !redirected && !queue.is_empty() {
-                while let Some(left) = queue.dequeue() {
-                    record_unanswered_turn(&mut history, &left.text, "[중단됨]");
-                }
-                renderer.event(&json!({
-                    "type": "userMessage",
-                    "event": {
-                        "message": crate::i18n::tr(
-                            "중지와 함께 보낸 지시는 실행하지 않았습니다. 대화에 남겼으니 다시 보내 주세요.",
-                            "The instruction sent with the stop was not run. It is kept in the conversation — send it again.",
-                        ),
-                        "level": "warning",
-                    },
-                }));
+            // 상주하지 않는 실행은 여기서 이어 갈 수 없다(세션 종료 훅까지 돌았다). 새 지시 없는 중지면 상주
+            // 실행도 대기하던 지시를 돌리지 않는다.
+            if !queue.has_redirect() || (!args.daemon && !redirected) {
+                drop_stopped_prompts(&mut queue, &mut history, &mut renderer);
+                redirected = false;
             }
         } else if !v.ok {
             renderer.event(&json!({
@@ -5857,6 +6237,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         undo.commit_completed();
     } else {
         undo.commit_open();
+    }
+    // 보관 상한을 넘어 지운 기록은 그때 알린다 (49차 BUG-086).
+    for message in undo.take_notices() {
+        if settings.raw_bool("undo.showWarnings", true) {
+            renderer.event(&json!({ "type": "userMessage", "event": { "message": message, "level": "warning" } }));
+        }
+    }
+    // 중지했거나 병합을 부르지 않고 끝나면 하위 에이전트가 한 일이 브랜치에만 남는다 — 어디 있는지 알린다.
+    if let Some(known) = known_agent_tasks.as_mut() {
+        if let Some(message) = tools::unmerged_agent_work_notice(&cwd, known) {
+            renderer.event(&json!({ "type": "userMessage", "event": { "message": message, "level": "warning" } }));
+        }
     }
     // 세션 저널 — `contextStore.journal.enabled` 가 켜져 있을 때만 저장.
     if journal_enabled {
@@ -5926,8 +6318,31 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let _ = token_calibration.save_if_shifted(&cwd, 0.001);
     // 되돌리기·세션 영속 (Phase 4-4 + BUG-002) — `streamEnd` (`renderer.summary`) 보다 먼저
     // 디스크에 반영해야 호스트가 `streamEnd` 직후 `undo_status_view` 로 툴바 Undo 버튼을 즉시 켤 수 있다.
-    save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await?;
-    own_session = crate::session::active_id(&session_file);
+    let mut turn_end = TurnEnd { control_file: &control_file, kept: None };
+    match save_turn(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd), Some(&mut turn_end)).await {
+        Ok(()) => own_session = crate::session::bound_chat(&session_file),
+        // 답은 이미 화면에 있다 — 엔진을 비정상 종료시키지 않고 저장하지 못한 것만 알린다 (49차 BUG-083).
+        Err(e) => {
+            // 따로 적어 두지 못했으면 "다음에 넣는다"고 약속하지 않는다.
+            let next = match (&turn_end.kept, args.daemon) {
+                (Some(Err(k)), true) => crate::i18n::tr(
+                    &format!("이번 답은 이 창에만 보이고 따로 보관하지도 못했습니다({k}). 파일이 풀린 뒤 다음 지시를 보내면 함께 저장합니다. 그 전에 중지하거나 창을 닫으면 사라지니 필요한 내용은 복사해 두세요."),
+                    &format!("This answer is only visible in this window and no copy of it could be kept ({k}). It is saved with your next instruction once the file is free; stopping or closing the window before that loses it, so copy what you need."),
+                ),
+                (Some(Err(k)), false) => crate::i18n::tr(
+                    &format!("이 답은 저장하지 못했고 따로 보관하지도 못했습니다({k}). 필요한 내용은 지금 복사해 두세요."),
+                    &format!("This answer was not saved and no copy of it could be kept ({k}). Copy what you need now."),
+                ),
+                (_, true) => crate::i18n::tr("이번 답은 이 창에만 보입니다. 파일이 풀린 뒤 다음 지시를 보내면 함께 저장합니다.", "This answer is only visible in this window. It is saved with your next instruction once the file is free."),
+                (_, false) => crate::i18n::tr("이번 답은 이 화면에만 보입니다. 다음에 실행할 때 대화에 넣습니다.", "This answer is only visible here. It is added to the chat at the next run."),
+            };
+            renderer.ensure_started();
+            renderer.event(&json!({ "type": "userMessage", "event": { "message": format!("{e}\n{next}"), "level": "warning" } }));
+            if !args.daemon {
+                RUN_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
     save_undo_or_warn(&undo, &cwd);
     // 자신의 방금 쓰기(세션·저널·되돌리기·실행 이력)가 다음 데몬 턴에서 불필요한 재로드를 유발하지
     // 않도록 그 항목만 갱신한다. 설정·훅·신뢰·MCP 는 실행 전 값을 유지한다 — 예전엔 스탬프 전체를
@@ -5942,17 +6357,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     {
         *LAST_SUMMARY.lock().unwrap_or_else(|e| e.into_inner()) = Some((success, stop_reason.clone()));
     }
-    renderer.summary(&final_text, success, &stop_reason);
-    if !success && offers_continue(&stop_reason) {
-        renderer.offer_continue(&run_id, &stop_reason, &crate::i18n::tr("계속해 주세요", "Please continue"));
-    }
-    // 실행 로그 — run-end 경계(예외를 던지지 않음) + RunHistory 영속(C-5).
+    // 실행 로그 — run-end 경계(예외를 던지지 않음) + RunHistory 영속(C-5). `streamEnd` 보다 먼저 쓴다 — 호스트는 `streamEnd` 를 받은 직후
+    // 엔진을 끌 수 있어, 뒤에 쓰면 이력에 멈춘 이유가 빠진 채 남는다(49차 BUG-057).
     exec_log.run_end(&stop_reason, iterations);
     run_history.add_tools(&run_id, exec_log.take_recent_tools());
     run_history.finish_with_metrics(
         &run_id,
         &stop_reason,
-        &final_text,
+        if unrecorded_reply.as_ref() == Some(&final_text) { "" } else { &final_text },
         iterations,
         provider.model(),
         input_tokens,
@@ -5961,6 +6373,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         Some(run_elapsed_ms),
         tokens_per_sec,
     );
+    // 남은 지시가 있으면 아래에서 이어 돈다 — 호스트가 여기를 실행의 끝으로 읽지 않게 알린다.
+    if redirected || (args.daemon && !queue.is_empty() && !control::shutdown_requested(&control_file)) {
+        renderer.continue_after_summary();
+    }
+    renderer.summary(&final_text, success, &stop_reason);
+    if !success && offers_continue(&stop_reason) {
+        renderer.offer_continue(&run_id, &stop_reason, &crate::i18n::tr("계속해 주세요", "Please continue"));
+    }
     // 위의 사용량·이력은 실제로 답한 모델로 남긴 뒤에 되돌린다.
     if let Some(model) = fallback_from.take() {
         provider.set_model(&model);
@@ -6088,12 +6508,25 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             let mcp_rev_changed = prev_stamp.map(|s| next_stamp.mcp_revision != s.mcp_revision).unwrap_or(true);
             // MCP 승인 대기 중의 중지로 버린 지시 — 아래 재로드 뒤 대화에 남긴다.
             let mut stopped_prompts = None;
+            // 바뀐 설정으로는 실행할 수 없는 까닭. 새로 켠 엔진이 거절하는 설정이면 켜져 있던 엔진도 거절한다 — 옛 설정으로 돌면
+            // 방금 읽기 전용으로 바꾸려던 사람이 모른다.
+            let mut refused = None;
             if config_changed {
-                if let Ok(mut reloaded) = Settings::load(&args.config) {
-                    if reloaded.select_profile(args).is_err() {
-                        reloaded = settings.clone();
-                    }
+                let loaded = Settings::load(&args.config).map_err(|e| e.to_string()).and_then(|mut reloaded| {
+                    // `--profile` 로 고른 프로필이 없어졌으면 어느 서버로 보낼지 알 수 없다.
+                    reloaded.select_profile(args).map_err(|e| e.to_string())?;
                     reloaded.apply_cli(args);
+                    match reloaded.mode_problem() {
+                        Some(why) => Err(why.to_string()),
+                        None => Ok(reloaded),
+                    }
+                });
+                if let Err(why) = &loaded {
+                    refused = Some(why.clone());
+                    let next = about_to_run(&queue);
+                    stopped_prompts = Some(queue.take_matching(|p| next.contains(&p.id)));
+                }
+                if let Ok(mut reloaded) = loaded {
                     let prev_model = settings.model.clone();
                     if reloaded.model.trim().is_empty() {
                         reloaded.model = prev_model.clone();
@@ -6232,13 +6665,30 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             if exec_trust_changed {
                 exec_gate.reload();
             }
-            if session_changed {
+            // 잠겨 있거나 저장 못 한 답이 남았으면 다시 읽지 않는다 — 메모리의 대화가 사라진다 (49차 BUG-030·083).
+            // 현재 대화가 들고 있는 대화가 아니게 됐거나(`sessions new`), 못 읽고 시작한 파일이 읽히면 다시 읽는다.
+            // 다른 창이 갈라져 나가며 현재 대화를 바꾼 것은 이 창과 상관없다.
+            let bound = crate::session::bound_chat(&session_file);
+            let readable = crate::session::is_readable(&session_file);
+            let moved = readable
+                && (save_debt(&session_file).unread || bound.is_some() && crate::session::active_id(&session_file) != bound);
+            if (session_changed || moved)
+                && readable
+                && !bound.as_deref().is_some_and(|chat| crate::session::moved_by_fork(&session_file, chat))
+                // 압축 저장이 남았으면 먼저 쓴다. 사용자가 지운 대화는 다시 만들지 않는다.
+                && (save_debt(&session_file).rewrite.is_none()
+                    || bound.as_deref().is_some_and(|chat| crate::session::was_deleted(&session_file, chat))
+                    || save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await.is_ok())
+                && crate::session::flush_unsaved_turn(&session_file)
+            {
                 if desktop_state.bound.is_some() && crate::session::active_id(&session_file) != own_session {
                     desktop_state.bound = None;
                 }
                 last_assistant_at = crate::session::active_updated_at(&session_file);
                 crate::session::repair_unanswered_tool_calls(&session_file);
                 history = load_history(&session_file);
+                crate::session::bind_active_chat(&session_file);
+                set_save_debt(&session_file, |d| *d = SaveDebt::default());
                 crate::desktop::image_store::retire_older_markers(&mut history, 0);
                 crate::desktop::image_store::release_all();
                 saved_cursor = history.len();
@@ -6255,16 +6705,22 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             // 버린 지시를 지금 대화에 남긴다(LOOP-5). 스탬프는 갱신하지 않는다 — 다음 지시에서 승인을 처음부터 다시 묻는다.
             if let Some(stopped) = stopped_prompts.take() {
                 for prompt in stopped {
-                    record_unanswered_turn(&mut history, &prompt.text, "[중단됨]");
+                    record_unanswered_turn(&mut history, &prompt.text, refused.as_deref().unwrap_or("[중단됨]"));
                 }
                 if let Err(e) = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await {
-                    eprintln!("[session] 중지한 지시를 저장하지 못했습니다: {e}");
+                    eprintln!(
+                        "[session] {}",
+                        crate::i18n::tr(&format!("실행하지 않은 지시를 저장하지 못했습니다: {e}"), &format!("The instruction that was not run was not saved: {e}"))
+                    );
                 }
-                own_session = crate::session::active_id(&session_file);
+                own_session = crate::session::bound_chat(&session_file);
                 let _ = cancel_tx.send(false);
                 undo.commit_open();
                 renderer.ensure_started();
-                renderer.summary("", false, "aborted");
+                if let Some(why) = &refused {
+                    renderer.event(&json!({ "type": "error", "event": { "message": why, "level": "error" } }));
+                }
+                renderer.summary("", false, if refused.is_some() { "error" } else { "aborted" });
                 continue;
             }
             // 설정·스킬이 바뀐 시스템 지시는 다음 지시에 들어설 때 반영한다(P2-15) — 여기서 덮어쓰지 않는다.
@@ -6356,10 +6812,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 }
 
 fn retry_policy_from(settings: &Settings) -> crate::recovery::RetryPolicy {
-    let mut policy = crate::recovery::RetryPolicy::default();
-    policy.max_attempts = settings.raw_u64("retry.maxAttempts", policy.max_attempts as u64).clamp(1, 99) as u32;
-    policy.rate_limit_max_attempts = settings.raw_u64("retry.rateLimitMaxAttempts", policy.rate_limit_max_attempts as u64).clamp(1, 99) as u32;
-    policy
+    let user = |key: &str| settings.raw_get(key).and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)));
+    crate::recovery::RetryPolicy::from_user(user("retry.maxAttempts"), user("retry.rateLimitMaxAttempts"))
 }
 
 fn smart_router_enabled(settings: &Settings) -> bool {
@@ -6430,7 +6884,90 @@ fn is_workflow_refusal(text: &str) -> bool {
 }
 
 /// 사람이 읽을 오류 문장 — 내부 문구(`stream truncated`)만 보이면 서버 탓인지 모델 탓인지 알 수 없다(35차 BUG-039).
-fn friendly_run_error(msg: &str) -> String {
+/// 모델 호출 실패의 종류. 도구 인자 오류는 다시 보내지 않고, 연결 거부는 막 켜지는 서버일 수 있어 다시 보낸다.
+fn run_failure_kind(msg: &str) -> crate::recovery::FailureKind {
+    if msg.contains("invalid tool call arguments JSON") {
+        crate::recovery::FailureKind::Permanent
+    } else if msg.contains(crate::provider::CONNECTION_REFUSED) {
+        crate::recovery::FailureKind::Transient
+    } else {
+        crate::recovery::FailureKind::from_error(msg)
+    }
+}
+
+/// 사정에 따라 줄인 (최대 시도 횟수, 기다릴 시간).
+fn retry_bounds(msg: &str, max: u32, delay_ms: u64) -> (u32, u64) {
+    // 연결 거부는 서버가 꺼진 것이다 — 한 번만 곧바로 다시 해 보고 몇 초 안에 끝낸다(49차 BUG-070).
+    if msg.contains(crate::provider::CONNECTION_REFUSED) {
+        return (max.min(2), delay_ms.min(500));
+    }
+    // 연결된 서버가 첫 토큰을 못 낸 요청은 다시 보내도 대화를 처음부터 다시 읽는다. 헤더조차 없던 요청도 재시도가
+    // 첫 시도만큼 기다리므로 두 번이면 바쁜 서버에 충분하고 끝도 난다.
+    if msg.contains(crate::provider::SERVER_CONNECTED) || msg.contains(crate::provider::NO_RESPONSE_HEADERS) {
+        return (max.min(2), delay_ms);
+    }
+    (max, delay_ms)
+}
+
+/// 요청이 서버에 닿지 못한 이유 — 연결 거부, 또는 주소 · 키 때문에 요청을 만들지도 못한 것(`builder error`).
+pub fn unsent_text(msg: &str, base_url: &str) -> Option<String> {
+    if msg.contains("builder error") {
+        let address = base_url.trim();
+        if address.is_empty() {
+            return Some(crate::i18n::tr(
+                "모델 서버 주소(baseUrl)가 비어 있어 요청을 보내지 못했습니다. 설정에 주소를 적으세요(예: http://127.0.0.1:8080/v1).",
+                "The request could not be sent: the model server address (baseUrl) is empty. Enter it in the settings (for example http://127.0.0.1:8080/v1).",
+            ));
+        }
+        if let Some(reason) = crate::config::server_url_problem(address) {
+            // 주소에 적힌 계정 · 암호는 보이지 않는다.
+            let address = address.rsplit_once('@').map_or(address, |(_, host)| host);
+            return Some(crate::i18n::tr(
+                &format!("모델 서버 주소(baseUrl) '{address}' 를 쓸 수 없어 요청을 보내지 못했습니다: {reason}."),
+                &format!("The request could not be sent: the model server address (baseUrl) '{address}' cannot be used: {reason}."),
+            ));
+        }
+        return Some(crate::i18n::tr(
+            "서버 주소(baseUrl)나 API 키에 쓸 수 없는 글자가 있어 요청을 보내지 못했습니다. 설정에서 확인하세요.",
+            "The request could not be sent: the server address (baseUrl) or the API key contains something that is not allowed. Check the settings.",
+        ));
+    }
+    msg.contains(crate::provider::CONNECTION_REFUSED).then(|| {
+        crate::i18n::tr(
+            "모델 서버가 연결을 거부했습니다. 서버가 꺼져 있거나 주소가 다릅니다.",
+            "The model server refused the connection. It is off, or the address is different.",
+        )
+    })
+}
+
+/// 서버가 바쁘다(429 · 503 · 529)거나 오류(그 밖의 5xx)라고 답했다. 서버가 적은 이유는 괄호에 남긴다.
+fn server_error_text(msg: &str) -> Option<String> {
+    let text = match crate::webview::server_error_status(msg)? {
+        code @ (429 | 503 | 529) => crate::i18n::tr(&format!("모델 서버가 바쁩니다(HTTP {code})."), &format!("The model server is busy (HTTP {code}).")),
+        code => crate::i18n::tr(&format!("모델 서버가 오류(HTTP {code})를 돌려줬습니다."), &format!("The model server returned an error (HTTP {code}).")),
+    };
+    Some(format!("{text} ({msg})"))
+}
+
+/// 답이 오다가 끊긴 것을 다시 시도할 때의 안내.
+fn cut_off_text(msg: &str) -> Option<String> {
+    let text = if msg.contains("invalid tool call arguments JSON") {
+        crate::i18n::tr("모델이 보낸 도구 호출을 읽지 못했습니다(잘렸거나 형식이 틀렸습니다).", "The model's tool call could not be read (cut off or malformed).")
+    } else if msg.contains("provider stream truncated") || msg.contains("error decoding response body") {
+        crate::i18n::tr("모델 서버의 답이 중간에 끊겼습니다.", "The model server's reply was cut off.")
+    } else if msg.contains("error sending request") {
+        crate::i18n::tr("모델 서버와의 연결이 끊겼습니다.", "The connection to the model server was lost.")
+    } else {
+        return None;
+    };
+    Some(format!("{text} ({msg})"))
+}
+
+fn friendly_run_error(msg: &str, base_url: &str) -> String {
+    if let Some(text) = unsent_text(msg, base_url) {
+        // `builder error` 는 덧붙일 것이 없다(주소에 적힌 암호가 들어 있을 수도 있다).
+        return if msg.contains("builder error") { text } else { format!("{text}\n({msg})") };
+    }
     if msg.contains("invalid tool call arguments JSON") {
         let text = crate::i18n::tr(
             "모델이 도구 호출의 인자를 올바른 JSON 으로 보내지 못했습니다(응답이 중간에 잘렸거나 모델이 형식을 어겼습니다). 두 번 다시 요청했지만 같았습니다. 다시 시도하거나 더 작은 단위로 나눠 요청하세요.",
@@ -6438,9 +6975,25 @@ fn friendly_run_error(msg: &str) -> String {
         );
         return format!("{text}\n({msg})");
     }
+    if let Some(text) = crate::provider::stream_timeout_text(msg) {
+        return format!("{text}\n({msg})");
+    }
+    if msg.contains(crate::provider::CONNECTION_CLOSED) {
+        return crate::webview::explain_error(msg).unwrap_or_else(|| msg.to_string());
+    }
+    if msg.contains("provider stream truncated") {
+        let text = crate::i18n::tr(
+            "모델 서버의 답이 중간에 끊겼습니다. 다시 시도하고, 되풀이되면 모델 서버의 로그를 확인하세요.",
+            "The model server's reply was cut off. Try again; if it keeps happening, check the model server's log.",
+        );
+        return format!("{text}\n({msg})");
+    }
     if let Some(text) = first_token_timeout_text(msg) {
         if !msg.contains(crate::provider::SERVER_CONNECTED) {
-            let advice = crate::i18n::tr("모델을 올리는 중이거나 멈췄는지 서버를 확인하세요.", "Check whether the server is still loading the model or has stopped.");
+            let advice = crate::i18n::tr(
+                "모델을 올리는 중이거나 다른 요청을 처리하느라 바쁜지, 멈췄는지 서버를 확인하세요. 바쁜 서버라면 잠시 뒤 다시 시도하거나 설정의 '첫 토큰 타임아웃'을 늘리세요.",
+                "Check whether the server is still loading the model, is busy with another request, or has stopped. If it is busy, try again later or raise 'First Token Timeout' in settings.",
+            );
             return format!("{text} {advice}\n({msg})");
         }
         let advice = crate::i18n::tr(
@@ -6461,8 +7014,8 @@ fn first_token_timeout_text(msg: &str) -> Option<String> {
     let secs = number_after("first token timeout after ")? / 1_000;
     if !msg.contains(crate::provider::SERVER_CONNECTED) {
         return Some(crate::i18n::tr(
-            &format!("모델 서버가 {secs}초 동안 응답하지 않았습니다."),
-            &format!("The model server did not respond for {secs}s."),
+            &format!("모델 서버가 {secs}초 동안 응답하지 않았습니다. 다른 요청을 처리하는 중일 수 있습니다."),
+            &format!("The model server did not respond for {secs}s. It may be busy with another request."),
         ));
     }
     let prompt = number_after("prompt ~").unwrap_or(0);
@@ -6496,7 +7049,10 @@ fn approx_tokens(tokens: u64) -> String {
 
 /// 보관분에서 막힌 입력을 뺀다 — 다른 프로세스와 겹치지 않게 세션 파일 잠금을 잡고.
 async fn drop_archived_prompt_locked(session_file: &Path, prompt: &str) {
-    let _lock = crate::session::SessionFileLock::acquire(session_file).await;
+    let lock = crate::session::SessionFileLock::acquire(session_file).await;
+    if !lock.held() {
+        return;
+    }
     let _ = crate::session::drop_archived_prompt(session_file, prompt);
     session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
 }
@@ -7187,7 +7743,7 @@ async fn consume_abort(
         ControlDrain::Aborted(text) if !text.trim().is_empty() => {
             let ids = aborted_ids.take().unwrap_or_default();
             *aborted_text = None;
-            queue.enqueue_front_ids(&text, crate::p16_admission::QueuedPromptMode::Queue, None, false, ids);
+            queue.enqueue_redirect(&text, None, false, ids);
             let _ = cancel_tx.send(false);
             true
         }
@@ -7215,6 +7771,31 @@ fn record_unanswered_turn(history: &mut Vec<Value>, prompt: &str, reply: &str) {
     history.push(json!({ "role": "assistant", "content": reply }));
 }
 
+/// 중지로 실행하지 않게 된 대기 지시를 대화에 남기고 알린다 — 말없이 버리지도, 실행하지도 않는다.
+fn drop_stopped_prompts(
+    queue: &mut crate::p16_admission::PromptQueue,
+    history: &mut Vec<Value>,
+    renderer: &mut WebviewRenderer,
+) {
+    let mut count = 0;
+    while let Some(left) = queue.dequeue() {
+        record_unanswered_turn(history, &left.text, "[중단됨]");
+        count += 1;
+    }
+    if count > 0 {
+        renderer.event(&json!({
+            "type": "userMessage",
+            "event": {
+                "message": crate::i18n::tr(
+                    &format!("중지해서 대기 중이던 지시 {count}개는 실행하지 않았습니다. 대화에 남겼으니 필요하면 다시 보내 주세요."),
+                    &format!("Stopped. {count} waiting instruction(s) were not run. They are kept in the conversation — send again if needed."),
+                ),
+                "level": "warning",
+            },
+        }));
+    }
+}
+
 /// 완료 검증 — 명령 하나가 최대 10분이라 중지(조종 파일 · `cancel`)를 들으며 돌린다(LOOP-2).
 async fn verify_listening(
     verifier: &crate::verify::CompletionVerifier,
@@ -7239,30 +7820,48 @@ async fn verify_listening(
     outcome
 }
 
-/// 턴이 끝난 뒤 남은 **중지 신호 파일만** 조종 inbox 에서 꺼낸다 — 후속 지시 · 종료 메시지는 그대로 두어
-/// 유휴 루프가 읽는다. 중지에 새 지시가 딸려 왔으면 대기열 맨 앞에 넣고 `true`.
-fn take_leftover_abort(control_file: &Path, queue: &mut crate::p16_admission::PromptQueue) -> bool {
+/// 턴이 끝난 뒤 남은 중지를 조종 inbox 에서 꺼낸다. 중지보다 **먼저 온 지시**는 대기열로 옮기고(중지가 함께
+/// 거두도록), 뒤에 온 지시 · 종료 메시지는 그대로 두어 유휴 루프가 읽는다. 중지가 없으면 `None`, 있으면
+/// 마지막 중지에 새 지시가 딸려 왔는지를 돌려준다.
+fn take_leftover_abort(control_file: &Path, queue: &mut crate::p16_admission::PromptQueue) -> Option<bool> {
     use crate::p16_admission::{parse_control_prompts, QueuedPromptMode};
-    let mut follow_up = false;
-    for file in control::pending_message_files(control_file) {
-        let is_abort = std::fs::read_to_string(&file)
+    let files = control::pending_message_files(control_file);
+    let last_abort = files.iter().rposition(|file| {
+        std::fs::read_to_string(file)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
-            .is_some_and(|v| parse_control_prompts(&v).iter().any(|p| p.mode == QueuedPromptMode::AbortRedirect));
-        if !is_abort {
+            .is_some_and(|v| parse_control_prompts(&v).iter().any(|p| p.mode == QueuedPromptMode::AbortRedirect))
+    })?;
+    let mut with_text = false;
+    for file in &files[..=last_abort] {
+        let has_prompt = std::fs::read_to_string(file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
+            .is_some_and(|v| !parse_control_prompts(&v).is_empty());
+        if !has_prompt {
             continue;
         }
-        let Some(msg) = take_message(&file) else { continue };
-        for p in parse_control_prompts(&msg).into_iter().filter(|p| !p.text.trim().is_empty()) {
-            if p.mode == QueuedPromptMode::AbortRedirect {
-                queue.enqueue_front_ids(&p.text, QueuedPromptMode::Queue, p.model, p.skip_keyword_gate, p.client_ids);
-            } else {
-                queue.enqueue_ids(&p.text, p.mode, p.model, p.skip_keyword_gate, p.client_ids);
+        let Some(msg) = take_message(file) else { continue };
+        for p in parse_control_prompts(&msg) {
+            let empty = p.text.trim().is_empty();
+            match p.mode {
+                QueuedPromptMode::AbortRedirect => {
+                    with_text = !empty;
+                    if with_text {
+                        queue.enqueue_redirect(&p.text, p.model, p.skip_keyword_gate, p.client_ids);
+                    }
+                }
+                QueuedPromptMode::Inject if !empty => {
+                    queue.enqueue_front_ids(&p.text, p.mode, p.model, p.skip_keyword_gate, p.client_ids);
+                }
+                QueuedPromptMode::Queue if !empty => {
+                    queue.enqueue_ids(&p.text, p.mode, p.model, p.skip_keyword_gate, p.client_ids);
+                }
+                _ => {}
             }
-            follow_up = true;
         }
     }
-    follow_up
+    Some(with_text)
 }
 
 /// 떠 있는 스킬 MCP 서버의 도구를 일반 MCP 도구처럼 등록한다 — 삭제된 스킬은 정리하고
@@ -7682,6 +8281,193 @@ fn close_remaining_subagent_cards(
     }
 }
 
+/// 다시 시도하느라 거둔 부분 답을 되살려 `turn_text` 에 잇는다. 화면에 이미 남아 있으면 다시 내지 않는다.
+/// 되살린 글이 있으면 `true` (49차 BUG-032).
+fn keep_lost_answer(renderer: &mut WebviewRenderer, turn_text: &mut String, segment_break: &mut bool, lost: &str) -> bool {
+    if lost.trim().is_empty() {
+        return false;
+    }
+    if renderer.attempt_text().is_empty() {
+        renderer.event(&json!({ "type": "text-delta", "text": lost }));
+    }
+    break_segment(turn_text, segment_break, lost);
+    append_dedup_overlap(turn_text, lost);
+    true
+}
+
+/// 승인 종류가 가벼운 쓰기(`write-light`)인 도구 가운데 무언가를 만들거나 멈추는 호출. 목록·출력 읽기는 뺀다.
+fn changes_state_through_light_tool(executor: &tools::ToolExecutor, name: &str, input: &Value) -> bool {
+    let name = tools::normalize_tool_name(name);
+    let listing = name == "worker_task_output" || (name == "worker_task" && input["title"].as_str().is_none_or(str::is_empty));
+    !listing && executor.registry().get(&name).is_some_and(|s| s.permission == "write-light")
+}
+
+/// 같은 턴에 먼저 돌려 둔 위임 하나 — 승인 결과와 실행 결과를 본 루프가 순서대로 꺼내 쓴다.
+struct DelegateAhead {
+    decision: Option<PermissionDecision>,
+    note: Option<String>,
+    outcome: Option<tools::ToolOutcome>,
+    /// 화면에 시작 카드를 냈으면 그 내용 — 본 루프가 꺼내 가지 못한 것은 닫는다.
+    card: Option<Value>,
+}
+
+/// 49차 BUG-026: 함께 돌리던 위임 가운데 결과를 싣지 못한 카드를 닫는다 — 중지하면 둘째 카드가 "실행 중" 으로 남았다.
+fn close_delegated_ahead(ahead: &mut std::collections::BTreeMap<usize, DelegateAhead>, renderer: &mut WebviewRenderer) {
+    for (_, left) in std::mem::take(ahead) {
+        if let Some(mut card) = left.card {
+            card["type"] = json!("tool-error");
+            card["message"] = json!(crate::i18n::stopped_by_user());
+            renderer.event(&card);
+        }
+    }
+}
+
+/// 함께 돌릴 수 있는 위임 — 이어진 전경 `delegate_task` 들. 앞에 상태를 바꾸는 호출이 있으면 순서가 바뀌므로 고르지 않고,
+/// 서로 기다리는 것(`depends_on`)도 뺀다.
+fn delegates_to_run_together(calls: &[ToolCall]) -> Vec<usize> {
+    let mut group = Vec::new();
+    for (i, tc) in calls.iter().enumerate() {
+        let delegate = tc.name == "delegate_task"
+            && tc.input["background"].as_bool() != Some(true)
+            && tc.input["depends_on"].as_array().is_none_or(|d| d.is_empty())
+            && tools::validate_tool_input(&tc.name, &tc.input).is_none();
+        if delegate {
+            group.push(i);
+            continue;
+        }
+        let harmless = tc.name == "todo_write"
+            || tools::classify_tool_concurrency(&tc.name, &tc.input) == tools::ToolConcurrency::SafeReadOnly;
+        if !group.is_empty() || !harmless {
+            break;
+        }
+    }
+    group
+}
+
+/// 49차 BUG-026: MULTI-EDIT 의 위임들을 차례로 승인받은 뒤 함께 돌린다(서버가 한 번에 하나만 받으면 서버에서 줄을 선다).
+#[allow(clippy::too_many_arguments)]
+async fn run_delegates_together(
+    group: &[usize],
+    calls: &[ToolCall],
+    renderer: &mut WebviewRenderer,
+    control_file: &Path,
+    settings: &Settings,
+    delegate_settings: &Settings,
+    args: &crate::args::CliArgs,
+    cwd: &Path,
+    permission: Option<String>,
+    trust: &mut crate::trust::TrustStore,
+    allow_for_run: &mut bool,
+    hooks: &HookExecutor,
+    exec_gate: &mut crate::exec_gate::ExecGate,
+    queue: &mut crate::p16_admission::PromptQueue,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
+) -> anyhow::Result<std::collections::BTreeMap<usize, DelegateAhead>> {
+    let mut ahead = std::collections::BTreeMap::new();
+    let mut run = Vec::new();
+    for &i in group {
+        let tc = &calls[i];
+        let mut note = None;
+        let decision = check_permission_with_note(
+            renderer,
+            control_file,
+            settings,
+            tc,
+            &tc.input,
+            trust,
+            allow_for_run,
+            cwd,
+            args.terminal,
+            args.yes,
+            args.output_format == "json",
+            &permission,
+            args.interactive_control && matches!(args.output_format.as_str(), "json" | "webview"),
+            queue,
+            cancel_tx,
+            &mut note,
+        )
+        .await?;
+        let stop = matches!(decision, PermissionDecision::Aborted);
+        let mut card = None;
+        if matches!(decision, PermissionDecision::Allowed) {
+            // 역할 프롬프트는 실행할 때만 붙는 것이라 카드에 싣지 않는다.
+            let mut input = tc.input.clone();
+            if let Some(obj) = input.as_object_mut() {
+                obj.remove(crate::agent_manager::ROLE_PROMPT_KEY);
+                obj.remove(crate::agent_manager::GENERATION_KEY);
+            }
+            renderer.event(&json!({ "type": "tool-call", "toolCallId": tc.id, "name": tc.name, "input": input }));
+            card = Some(json!({ "toolCallId": tc.id, "name": tc.name, "input": input }));
+            run.push(i);
+        }
+        ahead.insert(i, DelegateAhead { decision: Some(decision), note, outcome: None, card });
+        if stop {
+            return Ok(ahead);
+        }
+    }
+    if run.is_empty() {
+        return Ok(ahead);
+    }
+    let cancel_rx = cancel_tx.subscribe();
+    let gate_ctx = gate_context(settings, args, cwd, control_file);
+    if gate_ctx.restricted.is_none() {
+        let mut wanted = hooks.matching(crate::hooks::PRE_TOOL_USE, None);
+        wanted.extend(hooks.matching(crate::hooks::POST_TOOL_USE, None));
+        for item in wanted.iter().filter_map(HookExecutor::exec_item) {
+            if exec_gate.approve(renderer, &gate_ctx, &item, queue, cancel_tx).await == crate::exec_gate::Approval::Aborted {
+                let _ = cancel_tx.send(true);
+                return Ok(ahead);
+            }
+        }
+    }
+    let watch = AbortWatch::spawn(control_file, cancel_tx);
+    let delegate_with = settings_for_delegate(delegate_settings, args.yes);
+    let slots = tokio::sync::Semaphore::new(multi_edit_max_agents(settings) as usize);
+    let jobs = run.iter().map(|&i| {
+        let (input, delegate_with, slots, cancel) = (&calls[i].input, &delegate_with, &slots, cancel_rx.clone());
+        async move {
+            let _slot = slots.acquire().await.ok();
+            if *cancel.borrow() {
+                return (i, tools::ToolOutcome::err("aborted", json!({ "aborted": true })));
+            }
+            (i, tools::dispatch_delegate_task_async(input, cwd, Some(delegate_with), Some(cancel.clone())).await)
+        }
+    });
+    let count = run.len();
+    let done = with_wait_beat(
+        futures_util::future::join_all(jobs),
+        settings,
+        renderer,
+        format!("하위 에이전트 {count}개가 함께 작업하는 중"),
+        format!("{count} sub-agents are working"),
+    )
+    .await;
+    drop(watch);
+    for (i, outcome) in done {
+        if let Some(slot) = ahead.get_mut(&i) {
+            slot.outcome = Some(outcome);
+        }
+    }
+    Ok(ahead)
+}
+
+/// 병합하라고 한 배경 위임이 끝나기를 기다린다. 중지하면 바로 돌아간다(병합 도구가 중지를 알린다).
+async fn wait_for_merge_tasks(input: &Value, cwd: &Path, settings: &Settings, control_file: &Path, cancel_tx: &tokio::sync::watch::Sender<bool>, renderer: &mut WebviewRenderer) {
+    if !tools::agent_merge_is_waiting(input, cwd) {
+        return;
+    }
+    let limit = Duration::from_millis(settings.raw_u64("backgroundTasks.maxWaitMs", 600_000));
+    let _watch = AbortWatch::spawn(control_file, cancel_tx);
+    let cancel = cancel_tx.subscribe();
+    let wait = async {
+        let started = std::time::Instant::now();
+        while tools::agent_merge_is_waiting(input, cwd) && !*cancel.borrow() && started.elapsed() < limit {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    with_wait_beat(wait, settings, renderer, "하위 에이전트의 작업이 끝나기를 기다리는 중".to_string(), "Waiting for the sub-agents to finish".to_string()).await;
+}
+
 /// 중단된 응답으로 기록에 남길 글.
 fn aborted_partial(turn_text: &str) -> String {
     if turn_text.trim().is_empty() {
@@ -7726,24 +8512,26 @@ fn build_local_a2a_cards(
 }
 
 /// `require_token` 이 켜져 있을 때 쓸 토큰 — 저장된 값이 있으면 그것, 없으면 새로 만들어 저장한다. 꺼져 있으면 `None`.
-fn local_a2a_token(cfg: &crate::agent_manager::AgentsConfig, cwd: &Path) -> Option<String> {
+pub fn local_a2a_token(cfg: &crate::agent_manager::AgentsConfig, cwd: &Path) -> Option<String> {
     if !cfg.a2a.require_token {
         return None;
     }
-    let mut store = crate::config::SecretStore::load(cwd);
     const A2A_LOCAL_TOKEN_KEY: &str = "a2a-local-token";
-    match store.get(A2A_LOCAL_TOKEN_KEY).filter(|s| !s.trim().is_empty()) {
-        Some(existing) => Some(existing),
-        None => {
-            let fresh = uuid::Uuid::new_v4().simple().to_string();
-            store.set(A2A_LOCAL_TOKEN_KEY, &fresh);
-            // M-13: 저장에 실패해도 이번 실행은 이 토큰으로 간다(화면에 알린 값과 같다) — 다만 다시 켜면 토큰이 바뀐다는 것을 알린다.
-            if let Err(e) = store.save(cwd) {
-                eprintln!("[a2a] could not save the local A2A token ({e}); it will change the next time the server starts");
-            }
-            Some(fresh)
+    // 저장소를 읽지 못해도 빈 토큰이 되지 않게 먼저 만든다.
+    let mut token = uuid::Uuid::new_v4().simple().to_string();
+    let saved = crate::config::KeyPlace::Folder(cwd.to_path_buf()).update(|store| {
+        if let Some(existing) = store.get(A2A_LOCAL_TOKEN_KEY).filter(|s| !s.trim().is_empty()) {
+            token = existing;
+            return false;
         }
+        store.set(A2A_LOCAL_TOKEN_KEY, &token);
+        true
+    });
+    // M-13: 저장에 실패해도 이번 실행은 이 토큰으로 간다(화면에 알린 값과 같다) — 다만 다시 켜면 토큰이 바뀐다는 것을 알린다.
+    if let Err(e) = saved {
+        eprintln!("[a2a] could not save the local A2A token ({e}); it will change the next time the server starts");
     }
+    Some(token)
 }
 
 /// 전체점검 QA(2026-12-04): CLI/데몬 경로에서 `agents_config.json`의 로컬 A2A 서버를 실제로
@@ -7996,6 +8784,50 @@ enum PermissionDecision {
     Aborted,
 }
 
+/// 정책이 막은 호출의 문구 — `(모델에게 줄 영어 원문, 화면의 UI 언어 문구)`. `why` 는 [`PermissionDecision::PolicyDenied`] 의 표시.
+fn policy_denied_text(why: &str) -> (&'static str, String) {
+    let for_model = match why {
+        "readOnly" => "Permission denied by readOnly mode.",
+        "plan" => "Not run: PLAN mode only reads. Do not retry. Tell the user to switch the mode to EDIT or RUN and send the request again.",
+        "outsideRead" => "Permission denied: reading outside the workspace needs approval.",
+        "sensitiveRead" => "Permission denied: this file may hold keys or passwords, so reading it needs the user's approval and nobody can answer in this run. Do not try to read it another way; tell the user which file you need and why.",
+        "confirmSend" => "Permission denied: the setting run.confirmCritical asks before web requests and MCP calls, and nobody can answer in this run. Do not retry; continue without it or ask the user.",
+        "critical" => "Permission denied: --yes does not approve a destructive system command; a person has to approve it. Do not retry it; ask the user to run it.",
+        "sensitive" => "Permission denied: --yes does not approve writing a sensitive file (keys, .env, credentials, settings); a person has to approve it. Do not retry; ask the user to make the change.",
+        _ => "Permission denied by non-interactive safety policy. This action needs approval and nobody can answer; it runs only with --yes, in AUTO mode, or in an interactive session.",
+    };
+    // 모델에게는 위 영어 원문, 화면에는 UI 언어 문구 (48차 BUG-007).
+    let for_user = match why {
+        "readOnly" => crate::i18n::tr("읽기 전용 모드라 실행하지 않았습니다.", "Not run: read-only mode blocks this."),
+        "plan" => crate::i18n::tr("PLAN 모드라 실행하지 않았습니다.", "Not run: plan mode blocks this."),
+        "outsideRead" => crate::i18n::tr(
+            "작업 폴더 밖을 읽으려면 승인이 필요해 실행하지 않았습니다.",
+            "Not run: reading outside the workspace needs approval.",
+        ),
+        "sensitiveRead" => crate::i18n::tr(
+            "키 · 비밀번호가 들어 있을 수 있는 파일이라 승인이 필요해 읽지 않았습니다. 요청에서 @파일 로 지정하거나 --yes, 대화형 실행을 쓰세요.",
+            "Not read: this file may hold keys or passwords. Name it as @file in your request, use --yes, or run interactively.",
+        ),
+        "confirmSend" => crate::i18n::tr(
+            "설정 run.confirmCritical 때문에 승인이 필요한데 물어볼 수 없어 실행하지 않았습니다. --yes 를 쓰거나 대화형으로 실행하거나 설정을 끄세요.",
+            "Not run: run.confirmCritical needs approval and nobody can answer. Use --yes, run interactively, or turn the setting off.",
+        ),
+        "critical" => crate::i18n::tr(
+            "위험 명령은 --yes 로도 승인되지 않아 실행하지 않았습니다. 대화형으로 실행해 직접 승인하거나 AUTO 모드를 쓰세요.",
+            "Not run: --yes does not approve a destructive command. Run interactively and approve it, or use AUTO mode.",
+        ),
+        "sensitive" => crate::i18n::tr(
+            "민감 파일(키 · .env · 설정)에 쓰는 것은 --yes 로도 승인되지 않아 실행하지 않았습니다. 대화형으로 실행해 직접 승인하거나 AUTO 모드를 쓰세요.",
+            "Not run: --yes does not approve writing a sensitive file. Run interactively and approve it, or use AUTO mode.",
+        ),
+        _ => crate::i18n::tr(
+            "승인이 필요한 작업인데 물어볼 수 없는 실행이라 실행하지 않았습니다. 허용하려면 --yes 를 쓰거나 AUTO 모드·대화형으로 실행하세요.",
+            "Not run: this needs approval and nobody can answer. Use --yes, AUTO mode, or run interactively.",
+        ),
+    };
+    (for_model, for_user)
+}
+
 /// 승인 응답을 상태(`allow_for_run` 메모리 플래그 · `trust.json` 영속 저장소)에 반영하고 판정을 돌려준다.
 fn apply_permission_response(
     answer: &crate::p16_admission::InteractionAnswer,
@@ -8165,20 +8997,37 @@ async fn check_permission_with_note(
         crate::permissions::PolicyDecision::Deny => {
             // 원본 R11-6 — 막는 이유만 말하고 **길은 말하지 않았다**. `deny` 를 고른 사람에게
             // 필요한 것은 `--yes` 와 설정 이름이다 (설치 기본값은 auto — 원본 package.json L493).
-            if !policy.non_interactive.interactive && settings.default_action == "deny" {
+            if !yes && !policy.non_interactive.interactive && settings.default_action == "deny" {
                 eprintln!(
                     "Permission required in noninteractive ({}). Re-run with --yes to auto-approve non-critical actions, or set permissions.nonInteractive.defaultAction=auto (the installation default) to auto-approve them when no prompt is possible.",
                     policy.non_interactive.signals.join(", ")
                 );
             }
+            // `--yes` 를 주고도 막히는 것은 위험 명령과 민감 파일 쓰기다 — 그 까닭을 말한다 (49차 BUG-109).
             let tag = if spec_permission == "read" {
-                "outsideRead"
+                // `web_search` 는 분류가 read 다 — 확인 스위치가 막았으면 그렇게 말한다.
+                if policy.confirm_switch_reason(&tc.name, &spec_permission).is_some() {
+                    "confirmSend"
+                } else if crate::permissions::tool_reads_secret(input, cwd, &policy.secret_exempt(cwd)) {
+                    "sensitiveRead"
+                } else {
+                    "outsideRead"
+                }
             } else if settings.permission_mode == crate::config::PermissionMode::ReadOnly {
                 "readOnly"
             } else if settings.mode == crate::config::RunMode::Plan {
                 "plan"
-            } else {
+            } else if policy.confirm_switch_reason(&tc.name, &spec_permission).is_some() {
+                "confirmSend"
+            } else if spec_permission == "execute" && crate::permissions::classify_command(input["command"].as_str().unwrap_or("")).critical {
+                // `--yes` 로도 안 되는 것은 주지 않았을 때도 `--yes` 를 권하지 않는다.
+                "critical"
+            } else if matches!(spec_permission.as_str(), "write" | "execute") && crate::permissions::is_sensitive_write_target(input, cwd) {
+                "sensitive"
+            } else if !yes {
                 "policy"
+            } else {
+                "sensitive"
             };
             return Ok(PermissionDecision::PolicyDenied(tag))
         }
@@ -8213,12 +9062,17 @@ async fn check_permission_with_note(
         && crate::permissions::is_sensitive_write_target(input, cwd);
     let critical = critical_cmd || sensitive;
     // 삭제 · 작업공간 밖 쓰기는 "항상 허용" 규칙으로 건너뛰지 않는다 — 매번 묻는다 (QA BUG-007).
-    let guarded = crate::permissions::confirmation_reason_within(
+    let confirmation = crate::permissions::confirmation_for(
         &spec_permission,
         input,
         cwd,
         &policy.read_roots,
+        &policy.secret_exempt(cwd),
     );
+    let guarded = confirmation.map(|(reason, _)| reason);
+    // 프로세스 종료만이 사유면 "항상 허용"으로 기억할 수 있다 (49차 BUG-019).
+    let locked = confirmation.is_some_and(|(_, rememberable)| !rememberable);
+    let why = guarded.or_else(|| policy.confirm_switch_reason(&tc.name, &spec_permission));
     if let Some(reason) = guarded {
         if !outside {
             renderer.event(&json!({
@@ -8227,7 +9081,7 @@ async fn check_permission_with_note(
             }));
         }
     }
-    if !critical && guarded.is_none() && trust.is_trusted(&scope) {
+    if !critical && !locked && trust.is_trusted(&scope) {
         return Ok(PermissionDecision::Allowed);
     }
     // 원본 `CliPermissionPrompter` — `--yes` 는 non-critical 을 즉시 통과시킨다
@@ -8237,7 +9091,10 @@ async fn check_permission_with_note(
     }
     // 터미널 모드 — stdin 에서 y/n(원본 `CliPermissionPrompter`).
     if terminal {
-        let reason = format!("{} {}", tc.name, input.to_string());
+        let reason = match why {
+            Some(why) => format!("[{why}] {} {}", tc.name, input),
+            None => format!("{} {}", tc.name, input),
+        };
         // H-4: 중지(Ctrl+C · 조종 파일)나 대기 상한이 지나면 읽기를 끝내 거부로 마무리한다(예전엔 영구 대기).
         let stop_rx = cancel_tx.subscribe();
         let mut read = crate::tty::stdin_lines_until(
@@ -8245,7 +9102,7 @@ async fn check_permission_with_note(
             Duration::from_millis(settings.interactive_control_timeout_ms),
         );
         // 카드의 `cannotRemember` 와 같은 조건 — 남길 수 없는 호출에는 "항상 허용"(`a`)을 내지 않는다.
-        let can_remember = !(critical || guarded.is_some() || bash_unbounded);
+        let can_remember = !(critical || locked || bash_unbounded);
         match run_blocking_safe(|| crate::tty::prompt_tool_permission(&mut read, &tc.name, &reason, can_remember)) {
             Some(answer @ (crate::tty::ToolApproval::Once | crate::tty::ToolApproval::Always)) => {
                 remember_if_always(answer, trust, &scope, cwd);
@@ -8263,7 +9120,7 @@ async fn check_permission_with_note(
     // 카드.
     let request_id = uuid::Uuid::new_v4().simple().to_string();
     // 삭제 · 작업공간 밖 쓰기는 카드에 사유를 앞세운다 — 사용자는 "왜 묻는지" 를 카드에서 본다.
-    let reason = match guarded {
+    let reason = match why {
         Some(why) => format!("[{why}] {} {}", tc.name, input),
         None => format!("{} {}", tc.name, input),
     };
@@ -8276,7 +9133,7 @@ async fn check_permission_with_note(
         "critical": critical,
         "allowAlwaysScope": scope,
         // 삭제 · 작업공간 밖 쓰기 · 연쇄 bash 명령은 넓은 trust 규칙 저장을 허용하지 않는다.
-        "cannotRemember": critical || guarded.is_some() || bash_unbounded,
+        "cannotRemember": critical || locked || bash_unbounded,
         // 화면이 남은 시간을 보이게 한다 — 상한이 지나면 거부로 처리된다 (N-6, 표시 전용).
         "timeoutMs": settings.interactive_control_timeout_ms,
     }));
@@ -8324,7 +9181,7 @@ async fn check_permission_with_note(
             let decision = apply_permission_response(
                 &answer,
                 critical,
-                guarded.is_some(),
+                locked,
                 &scope,
                 cwd,
                 trust,
@@ -8394,7 +9251,7 @@ async fn await_card_answer(
             if !text.trim().is_empty() {
                 // 새 지시문이 딸려 왔으면 큐 맨 앞에 넣어 다음 턴이 그대로 집어가게 한다
                 // (`consume_abort`와 같은 규칙).
-                queue.enqueue_front_ids(&text, crate::p16_admission::QueuedPromptMode::Queue, None, false, ids);
+                queue.enqueue_redirect(&text, None, false, ids);
             }
             let _ = cancel_tx.send(true);
             return CardWait::Aborted;
@@ -10291,7 +11148,7 @@ async fn ask_user(
             // 웹뷰 질문 카드가 남지 않게 취소 결과를 내보낸다.
             pending.abort_all();
             if !text.trim().is_empty() {
-                queue.enqueue_front_ids(&text, crate::p16_admission::QueuedPromptMode::Queue, None, false, ids);
+                queue.enqueue_redirect(&text, None, false, ids);
             }
             let _ = cancel_tx.send(true);
             renderer.event(&json!({
@@ -10437,8 +11294,8 @@ struct DaemonReloadStamp {
     journal: (Option<u128>, u64),
     run_history: (Option<u128>, u64),
     mcp_revision: u64,
-    /// 훅·MCP 서버를 정의하는 그 밖의 파일들.
-    sources: [(Option<u128>, u64); 5],
+    /// 훅·MCP 서버·키를 정하는 그 밖의 파일들.
+    sources: [(Option<u128>, u64); 9],
 }
 
 impl DaemonReloadStamp {
@@ -10479,6 +11336,11 @@ impl DaemonReloadStamp {
                 cwd.join(".claude").join("settings.json"),
                 cwd.join(".claude").join("settings.local.json"),
                 crate::claude_compat::registry_file_path(cwd),
+                // 키와 서버 — 뒤에서 도는 하위 에이전트가 있으면 화면이 엔진을 다시 띄우지 않는다.
+                crate::session::shared_secrets_path(),
+                crate::config::SecretStore::file_for_read(cwd),
+                crate::config::SecretStore::file_for_read(cfg_path.parent().unwrap_or(cwd)),
+                crate::session::shared_env_path(),
             ]
             .map(|path| Self::file_stamp(&path)),
         }
@@ -10650,23 +11512,26 @@ fn is_parallel_stateless_readonly_tool(
 }
 
 fn tool_cap_for_name(settings: &crate::config::Settings, tool_name: &str) -> u32 {
-    let cap_key = match tool_name {
-        "read_file" => "runtime.maxFileReadsPerRun",
-        "bash" => "runtime.maxBashCallsPerRun",
-        "shell" => "runtime.maxShellCallsPerRun",
-        "write_file" => "runtime.maxWriteFileCallsPerRun",
-        "edit_file" => "runtime.maxEditFileCallsPerRun",
-        "patch_file" => "runtime.maxPatchFileCallsPerRun",
-        "glob" => "runtime.maxGlobCallsPerRun",
-        "grep" => "runtime.maxGrepCallsPerRun",
-        "brain_query" => "runtime.maxBrainQueryCallsPerRun",
-        "brain_read" => "runtime.maxBrainReadCallsPerRun",
-        "brain_write" => "runtime.maxBrainWriteCallsPerRun",
-        _ => "runtime.maxToolCallsPerRunDefault",
+    let own_key = match tool_name {
+        "read_file" => Some("runtime.maxFileReadsPerRun"),
+        "bash" => Some("runtime.maxBashCallsPerRun"),
+        "shell" => Some("runtime.maxShellCallsPerRun"),
+        "write_file" => Some("runtime.maxWriteFileCallsPerRun"),
+        "edit_file" => Some("runtime.maxEditFileCallsPerRun"),
+        "patch_file" => Some("runtime.maxPatchFileCallsPerRun"),
+        "glob" => Some("runtime.maxGlobCallsPerRun"),
+        "grep" => Some("runtime.maxGrepCallsPerRun"),
+        "brain_query" => Some("runtime.maxBrainQueryCallsPerRun"),
+        "brain_read" => Some("runtime.maxBrainReadCallsPerRun"),
+        "brain_write" => Some("runtime.maxBrainWriteCallsPerRun"),
+        _ => None,
     };
-    settings
-        .raw_u64(cap_key, settings.raw_u64("runtime.maxToolCallsPerRunDefault", 999))
-        .max(1) as u32
+    // 49차 BUG-096: 상한이 따로 있는 도구는 "기타 도구 기본 호출 상한" 에 걸리지 않는다.
+    let cap = match own_key {
+        Some(key) => settings.raw_u64(key, 999),
+        None => settings.raw_u64("runtime.maxToolCallsPerRunDefault", 999),
+    };
+    cap.max(1) as u32
 }
 
 /// 읽기 전용 선실행 판정 — 병렬 배치(§3.2)와 스트림 조기 실행(§3.4)이 같은 규칙을 쓴다.
@@ -11028,7 +11893,7 @@ async fn prefetch_readonly_batch(
             if *rx_c.borrow() {
                 return (
                     idx,
-                    tools::ToolOutcome::err("사용자가 실행을 중지했습니다.", json!({ "aborted": true })),
+                    tools::ToolOutcome::err(&crate::i18n::stopped_by_user(), json!({ "aborted": true })),
                     true,
                 );
             }
@@ -11036,7 +11901,7 @@ async fn prefetch_readonly_batch(
                 let norm_in = tools::normalize_tool_input(&input);
                 let bash_cmd = norm_in["command"].as_str().unwrap_or("").to_string();
                 let bash_timeout =
-                    Duration::from_secs(tools::clamp_timeout(norm_in["timeout"].as_u64()));
+                    Duration::from_secs(tools::clamp_timeout(tools::whole_number(&norm_in["timeout"])));
                 let (out, aborted) = tokio::task::spawn_blocking(move || {
                     tools::run_bash_with_cancel(
                         &bash_cmd,
@@ -11344,20 +12209,14 @@ pub async fn run_subagent(
     let provider = Provider::connect(settings);
     let mut executor = tools::ToolExecutor::new(&format!("subagent:{}", uuid::Uuid::new_v4().simple()))
         .with_settings(settings.clone());
-    let vis = match settings.permission_mode {
-        crate::config::PermissionMode::ReadOnly => tools::VisibilityMode::ReadOnly,
-        _ => tools::VisibilityMode::Full,
-    };
+    let vis = visibility_for(settings);
     let sub_tools: Vec<Value> = tools::visible_definitions_for_workspace(vis, &settings.raw, &cwd)
         .into_iter()
         .filter(|d| !disabled_in_sub_agent(d["function"]["name"].as_str().unwrap_or("")))
+        .filter(|d| vis == tools::VisibilityMode::Full || d["function"]["name"] != "todo_write")
         .collect();
     // 워크트리(`<사용자 폴더>/worktrees/<id>`)에서 원래 프로젝트를 찾는다 — 규칙·훅·승인 기록은 프로젝트 것이다.
-    let project = cwd
-        .parent()
-        .and_then(Path::parent)
-        .and_then(crate::storage::recorded_workspace_root)
-        .unwrap_or_else(|| cwd.to_path_buf());
+    let project = tools::worktree_project(cwd).unwrap_or_else(|| cwd.to_path_buf());
     let hooks = HookExecutor::load_with_settings(&project, settings);
     let shell_allowed = shell_runs_without_a_card(settings, cwd);
     let mut system = "당신은 단일 작업을 수행하는 sub-agent 이다. 제공된 도구(read_file, glob, grep 등)를 사용해 정확히 조사·실행하고 최종 결과만 텍스트로 답한다.".to_string();
@@ -11444,6 +12303,8 @@ pub async fn run_subagent(
             if turn.text.trim().is_empty() {
                 if empty_recoveries < 3 {
                     empty_recoveries += 1;
+                    // 49차 BUG-036: 메인과 같은 규칙 — 빈 답이면 사고 끔 신호를 뺀다.
+                    provider.drop_thinking_off();
                     if history.last().and_then(|m| m["role"].as_str()) != Some("assistant") {
                         history.push(json!({ "role": "assistant", "content": "" }));
                     }
@@ -11553,7 +12414,7 @@ pub async fn run_subagent(
                                 let normalized = tools::normalize_tool_input(&input);
                                 let command = normalized["command"].as_str().unwrap_or("").to_string();
                                 let timeout =
-                                    Duration::from_secs(tools::clamp_timeout(normalized["timeout"].as_u64()));
+                                    Duration::from_secs(tools::clamp_timeout(tools::whole_number(&normalized["timeout"])));
                                 let out = tokio::task::spawn_blocking(move || {
                                     tools::run_bash_with_cancel(&command, &cwd_c, timeout, None, Some(&rx_c)).0
                                 })
@@ -11656,7 +12517,7 @@ pub async fn run_subagent(
                             if cancellable_bash {
                                 let normalized = tools::normalize_tool_input(&tc.input);
                                 let command = normalized["command"].as_str().unwrap_or("").to_string();
-                                let timeout = Duration::from_secs(tools::clamp_timeout(normalized["timeout"].as_u64()));
+                                let timeout = Duration::from_secs(tools::clamp_timeout(tools::whole_number(&normalized["timeout"])));
                                 let (cwd_c, rx_c) = (cwd.to_path_buf(), cancel_rx.clone());
                                 tokio::task::spawn_blocking(move || {
                                     tools::run_bash_with_cancel(&command, &cwd_c, timeout, None, Some(&rx_c)).0
@@ -11792,7 +12653,7 @@ pub async fn run_subagent(
                         history.push(json!({
                             "role": "tool",
                             "tool_call_id": tc.id,
-                            "content": json!({ "ok": false, "error": "permission denied for sub-agent tool call" }).to_string(),
+                            "content": json!({ "ok": false, "error": "permission denied for sub-agent tool call: it needs the user's approval (sensitive file, path outside the workspace, or a confirmation setting) and a sub-agent cannot ask. Do not try another way; name in your report what the main agent should do." }).to_string(),
                         }));
                     }
                 }
@@ -11964,6 +12825,49 @@ async fn subagent_wrap_up(
     (!text.is_empty()).then(|| text.to_string())
 }
 
+/// `/undo` · `/redo` 뒤의 인자. 첨부 칩이 붙인 `[Attachment: …]` 줄은 사용자가 친 인자가 아니다.
+fn restore_args(raw: &str) -> Vec<&str> {
+    raw.lines()
+        .filter(|line| !line.trim_start().starts_with("[Attachment:"))
+        .flat_map(str::split_whitespace)
+        .collect()
+}
+
+/// `/undo` · `/redo` 가 모르는 인자를 받았을 때 — 아무것도 바꾸지 않고 쓰는 법을 알린다 (49차 BUG-088).
+fn unknown_restore_args(redo: bool, args: &str) -> Value {
+    let message = if redo {
+        crate::i18n::tr(
+            &format!("`/redo {args}` 는 알 수 없는 명령이라 아무것도 바꾸지 않았습니다. 사용법: `/redo` 또는 `/redo --skip`. 파일 하나만 다시 적용하는 기능은 없습니다."),
+            &format!("Unknown command `/redo {args}`; nothing was changed. Usage: `/redo` or `/redo --skip`. A single file cannot be re-applied on its own."),
+        )
+    } else {
+        crate::i18n::tr(
+            &format!("`/undo {args}` 는 알 수 없는 명령이라 아무것도 바꾸지 않았습니다. 사용법: `/undo`, `/undo --skip`, `/undo --force`. 파일 하나만 되돌리는 기능은 없고, 마지막 실행 전체를 되돌립니다."),
+            &format!("Unknown command `/undo {args}`; nothing was changed. Usage: `/undo`, `/undo --skip` or `/undo --force`. A single file cannot be undone on its own; the whole last run is undone."),
+        )
+    };
+    json!({ "ok": false, "restored": [], "rewind": !redo, "message": message })
+}
+
+/// 되돌리기가 충돌로 막혔을 때 사유 뒤에 붙이는 안내.
+fn blocked_undo_hint() -> String {
+    crate::i18n::tr(
+        "(CLI: `/undo --skip` 으로 건너뛰기 또는 `/undo --force` 로 사용자 수정 백업 후 강제 되돌리기)",
+        "(CLI: `/undo --skip` to skip it, or `/undo --force` to back up your edits and undo anyway)",
+    )
+}
+
+/// 데스크톱의 Undo · Redo 버튼이 대화에 남길 결과 — 직접 친 `/undo` · `/redo` 와 같은 문장이고, 백업 위치
+/// 안내(개인 경로)는 싣지 않는다 (49차 BUG-028). `blocked_reason` 은 일부만 되돌리고 막힌 까닭.
+pub fn restore_outcome_for_note(redo: bool, restored: &[Value], blocked_reason: Option<&str>) -> Value {
+    let mut outcome = json!({ "ok": blocked_reason.is_none(), "restored": restored, "rewind": !redo });
+    if let Some(reason) = blocked_reason {
+        outcome["reason"] = json!(format!("{reason} {}", blocked_undo_hint()));
+    }
+    describe_restore(redo, &mut outcome);
+    outcome
+}
+
 /// `/undo` · `/redo` 결과에 사람이 읽는 `message` 를 붙인다 — 없으면 화면에 원시 JSON 이
 /// 나온다 (BUG-607). 되돌릴 것이 없는 것은 실패가 아니다.
 fn describe_restore(redo: bool, outcome: &mut Value) {
@@ -12040,7 +12944,6 @@ fn backup_unreadable_session(session_file: &Path, raw: &str) {
     crate::session::back_up_corrupt_session(session_file, raw);
 }
 
-/// 대화 이력을 세션 파일에 쓴다 (락 + 델타 병합 + 쓰기 실패 시 명시적 오류 보고).
 /// 프로세스 내(이 호출 프로세스 한정) 세션 파일 캐시 — 경로별로 "마지막으로 우리가 쓴 내용
 /// + 그때의 mtime"만 보관한다. 다른 프로세스가 같은 파일을 썼으면 mtime이 달라져 자동으로
 /// 무효화된다(이 캐시는 디스크를 신뢰 가능한 진실로 계속 두고, 그걸 다시 읽는 비용만 줄인다).
@@ -12050,37 +12953,191 @@ fn session_read_cache() -> &'static std::sync::Mutex<std::collections::HashMap<s
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-async fn save_history_delta(
-    session_file: &Path,
-    run_id: &str,
-    history: &[Value],
-    saved_cursor: &mut usize,
-    workspace: Option<&Path>,
-) -> anyhow::Result<()> {
-    // QA21-추가조사(2026-12-05, plan/05 §1.4/§3.4): `history` 에 `*saved_cursor` 이후로
-    // 새로 추가된 메시지가 전혀 없으면 더할 것이 없다 — 세션 파일 전체를 읽고 재직렬화해서
-    // 다시 쓰는 비용(O(세션 전체 크기))을 디스크 I/O 없이 건너뛴다. 이 검사는 `history`/
-    // `saved_cursor`(메모리 상의 값)만 보므로 디스크를 열어보기 전에 판단할 수 있다.
-    if history.len().saturating_sub(leading_system_count(history)) <= *saved_cursor {
-        return Ok(());
+// 대화 이력을 세션 파일에 쓴다 (잠금 + 병합 + 실패를 알림).
+
+/// 디스크의 대화와 메모리의 대화가 어긋난 사정 — 다음 저장이 알아야 한다.
+#[derive(Clone, Copy, Default)]
+struct SaveDebt {
+    /// 시작할 때 파일을 못 읽어 이전 대화 없이 시작했다 — 덧붙이기만 하고, 읽히면 다시 읽는다.
+    unread: bool,
+    /// 압축했거나 잘라 낸 대화를 저장하지 못했다 — 다음 저장이 통째로 쓴다. `(압축 여부, 그때의 메시지 수)`.
+    rewrite: Option<(bool, usize)>,
+    /// 덧붙이려다 저장하지 못한 글이 있다.
+    behind: bool,
+    /// `rewrite` 를 못 쓴 대화에서 파일에 없는 첫 메시지의 자리.
+    missing_from: Option<usize>,
+    /// 지난 저장이 잠긴 파일을 끝까지 기다리고도 실패했다 — 풀릴 때까지 단계마다 다시 오래 기다리지 않는다.
+    held: bool,
+}
+
+impl SaveDebt {
+    /// 메모리의 대화가 모두 파일에 있다.
+    fn settle(&mut self) {
+        (self.rewrite, self.behind, self.missing_from) = (None, false, None);
     }
+}
+
+fn save_debts() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, SaveDebt>> {
+    static DEBTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, SaveDebt>>> = std::sync::OnceLock::new();
+    DEBTS.get_or_init(Default::default)
+}
+
+fn save_debt(session_file: &Path) -> SaveDebt {
+    save_debts().lock().unwrap_or_else(|e| e.into_inner()).get(session_file).copied().unwrap_or_default()
+}
+
+fn set_save_debt(session_file: &Path, change: impl FnOnce(&mut SaveDebt)) {
+    change(save_debts().lock().unwrap_or_else(|e| e.into_inner()).entry(session_file.to_path_buf()).or_default());
+}
+
+/// 상주 엔진(창·IDE)이 쓰는 대화 파일 — 따로 저장하게 되면 그 대화를 현재 대화로 삼는다.
+fn window_files() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    static FILES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>> = std::sync::OnceLock::new();
+    FILES.get_or_init(Default::default)
+}
+
+fn set_window_session(session_file: &Path, window: bool) {
+    let mut files = window_files().lock().unwrap_or_else(|e| e.into_inner());
+    if window {
+        files.insert(session_file.to_path_buf());
+    } else {
+        files.remove(session_file);
+    }
+}
+
+/// 턴을 마칠 때의 저장에만 — 막히면 답을 먼저 따로 적어 두고, 종료 요청이 오면 그만 기다린다.
+struct TurnEnd<'a> {
+    control_file: &'a Path,
+    /// 따로 적어 둔 결과. 막힌 적이 없거나 남길 것이 없으면 `None`.
+    kept: Option<std::io::Result<String>>,
+}
+
+/// 종료 요청이 와 있는가(꺼내지 않고 본다).
+fn shutdown_pending(control_file: &Path) -> bool {
+    control::shutdown_requested(control_file)
+        || control::pending_message_files(control_file).iter().any(|path| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
+                .is_some_and(|message| control::is_shutdown_message(&message))
+        })
+}
+
+/// 이번 저장이 들어간 곳.
+struct Saved {
+    chat: Option<String>,
+    fork: Option<Fork>,
+}
+
+/// 동시에 실행해 따로 저장한 대화.
+struct Fork {
+    title: String,
+    /// 먼저 저장한 대화의 제목.
+    other: String,
+    /// 이 실행이 빈 대화에서 시작했는가 — 먼저 저장한 쪽과 나눈 앞 대화가 없다.
+    started_empty: bool,
+}
+
+/// 잡은 쪽이 보이지 않는 접근 거부를 이어서 몇 번까지 다시 해 보는가.
+const UNSURE_SAVE_TRIES: u32 = 8;
+
+/// 잠금을 잡고 읽어 합친 뒤 **한 번** 쓴다. 막히면 잠금도 읽은 사본도 놓고 잠시 뒤 읽기부터 다시 한다 —
+/// 쥔 채로 기다리면 다른 실행이 잠금을 회수해(15초) 서로의 답을 덮는다. 잠금 없이는 쓰지 않는다 (49차 BUG-030·083).
+async fn save_session(
+    session_file: &Path,
+    workspace: Option<&Path>,
+    unsaved: &[Value],
+    mut end: Option<&mut TurnEnd<'_>>,
+    mut merge: impl FnMut(&mut Value) -> Saved,
+) -> anyhow::Result<Saved> {
+    use crate::session::{Blocked, SessionFileLock};
     if let Some(parent) = session_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _lock = crate::session::SessionFileLock::acquire(session_file).await;
-    // qwen-code 비교조사 후속(2026-12-05, plan/05 §3.4 점 3 "경로당 단일 writer"): 우리가 마지막으로
-    // 쓴 뒤로 이 파일을 아무도(다른 프로세스 포함) 건드리지 않았다면(mtime 비교), 방금 우리가
-    // 메모리에 들고 있던 그 내용을 그대로 재사용해 디스크 재읽기+재파싱을 건너뛴다. 외부에서
-    // 바뀌었으면(mtime 불일치) 기존처럼 그대로 다시 읽는다 — `foreign_write` 감지(QA20-CLI-002)는
-    // 이 캐시를 쓰든 안 쓰든 아래에서 항상 똑같이 `v`(디스크의 실제 최신 상태와 같은 값)를 보고 돈다.
-    // 복제하지 않고 꺼내 쓴다(잠금을 쥔 채이고, 쓰고 나면 `store_session` 이 도로 넣는다) — 대화 전체가 몇 MB 다.
+    let started = tokio::time::Instant::now();
+    let was_held = save_debt(session_file).held;
+    let until = started
+        + match (was_held, end.is_some()) {
+            (false, _) => crate::session::LOCKED_WAIT,
+            (true, true) => crate::session::LOCKED_WAIT / 4,
+            (true, false) => Duration::from_millis(500),
+        };
+    let (mut blocked, mut told, mut unsure) = (false, was_held, 0);
+    loop {
+        let kept = end.as_ref().and_then(|e| e.kept.as_ref()?.as_ref().ok().cloned());
+        let failed = match SessionFileLock::try_now(session_file) {
+            Some(_lock) => match save_once(session_file, workspace, kept.as_deref(), &mut merge) {
+                Ok(saved) => {
+                    set_save_debt(session_file, |d| d.held = false);
+                    let waited = started.elapsed().as_secs();
+                    if told && waited >= 1 {
+                        eprintln!(
+                            "connect-engine: {}",
+                            crate::i18n::tr(
+                                &format!("대화 파일이 잠겨 있어 {waited}초 기다린 뒤 저장했습니다."),
+                                &format!("The conversation file was locked; it was saved after waiting {waited}s."),
+                            )
+                        );
+                    }
+                    return Ok(saved);
+                }
+                Err(e) => Some(e),
+            },
+            None => None,
+        };
+        let why = match &failed {
+            Some(e) => crate::session::why_blocked(session_file, e),
+            None if SessionFileLock::is_taken(session_file) => Blocked::Held,
+            None => Blocked::Unsure,
+        };
+        // 처음 막혔을 때 답부터 적어 둔다 — 기다리는 동안 중지·강제 종료돼도 남는다.
+        if !std::mem::replace(&mut blocked, true) && !unsaved.is_empty() {
+            if let Some(end) = end.as_deref_mut() {
+                end.kept = Some(crate::session::keep_unsaved_turn(session_file, unsaved));
+            }
+        }
+        unsure = if why == Blocked::Unsure { unsure + 1 } else { 0 };
+        if tokio::time::Instant::now() >= until {
+            set_save_debt(session_file, |d| d.held = true);
+        }
+        if why == Blocked::Permanent
+            || unsure >= UNSURE_SAVE_TRIES
+            || tokio::time::Instant::now() >= until
+            || end.as_ref().is_some_and(|e| shutdown_pending(e.control_file))
+        {
+            return Err(session_save_error(session_file, failed.as_ref(), why));
+        }
+        // 다른 실행의 저장과 잠깐 겹친 것은 말하지 않는다.
+        if !told && (failed.is_some() || started.elapsed() >= Duration::from_secs(1)) {
+            told = true;
+            eprintln!(
+                "connect-engine: {}",
+                crate::i18n::tr(
+                    "대화 기록 파일을 다른 프로그램이 잠그고 있어 저장을 기다립니다.",
+                    "Another program is holding the conversation file. Waiting to save.",
+                )
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(if failed.is_none() { 50 } else { 250 })).await;
+    }
+}
+
+/// 잠금을 쥔 채: 읽기 → 합치기 → 쓰기 한 번. 실패하면 아무것도 남지 않아 다음 차례는 읽기부터 다시 한다.
+/// 쓴 뒤에는 진행 중 표시를 지우고, 원본 확장(C#/TS)이 읽는 `sessions/latest-<key>.json` 에도 미러하고(C-5),
+/// 방금 쓴 내용을 다음 저장(이 프로세스 안)이 다시 읽지 않게 지문과 함께 적어 둔다.
+fn save_once(
+    session_file: &Path,
+    workspace: Option<&Path>,
+    kept: Option<&str>,
+    merge: &mut impl FnMut(&mut Value) -> Saved,
+) -> std::io::Result<Saved> {
+    // 우리가 마지막으로 쓴 뒤 아무도 건드리지 않았으면(지문 같음) 들고 있던 사본을 꺼내 쓴다 — 대화 전체가 몇 MB 다.
     let disk_sig = crate::storage::file_stamp(session_file);
     let cached = session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
-    let cache_hit = cached.filter(|(_, mt, len)| disk_sig == Some((*mt, *len))).map(|(v, _, _)| v);
-    let mut v: Value = match cache_hit {
-        Some(cached) => cached,
+    let mut v: Value = match cached.filter(|(_, mt, len)| disk_sig == Some((*mt, *len))) {
+        Some((cached, _, _)) => cached,
         None => {
-            let raw = std::fs::read_to_string(session_file).ok();
+            let raw = crate::storage::read_state_file(session_file)?.map(|b| String::from_utf8_lossy(&b).into_owned());
             let parsed: Option<Value> = raw.as_ref().and_then(|r| serde_json::from_str(r.trim_start_matches('\u{feff}')).ok());
             let mut v: Value = parsed.unwrap_or(Value::Null);
             if !v.is_object() {
@@ -12092,34 +13149,113 @@ async fn save_history_delta(
             v
         }
     };
-    let body = &history[leading_system_count(history)..];
-    let delta: &[Value] = if body.len() > *saved_cursor {
-        &body[*saved_cursor..]
-    } else {
-        &[]
-    };
-    let convs = v
-        .as_object_mut()
-        .unwrap()
-        .entry("conversations")
-        .or_insert_with(|| json!([]));
-    if !convs.is_array() {
-        *convs = json!([]);
+    if !v["conversations"].is_array() {
+        v["conversations"] = json!([]);
     }
+    let saved = merge(&mut v);
+    if let (Some(turn_id), Some(chat)) = (kept, saved.chat.as_deref()) {
+        if let Some(conv) = v["conversations"].as_array_mut().and_then(|list| list.iter_mut().find(|c| c["id"] == chat)) {
+            conv["keptTurn"] = json!(turn_id);
+        }
+    }
+    let stamp = crate::storage::atomic_write_with(session_file, |w| Ok(serde_json::to_writer_pretty(w, &v)?))?;
+    crate::session::clear_turns_in_flight(session_file);
+    let _ = crate::session::mirror_store_to_original(&v, session_file, workspace);
+    if let Some((mt, len)) = stamp {
+        session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(session_file.to_path_buf(), (v, mt, len));
+    }
+    Ok(saved)
+}
+
+/// 저장한 뒤 — 이 실행이 들고 있는 대화를 적고, 따로 저장했으면 어디에 있는지 알린다.
+fn after_save(session_file: &Path, saved: &Saved, workspace: Option<&str>) {
+    let Some(id) = saved.chat.as_deref() else { return };
+    crate::session::bind_chat(session_file, Some(id));
+    let Some(Fork { title, other, started_empty }) = &saved.fork else { return };
+    if window_files().lock().unwrap_or_else(|e| e.into_inner()).contains(session_file) {
+        eprintln!(
+            "connect-engine: {}",
+            crate::i18n::tr(
+                &format!("같은 폴더의 다른 실행이 대화를 먼저 저장했습니다. 이 창의 대화는 섞이지 않게 「{title}」 로 따로 저장했고, 이 창에서 그대로 이어집니다. 다른 실행의 답은 '이력'의 「{other}」 에 있습니다."),
+                &format!("Another run in the same folder saved the chat first. This window's chat was stored separately as \"{title}\" so the two are not mixed, and it continues here. The other run's answer is in History under \"{other}\"."),
+            )
+        );
+        return;
+    }
+    // 명령은 그대로 붙여 넣어 실행할 수 있게 적는다.
+    let folder = match workspace {
+        Some(ws) if crate::session::default_session_file(&Some(std::path::PathBuf::from(ws))) == session_file => format!("--cwd \"{ws}\""),
+        _ => format!("--session \"{}\"", session_file.display()),
+    };
+    let (with_ko, with_en) = if *started_empty { ("", "") } else { (" 앞 대화와 함께", ", with the earlier chat,") };
+    eprintln!(
+        "connect-engine: {}",
+        crate::i18n::tr(
+            &format!("같은 폴더의 다른 실행이 대화를 먼저 저장했습니다. 이번 응답은 섞이지 않게 별도 대화 「{title}」 에{with_ko} 저장했고, 현재 대화는 바꾸지 않았습니다. 열기: 데스크톱의 '이력', 또는 connect-engine ui-session load {id} {folder}"),
+            &format!("Another run in the same folder saved the chat first. This answer was stored{with_en} as a separate chat \"{title}\"; the current chat was not changed. Open it from History in the desktop app, or: connect-engine ui-session load {id} {folder}"),
+        )
+    );
+}
+
+async fn save_history_delta(
+    session_file: &Path,
+    run_id: &str,
+    history: &[Value],
+    saved_cursor: &mut usize,
+    workspace: Option<&Path>,
+) -> anyhow::Result<()> {
+    save_turn(session_file, run_id, history, saved_cursor, workspace, None).await
+}
+
+/// 아직 저장하지 않은 뒤쪽을 덧붙인다. 앞서 압축 저장이 실패했으면 대화를 통째로 다시 쓴다.
+async fn save_turn(
+    session_file: &Path,
+    run_id: &str,
+    history: &[Value],
+    saved_cursor: &mut usize,
+    workspace: Option<&Path>,
+    end: Option<&mut TurnEnd<'_>>,
+) -> anyhow::Result<()> {
+    match save_debt(session_file).rewrite {
+        Some((compacted, _)) => write_whole_history(session_file, run_id, history, saved_cursor, workspace, compacted, end).await,
+        None => append_history(session_file, run_id, history, saved_cursor, workspace, end).await,
+    }
+}
+
+async fn append_history(
+    session_file: &Path,
+    run_id: &str,
+    history: &[Value],
+    saved_cursor: &mut usize,
+    workspace: Option<&Path>,
+    end: Option<&mut TurnEnd<'_>>,
+) -> anyhow::Result<()> {
+    // QA21-추가조사(2026-12-05, plan/05 §1.4/§3.4): 새 메시지가 없으면 디스크를 열어보지 않는다.
+    let body = &history[leading_system_count(history)..];
+    let cursor = *saved_cursor;
+    if body.len() <= cursor {
+        return Ok(());
+    }
+    let delta = &body[cursor..];
+    let unread = save_debt(session_file).unread;
     let ws_str = workspace.map(|p| p.to_string_lossy().into_owned());
-    let active = crate::session::active_index(&v);
-    // QA20-CLI-002: 다른 프로세스가 우리 baseline(*saved_cursor) 이후 같은 활성
-    // 대화에 이미 메시지를 썼다면(동시에 같은 --session 파일을 쓰는 비정상 사용),
-    // 그 대화에 우리 턴을 이어 붙이면 "서로 못 본 질문에 답한 것처럼" 섞여 버린다
-    // — 이번 턴은 새 대화로 분리해 저장하고 경고를 남긴다(데이터 손실 없음).
-    let foreign_write = active
-        .and_then(|i| v["conversations"].get(i))
-        .and_then(|c| c.get("messages"))
-        .and_then(|m| m.as_array())
-        .map(|msgs| msgs.len().saturating_sub(leading_system_count(msgs)) > *saved_cursor)
-        .unwrap_or(false);
-    let convs = v["conversations"].as_array_mut().unwrap();
-    if let Some(last) = (!foreign_write).then_some(active).flatten().and_then(|i| convs.get_mut(i)) {
+    let saved = save_session(session_file, workspace, delta, end, |v| {
+        // QA20-CLI-002: 다른 프로세스가 우리 baseline 이후 같은 대화에 이미 썼다면 따로 저장한다.
+        // 이전 대화를 못 읽고 시작한 실행은 길이를 견줄 수 없어 현재 대화 끝에 덧붙인다.
+        let target = save_target(v, session_file);
+        if !unread && foreign_write_since(v, target, cursor) {
+            return fork_conversation(v, session_file, run_id, body, ws_str.as_deref(), target, None, cursor == 0);
+        }
+        let Some(last) = target.and_then(|i| v["conversations"].get_mut(i)) else {
+            let mut rec = json!({ "id": run_id, "createdAt": chrono_now(), "updatedAt": chrono_now(), "messages": delta });
+            if let Some(ref ws) = ws_str {
+                rec["workspaceRoot"] = json!(ws);
+            }
+            if let Some(convs) = v["conversations"].as_array_mut() {
+                convs.push(rec);
+            }
+            return Saved { chat: Some(run_id.to_string()), fork: None };
+        };
         if last.is_object() {
             last["updatedAt"] = json!(chrono_now());
             // BUG-014: 커스텀 세션 파일에도 workspaceRoot 를 기록해 `sessions list --cwd` 필터가 동작하게 한다.
@@ -12138,44 +13274,164 @@ async fn save_history_delta(
             msgs.drain(..lead);
             msgs.extend(delta.iter().cloned());
         }
-    } else {
-        if foreign_write {
-            eprintln!(
-                "connect-engine: 세션 파일 {} 이 다른 프로세스에 의해 동시에 수정되어, 이번 실행의 응답을 별도 대화로 저장했습니다.",
-                session_file.display()
-            );
-        }
-        let mut rec = json!({
-            "id": run_id,
-            "createdAt": chrono_now(),
-            "updatedAt": chrono_now(),
-            "messages": if delta.is_empty() { body } else { delta },
-        });
-        if let Some(ref ws) = ws_str {
-            rec["workspaceRoot"] = json!(ws);
-        }
-        convs.push(rec);
-    }
-    if let Err(e) = store_session(session_file, v, workspace) {
-        eprintln!("connect-engine: 세션 저장 실패 ({}): {e}", session_file.display());
-        anyhow::bail!("세션 저장 실패 ({}): {e}", session_file.display());
-    }
+        Saved { chat: last["id"].as_str().map(str::to_string), fork: None }
+    })
+    .await
+    .inspect_err(|_| set_save_debt(session_file, |d| d.behind = true))?;
+    set_save_debt(session_file, |d| d.behind = false);
+    after_save(session_file, &saved, ws_str.as_deref());
     *saved_cursor = body.len();
     Ok(())
 }
 
-/// 세션 파일을 쓰고 뒤처리까지 한다 — 진행 중 표시를 지우고, 원본 확장(C#/TS)이 읽는 `sessions/latest-<key>.json` 에도
-/// 미러하고(C-5), 방금 쓴 내용을 다음 저장(이 프로세스 안)이 다시 읽지 않게 지문과 함께 적어 둔다.
-/// 실패하면 적어 둔 것이 없으므로 다음 저장은 파일을 다시 읽는다.
-fn store_session(session_file: &Path, v: Value, workspace: Option<&Path>) -> std::io::Result<()> {
-    session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
-    let stamp = crate::storage::atomic_write_with(session_file, |w| Ok(serde_json::to_writer_pretty(w, &v)?))?;
-    crate::session::clear_turns_in_flight(session_file);
-    let _ = crate::session::mirror_store_to_original(&v, session_file, workspace);
-    if let Some((mt, len)) = stamp {
-        session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(session_file.to_path_buf(), (v, mt, len));
+/// 이번 저장이 갈 대화 — 이 실행이 들고 있는 대화, 없어졌으면 현재 대화. 사용자가 그 대화를 지웠으면 없다(새로 만든다) —
+/// 지금 열린 다른 대화에 섞거나 통째로 덮어쓰지 않는다.
+fn save_target(store: &Value, session_file: &Path) -> Option<usize> {
+    let bound = crate::session::bound_chat(session_file);
+    if let Some(id) = bound.as_deref() {
+        if let Some(at) = store["conversations"].as_array().and_then(|list| list.iter().position(|c| c["id"] == id)) {
+            return Some(at);
+        }
+        if crate::session::is_deleted(store, id) {
+            return None;
+        }
     }
-    Ok(())
+    crate::session::active_index(store)
+}
+
+fn foreign_write_since(store: &Value, target: Option<usize>, saved_cursor: usize) -> bool {
+    target
+        .and_then(|i| store["conversations"][i]["messages"].as_array())
+        .is_some_and(|msgs| msgs.len().saturating_sub(leading_system_count(msgs)) > saved_cursor)
+}
+
+/// 압축한 적이 있는 대화에서 갈라질 때 압축 전 기록(`archived`)도 함께 옮긴다.
+/// `compacted` 는 이번에 압축하면서 갈라질 때 이 실행이 저장해 둔 메시지 수다.
+fn carry_archive(rec: &mut Value, source: &Value, body: &[Value], compacted: Option<usize>) {
+    let mut from = source.clone();
+    if let Some(mine) = compacted {
+        // 먼저 저장한 실행이 덧붙이기 전까지가 이 실행의 기록이다.
+        if let Some(list) = from["messages"].as_array_mut() {
+            list.truncate(mine);
+        }
+        crate::session::archive_before_compaction(&mut from, body.len());
+    } else if source["messages"].get(0).map(|m| &m["content"]) != body.first().map(|m| &m["content"]) {
+        // 그 사이 먼저 저장한 실행이 압축했다 — 보관분이 이 실행의 기록과 맞지 않는다.
+        return;
+    }
+    for key in ["archived", "archivedCovers", "archivedOmitted"] {
+        if let Some(value) = from.get(key) {
+            rec[key] = value.clone();
+        }
+    }
+}
+
+/// 동시에 실행한 쪽의 대화를 따로 만든다 — 앞 대화까지 모두 담는다 (49차 BUG-030).
+/// 한 번 실행은 현재 대화를 먼저 저장한 쪽에 둔다. 창·IDE 는 따로 만든 대화를 현재 대화로 삼는다 —
+/// 엔진이 중지·설정 저장 때마다 새로 뜨므로, 그러지 않으면 다음 지시가 말없이 남의 대화로 간다.
+fn fork_conversation(
+    store: &mut Value,
+    session_file: &Path,
+    run_id: &str,
+    body: &[Value],
+    workspace: Option<&str>,
+    beside: Option<usize>,
+    compacted: Option<usize>,
+    started_empty: bool,
+) -> Saved {
+    let window = window_files().lock().unwrap_or_else(|e| e.into_inner()).contains(session_file);
+    let kept = crate::session::active_index(store).and_then(|i| store["conversations"][i]["id"].as_str().map(str::to_string));
+    let source = beside.map(|i| store["conversations"][i].clone()).unwrap_or(Value::Null);
+    let other = crate::session::conversation_title(&source);
+    let taken = store["conversations"].as_array().is_some_and(|list| list.iter().any(|c| c["id"] == run_id));
+    let id = if taken { uuid::Uuid::new_v4().simple().to_string() } else { run_id.to_string() };
+    let mut rec = json!({ "id": id, "createdAt": chrono_now(), "updatedAt": chrono_now(), "messages": body });
+    if let Some(ws) = workspace {
+        rec["workspaceRoot"] = json!(ws);
+    }
+    // 빈 대화에서 시작한 실행은 먼저 저장한 쪽과 나눈 것이 없다 — 남의 지시가 아니라 제 지시가 제목이 된다.
+    if !started_empty {
+        let stored = store["conversations"].as_array().map(Vec::as_slice).unwrap_or_default();
+        rec["title"] = json!(crate::session::fork_title(&source, stored));
+        carry_archive(&mut rec, &source, body, compacted);
+    }
+    let title = crate::session::conversation_title(&rec);
+    if let Some(convs) = store["conversations"].as_array_mut() {
+        convs.push(rec);
+    }
+    if window {
+        store["active"] = json!(id);
+        // 같은 폴더의 다른 창이 이 바뀜을 사용자가 대화를 고른 것으로 여기지 않게 적어 둔다.
+        store["forkedActive"] = json!({ "chat": id, "from": source["id"] });
+    } else if let Some(kept) = kept {
+        store["active"] = json!(kept);
+    }
+    Saved { chat: Some(id), fork: Some(Fork { title, other, started_empty }) }
+}
+
+/// 잠긴 대화 파일이 풀리기를 기다린다. 기다리는 동안 무엇을 하는지 알린다.
+/// 권한 없음처럼 기다려도 같은 것은 기다리지 않는다.
+async fn wait_for_session_file(session_file: &Path, until: tokio::time::Instant) {
+    if !crate::session::is_held_now(session_file) {
+        return;
+    }
+    eprintln!(
+        "connect-engine: {}",
+        crate::i18n::tr(
+            "대화 기록 파일을 다른 프로그램이 잠그고 있습니다. 풀리기를 잠시 기다립니다.",
+            "Another program is holding the conversation file. Waiting a moment for it.",
+        )
+    );
+    while crate::session::is_held_now(session_file) && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+fn session_save_error(session_file: &Path, e: Option<&std::io::Error>, why: crate::session::Blocked) -> anyhow::Error {
+    let path = session_file.display();
+    anyhow::anyhow!(match e {
+        None => crate::i18n::tr(
+            &format!("대화를 저장하지 못했습니다. 다른 실행이 대화를 저장하는 중이거나 저장 폴더에 쓸 수 없습니다: {path}"),
+            &format!("The conversation was not saved. Another run is saving it, or its folder cannot be written: {path}"),
+        ),
+        Some(e) if why == crate::session::Blocked::Permanent => crate::i18n::tr(
+            &format!("대화를 저장하지 못했습니다. 대화 파일이 읽기 전용이거나 쓸 수 없습니다. 파일 속성과 권한을 확인하세요: {path} ({e})"),
+            &format!("The conversation was not saved. The file is read-only or cannot be written; check its attributes and permissions: {path} ({e})"),
+        ),
+        Some(e) => crate::i18n::tr(
+            &format!("대화를 저장하지 못했습니다. 다른 프로그램이 대화 파일을 잠그고 있거나 쓸 수 없습니다: {path} ({e})"),
+            &format!("The conversation was not saved. Another program is holding the file, or it cannot be written: {path} ({e})"),
+        ),
+    })
+}
+
+/// 자동 압축을 시작하는 비율. "컨텍스트 경고 비율" 은 알리기만 하고 여기에 쓰지 않는다 (49차 BUG-049).
+fn compaction_trigger_ratio(settings: &Settings) -> f64 {
+    settings.raw.pointer("/compaction/triggerRatio").and_then(|v| v.as_f64()).unwrap_or(0.78)
+}
+
+/// "컨텍스트 경고 비율" 안내를 지금 낼 것인가 — 넘어설 때 한 번, 내려갔다가 다시 넘으면 다시. 같은 순간에 압축했으면
+/// 압축 안내만 낸다. 대화(세션 파일)마다 따로 기억한다.
+fn context_warning_due(settings: &Settings, session: &Path, used: u64, window: u64, compacted: bool) -> Option<u64> {
+    static ABOVE: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let ratio = ["/contextWindow/warnThresholdRatio", "/contextWindow/warningRatio"]
+        .iter()
+        .find_map(|p| settings.raw.pointer(p).and_then(|v| v.as_f64()))
+        .unwrap_or(0.78)
+        .clamp(0.05, 1.0);
+    let mut above = ABOVE.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = above.iter().position(|p| p == session);
+    if window == 0 || (used as f64) < (window as f64) * ratio {
+        if let Some(i) = seen {
+            above.swap_remove(i);
+        }
+        return None;
+    }
+    if seen.is_some() {
+        return None;
+    }
+    above.push(session.to_path_buf());
+    (!compacted).then(|| used.saturating_mul(100) / window)
 }
 
 /// `server_window` 는 서버에서 조회한 창 — `contextWindow.maxTokens` 를 정하지 않았으면 이 값으로 예산을 잡는다(CTX-05).
@@ -12184,14 +13440,7 @@ fn build_compactor(settings: &Settings, gate_threshold: usize, server_window: Op
         .raw_u64("contextWindow.maxTokens", server_window.unwrap_or(crate::compact::DEFAULT_WINDOW_TOKENS) as u64)
         .clamp(2_048, 2_000_000);
     let raw_compact_at = settings.raw_u64("contextWindow.compactAtTokens", 0);
-    let ratio = settings
-        .raw
-        .pointer("/compaction/triggerRatio")
-        .and_then(|v| v.as_f64())
-        .or_else(|| settings.raw.pointer("/contextWindow/warnThresholdRatio").and_then(|v| v.as_f64()))
-        .or_else(|| settings.raw.pointer("/contextWindow/warningRatio").and_then(|v| v.as_f64()))
-        .unwrap_or(0.78)
-        .clamp(0.30, 0.95);
+    let ratio = compaction_trigger_ratio(settings).clamp(0.30, 0.95);
     let compact_budget = if raw_compact_at > 0 {
         raw_compact_at.min(configured_window_u64).max(1_024)
     } else {
@@ -12430,27 +13679,66 @@ async fn write_session_history(
     workspace: Option<&Path>,
     compacted: bool,
 ) -> anyhow::Result<()> {
-    if let Some(parent) = session_file.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _lock = crate::session::SessionFileLock::acquire(session_file).await;
-    // 통째로 다시 읽어 바꿔 쓰므로, 들고 있던 옛 사본은 먼저 놓는다.
-    session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
-    let parsed: Option<Value> =
-        std::fs::read_to_string(session_file).ok().and_then(|r| serde_json::from_str(r.trim_start_matches('\u{feff}')).ok());
-    let mut v: Value = parsed.filter(|x| x.is_object()).unwrap_or_else(|| json!({ "conversations": [] }));
+    // 앞서 못 쓴 대화를 또 압축했다 — 그 사이에 더한 글의 자리는 이제 맞지 않는다.
+    set_save_debt(session_file, |d| {
+        if d.rewrite.is_some() {
+            (d.behind, d.missing_from) = (true, None);
+        }
+    });
+    write_whole_history(session_file, run_id, history, saved_cursor, workspace, compacted, None).await
+}
+
+/// 대화를 통째로 바꿔 쓴다. 실패하면 알리고, 다음 저장이 다시 통째로 쓰도록 적어 둔다 — 그러지 않으면
+/// 줄어든 대화에 큰 저장 위치가 남아 그 뒤의 답이 말없이 저장되지 않는다.
+async fn write_whole_history(
+    session_file: &Path,
+    run_id: &str,
+    history: &[Value],
+    saved_cursor: &mut usize,
+    workspace: Option<&Path>,
+    compacted: bool,
+    end: Option<&mut TurnEnd<'_>>,
+) -> anyhow::Result<()> {
     let body = &history[leading_system_count(history)..];
-    let ws_str = workspace.map(|p| p.to_string_lossy().into_owned());
-    let active = crate::session::active_index(&v);
-    if !v["conversations"].is_array() {
-        v["conversations"] = json!([]);
+    let debt = save_debt(session_file);
+    // 이전 대화를 못 읽고 시작했으면 통째로 바꾸지 않는다 — 디스크의 대화가 사라진다.
+    if debt.unread {
+        *saved_cursor = (*saved_cursor).min(body.len());
+        return append_history(session_file, run_id, history, saved_cursor, workspace, end).await;
     }
-    let convs = v["conversations"].as_array_mut().unwrap();
-    if let Some(last) = active.and_then(|i| convs.get_mut(i)) {
+    let cursor = *saved_cursor;
+    // 압축본이 덮는 길이 — 저장에 실패한 뒤에 더해진 메시지는 보관분에 없으니 화면에서 빠지면 안 된다.
+    let covered = debt.rewrite.map_or(body.len(), |(_, len)| len.min(body.len()));
+    let ws_str = workspace.map(|p| p.to_string_lossy().into_owned());
+    // 막히면 따로 적어 둘 것 — 압축 전까지 모두 저장돼 있었으면 그 뒤에 더한 글이다. 아니면 어디까지 저장됐는지
+    // 압축본에서는 알 수 없어 마지막 지시부터다(앞의 글을 두 번 적지 않게 필요할 때만).
+    let asked = || body.iter().rposition(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|t| !is_engine_added_user_text(t)));
+    let missing_from = debt
+        .missing_from
+        .unwrap_or_else(|| if debt.behind { asked().unwrap_or(body.len()) } else { covered })
+        .min(body.len());
+    let unsaved = &body[missing_from..];
+    let quiet = end.is_some();
+    let result = save_session(session_file, workspace, unsaved, end, |v| {
+        let target = save_target(v, session_file);
+        // 그 사이 다른 실행이 이 대화에 덧붙였으면 통째로 바꾸지 않는다 — 그 내용이 사라진다 (49차 BUG-030).
+        if foreign_write_since(v, target, cursor) {
+            return fork_conversation(v, session_file, run_id, body, ws_str.as_deref(), target, compacted.then_some(cursor), cursor == 0);
+        }
+        let Some(last) = target.and_then(|i| v["conversations"].get_mut(i)) else {
+            let mut rec = json!({ "id": run_id, "createdAt": chrono_now(), "updatedAt": chrono_now(), "messages": body });
+            if let Some(ref ws) = ws_str {
+                rec["workspaceRoot"] = json!(ws);
+            }
+            if let Some(convs) = v["conversations"].as_array_mut() {
+                convs.push(rec);
+            }
+            return Saved { chat: Some(run_id.to_string()), fork: None };
+        };
         if last.is_object() {
             last["updatedAt"] = json!(chrono_now());
             if compacted {
-                crate::session::archive_before_compaction(last, body.len());
+                crate::session::archive_before_compaction(last, covered);
             } else {
                 crate::session::clamp_archive_coverage(last, body.len());
             }
@@ -12461,21 +13749,28 @@ async fn write_session_history(
                 }
             }
         }
-    } else {
-        let mut rec = json!({
-            "id": run_id,
-            "createdAt": chrono_now(),
-            "updatedAt": chrono_now(),
-            "messages": body,
-        });
-        if let Some(ref ws) = ws_str {
-            rec["workspaceRoot"] = json!(ws);
+        Saved { chat: last["id"].as_str().map(str::to_string), fork: None }
+    })
+    .await;
+    match result {
+        Ok(saved) => {
+            set_save_debt(session_file, SaveDebt::settle);
+            after_save(session_file, &saved, ws_str.as_deref());
+            *saved_cursor = body.len();
+            Ok(())
         }
-        convs.push(rec);
+        Err(e) => {
+            set_save_debt(session_file, |d| (d.rewrite, d.missing_from) = (Some((compacted, covered)), Some(missing_from)));
+            // 턴 끝 저장의 실패는 부른 쪽이 알린다.
+            if !quiet {
+                eprintln!(
+                    "connect-engine: {e} {}",
+                    crate::i18n::tr("다음 저장 때 대화 전체를 다시 씁니다.", "The whole chat is written again at the next save.")
+                );
+            }
+            Err(e)
+        }
     }
-    store_session(session_file, v, workspace)?;
-    *saved_cursor = body.len();
-    Ok(())
 }
 
 /// 대화 이력을 세션 파일에 쓴다 (중간 저장 · 단위 테스트 호환 진입점).
@@ -12502,7 +13797,7 @@ fn turn_recall_block(
     delivered: &mut std::collections::HashSet<(String, String)>,
 ) -> Option<String> {
     let cs = settings.raw.get("contextStore")?;
-    if !cs.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if !crate::context_store::enabled(&settings.raw) {
         return None;
     }
     if !cs
@@ -12699,7 +13994,11 @@ async fn run_workflow_with_settings(
     match name {
         // 되돌리기 (Phase 4-4 · R-04) — 지난 실행의 체크포인트를 되감고 파일을 복원한다 (`--skip` / `--force` 지원).
         "undo" => {
-            let tokens: Vec<&str> = raw_args.split_whitespace().collect();
+            let tokens = restore_args(raw_args);
+            // 49차 BUG-088: 모르는 인자(파일 이름 등)를 버리고 마지막 실행 전체를 되돌리지 않는다.
+            if tokens.iter().any(|t| !matches!(*t, "--force" | "--skip")) {
+                return unknown_restore_args(false, raw_args);
+            }
             let force = tokens.contains(&"--force");
             // RC5-11(실행 QA 5차): 충돌이 없으면 `--skip` 은 건너뛸 것이 없다 — 일반 `/undo` 로 처리한다
             // (예전엔 멀쩡한 체크포인트를 버리고 "건너뛰었습니다" 라고 답했다).
@@ -12725,9 +14024,19 @@ async fn run_workflow_with_settings(
                         // 오류로 끝났다. 그 경우는 문구를 비워 아래 `describe_restore` 가 `/undo` 와 같은
                         // "되돌릴 파일 변경이 없습니다"(실패 아님) 로 채운다.
                         if skip {
-                            o["message"] = json!("충돌 체크포인트를 건너뛰었습니다. 이전 체크포인트를 되돌리려면 `/undo` 를 다시 실행하세요.");
+                            o["message"] = json!(crate::i18n::tr(
+                                "충돌 체크포인트를 건너뛰었습니다. 이전 체크포인트를 되돌리려면 `/undo` 를 다시 실행하세요.",
+                                "Skipped the blocked checkpoint. Run `/undo` again to undo the one before it.",
+                            ));
                         } else if !nothing_restored {
-                            o["message"] = json!("강제 되돌리기를 완료했습니다(사용자 수정본은 백업됨).");
+                            // 49차 BUG-088: 덮어쓰기 전 내용이 어디에 있는지 말한다.
+                            o["message"] = json!(match o["backupDir"].as_str() {
+                                Some(dir) => crate::i18n::tr(
+                                    &format!("강제 되돌리기를 완료했습니다. 덮어쓰기 전 내용은 {dir} 에 백업했습니다."),
+                                    &format!("Forced undo done. The content it overwrote was backed up to {dir}."),
+                                ),
+                                None => crate::i18n::tr("강제 되돌리기를 완료했습니다.", "Forced undo done."),
+                            });
                         }
                         o
                     }
@@ -12754,28 +14063,28 @@ async fn run_workflow_with_settings(
                             let base = obj
                                 .get("reason")
                                 .and_then(|v| v.as_str())
-                                .unwrap_or("외부 변경으로 차단되었습니다.")
-                                .to_string();
-                            obj.insert(
-                                "reason".into(),
-                                json!(format!(
-                                    "{base} (CLI: `/undo --skip` 으로 건너뛰기 또는 `/undo --force` 로 사용자 수정 백업 후 강제 되돌리기)"
-                                )),
-                            );
+                                .map(str::to_string)
+                                .unwrap_or_else(|| crate::i18n::tr("외부 변경으로 차단되었습니다.", "Blocked by an outside change."));
+                            obj.insert("reason".into(), json!(format!("{base} {}", blocked_undo_hint())));
                             obj.insert("ok".into(), json!(false));
                         }
                         blocked
                     }
                 }
             };
-            // 잠긴 파일 때문에 막힌 것은 건너뛸 수 있다는 것을 알린다(`--force` 는 권하지 않는다).
+            // 잠긴 파일 때문에 막힌 것은 다시 시도하거나 건너뛸 수 있다(`--force` 는 권하지 않는다).
             if outcome["restoreFailed"].as_bool().unwrap_or(false) {
                 let hint = crate::i18n::tr(
-                    "(CLI: `/undo --skip` 으로 이 변경을 건너뛸 수 있습니다)",
-                    "(CLI: `/undo --skip` skips this change)",
+                    "(CLI: 파일을 연 프로그램을 닫거나 읽기 전용을 푼 뒤 `/undo` 로 다시 시도하거나, `/undo --skip` 으로 이 변경을 건너뛸 수 있습니다)",
+                    "(CLI: close the program using the file or clear the read-only flag and run `/undo` again, or `/undo --skip` skips this change)",
                 );
                 let reason = format!("{} {hint}", outcome["reason"].as_str().unwrap_or_default());
                 outcome["reason"] = json!(reason);
+            }
+            // 다시 만들어지는 파일뿐인 기록을 걷어내고 멈췄다 — 아래 안내만 말한다(건너뛴 것도 실패도 아니다).
+            if undo.take_set_aside_only() {
+                save_undo_or_warn(&undo, cwd);
+                outcome = json!({ "ok": true, "restored": [], "rewind": true });
             }
             // 셸에서 관찰한 변경을 되돌렸다면 백업 위치를 결과에 싣는다 (`N-03`).
             if let (Some(notice), Some(obj)) = (undo.take_undo_notice(), outcome.as_object_mut()) {
@@ -12785,13 +14094,54 @@ async fn run_workflow_with_settings(
             outcome
         }
         "redo" => {
-            let mut outcome = match undo.redo_last(None) {
-                Ok(restored) => {
-                    save_undo_or_warn(&undo, cwd);
-                    json!({ "ok": !restored.is_empty(), "restored": restored, "rewind": false })
+            let tokens = restore_args(raw_args);
+            if tokens.iter().any(|t| *t != "--skip") {
+                return unknown_restore_args(true, raw_args);
+            }
+            let mut outcome = if tokens.is_empty() {
+                match undo.redo_last(None) {
+                    Ok(restored) => {
+                        save_undo_or_warn(&undo, cwd);
+                        json!({ "ok": !restored.is_empty(), "restored": restored, "rewind": false })
+                    }
+                    Err(mut blocked) => {
+                        let hint = if blocked["restoreFailed"].as_bool().unwrap_or(false) {
+                            crate::i18n::tr(
+                                "(CLI: 파일을 연 프로그램을 닫거나 읽기 전용을 푼 뒤 `/redo` 로 다시 시도하거나, `/redo --skip` 으로 건너뛸 수 있습니다)",
+                                "(CLI: close the program using the file or clear the read-only flag and run `/redo` again, or `/redo --skip` skips it)",
+                            )
+                        } else {
+                            crate::i18n::tr("(CLI: `/redo --skip` 으로 건너뛸 수 있습니다)", "(CLI: `/redo --skip` skips it)")
+                        };
+                        blocked["reason"] = json!(format!("{} {hint}", blocked["reason"].as_str().unwrap_or_default()));
+                        blocked["ok"] = json!(false);
+                        blocked
+                    }
                 }
-                Err(blocked) => blocked,
+            } else {
+                // 49차 BUG-041: `/redo --skip` 은 `/undo --skip` 처럼 막힌 기록을 지나간다.
+                let (restored, skipped) = undo.redo_skipping();
+                save_undo_or_warn(&undo, cwd);
+                let count = restored.len();
+                let mut o = json!({ "ok": !restored.is_empty() || skipped, "restored": restored, "rewind": false, "skipped": skipped });
+                if skipped {
+                    let done = if count == 0 {
+                        String::new()
+                    } else {
+                        crate::i18n::tr(&format!("{count}개 파일을 다시 적용했습니다. "), &format!("Re-applied {count} file(s). "))
+                    };
+                    let message = crate::i18n::tr(
+                        "다시 적용할 수 없는 변경은 건너뛰었습니다(되돌리기 기록에서 뺐습니다).",
+                        "Skipped what could not be re-applied (removed from the undo history).",
+                    );
+                    o["message"] = json!(format!("{done}{message}"));
+                }
+                o
             };
+            if undo.take_set_aside_only() {
+                save_undo_or_warn(&undo, cwd);
+                outcome = json!({ "ok": true, "restored": [], "rewind": false });
+            }
             if let (Some(notice), Some(obj)) = (undo.take_undo_notice(), outcome.as_object_mut()) {
                 obj.insert("notice".into(), json!(notice));
             }
@@ -12805,7 +14155,7 @@ async fn run_workflow_with_settings(
         // 다시 읽어 `--permission-mode` · `--config` 재정의가 사라졌다(readOnly 인데 쓰기 허용).
         // 이번 실행에 실제로 적용된 `settings` 를 그대로 쓴다.
         "hooks" => crate::omc::slash_hooks(cwd, settings.permission_mode.as_str(), settings, raw_args),
-        "ccg" => crate::omc::slash_ccg(cwd, settings.permission_mode.as_str(), &settings.raw, raw_args),
+        "ccg" => crate::omc::slash_ccg(),
         "skill" => crate::omc::slash_skill(cwd, settings.permission_mode.as_str(), raw_args),
         // 원본 v1.8.2~v1.8.5 추가 슬래시 명령 3종 (/rename · /storage · /addons).
         "status" => {
@@ -12819,7 +14169,7 @@ async fn run_workflow_with_settings(
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| crate::session::default_session_file(&Some(cwd.to_path_buf())));
             match crate::session::start_new_conversation(&sf) {
-                Ok(id) => json!({ "ok": true, "kind": "text", "conversationId": id, "text": crate::i18n::tr("새 대화를 시작했습니다. 이전 대화는 목록(`sessions list`)에 남아 있습니다.", "Started a new chat. The previous chat stays in the list (`sessions list`).") }),
+                Ok(id) => json!({ "ok": true, "kind": "text", "conversationId": id, "text": crate::i18n::tr("새 대화를 시작했습니다. 이전 대화는 대화 목록에 남아 있습니다.", "Started a new chat. The previous chat stays in the chat list.") }),
                 Err(e) => json!({ "ok": false, "kind": "error", "message": crate::i18n::tr(&format!("새 대화를 시작하지 못했습니다: {e}"), &format!("Could not start a new chat: {e}")) }),
             }
         }
@@ -12855,11 +14205,7 @@ async fn run_workflow_with_settings(
             }
         }
         "storage" => slash_storage_report(cwd, raw_args),
-        "addons" | "plugin" => crate::claude_compat::slash_plugin_scoped(
-            cwd,
-            raw_args,
-            crate::claude_compat::auto_load_global_claude_plugins(&settings.raw),
-        ),
+        "addons" | "plugin" => crate::claude_compat::slash_plugin_with_settings(cwd, raw_args, &settings.raw),
         "agent-manager" => crate::agent_manager::slash_agent_manager(cwd, raw_args),
         "ponytail" => {
             // Ponytail 모드 — 최소 코드(자율 실행은 plan 기반).
@@ -13180,6 +14526,408 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn turn(history: &[Value], question: &str, answer: &str) -> Vec<Value> {
+        let mut out = history.to_vec();
+        out.push(json!({ "role": "user", "content": question }));
+        out.push(json!({ "role": "assistant", "content": answer }));
+        out
+    }
+
+    fn contents(conversation: &Value) -> Vec<String> {
+        conversation["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_str().map(str::to_string)).collect()
+    }
+
+    /// 49차 BUG-030: 나중에 끝난 실행은 앞 대화까지 담아 따로 저장하고, 현재 대화는 바꾸지 않는다.
+    #[tokio::test]
+    async fn a_run_that_finishes_second_keeps_the_earlier_chat_current() {
+        let dir = std::env::temp_dir().join(format!("connect-second-run-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let base = turn(&[], "first", "first answer");
+        let mut cursor = 0;
+        save_history_delta(&file, "run-0", &base, &mut cursor, None).await.unwrap();
+        let (a, mut cursor_a) = (turn(&base, "A question", "A answer"), 2);
+        let (mut b, mut cursor_b) = (turn(&base, "B question", "B answer"), 2);
+        save_history_delta(&file, "run-a", &a, &mut cursor_a, None).await.unwrap();
+        save_history_delta(&file, "run-b", &b, &mut cursor_b, None).await.unwrap();
+        // 따로 저장한 실행의 다음 저장도 그 대화로 간다.
+        b = turn(&b, "B again", "B again answer");
+        save_history_delta(&file, "run-b", &b, &mut cursor_b, None).await.unwrap();
+
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let current = &v["conversations"][crate::session::active_index(&v).unwrap()];
+        assert_eq!(contents(current), ["first", "first answer", "A question", "A answer"], "{v}");
+        let other = &v["conversations"][1];
+        assert_eq!(v["conversations"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(contents(other), ["first", "first answer", "B question", "B answer", "B again", "B again answer"], "{v}");
+        assert!(other["title"].as_str().is_some_and(|t| t.contains("first")), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-030: 압축 저장이 그 사이 다른 실행이 덧붙인 턴을 지우지 않는다.
+    #[tokio::test]
+    async fn compaction_does_not_drop_a_turn_another_run_added() {
+        let dir = std::env::temp_dir().join(format!("connect-compact-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let base = turn(&[], "first", "first answer");
+        let mut cursor = 0;
+        save_history_delta(&file, "run-0", &base, &mut cursor, None).await.unwrap();
+        let mut other_cursor = 2;
+        save_history_delta(&file, "run-a", &turn(&base, "A question", "A answer"), &mut other_cursor, None).await.unwrap();
+        let summary = turn(&[], "summary of the chat", "ok");
+        let mut cursor_b = 2;
+        replace_session_history(&file, "run-b", &summary, &mut cursor_b, None).await.unwrap();
+
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let current = &v["conversations"][crate::session::active_index(&v).unwrap()];
+        assert_eq!(contents(current), ["first", "first answer", "A question", "A answer"], "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-083: 잠깐 잠긴 대화 파일은 기다렸다 저장하고, 끝내 안 풀리면 파일을 그대로 둔다.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_locked_chat_file_is_waited_for_and_never_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("connect-locked-save-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let base = turn(&[], "first", "first answer");
+        let mut cursor = 0;
+        save_history_delta(&file, "run-0", &base, &mut cursor, None).await.unwrap();
+        let lock = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+
+        let held = lock();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            drop(held);
+        });
+        let second = turn(&base, "second", "second answer");
+        save_history_delta(&file, "run-0", &second, &mut cursor, None).await.expect("saved once the file is free");
+        release.join().unwrap();
+        assert_eq!(cursor, 4);
+
+        let before = std::fs::read(&file).unwrap();
+        let held = lock();
+        let third = turn(&second, "third", "third answer");
+        let err = save_history_delta(&file, "run-0", &third, &mut cursor, None).await.expect_err("still locked");
+        assert!(err.to_string().contains("session.json"), "{err}");
+        assert_eq!(cursor, 4, "not stored, so it is offered again");
+        drop(held);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn save_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("connect-save-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 현재 대화에 "first" 한 차례가 든 파일과 그 저장 위치.
+    async fn saved_chat(tag: &str) -> (std::path::PathBuf, Vec<Value>, usize) {
+        let file = save_dir(tag).join("session.json");
+        let base = turn(&[], "first", "first answer");
+        let mut cursor = 0;
+        save_history_delta(&file, "run-0", &base, &mut cursor, None).await.unwrap();
+        (file, base, cursor)
+    }
+
+    fn stored(file: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+    }
+
+    #[cfg(windows)]
+    fn hold(file: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(file).unwrap()
+    }
+
+    fn after<T: Send + 'static>(millis: u64, job: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(millis));
+            job()
+        })
+    }
+
+    /// 49차 BUG-030: 잠긴 파일을 기다리는 동안 잠금을 쥐고 있지 않는다 — 쥐고 기다리면 다른 실행이 잠금 없이 덮어쓴다.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_session_lock_is_not_held_while_waiting_for_the_file() {
+        let (file, base, mut cursor) = saved_chat("lock-wait").await;
+        let held = hold(&file);
+        let lock = file.with_extension("json.lock");
+        // 파일을 잡은 채 잠금 파일을 들여다본다 — 시험의 대기 한도(3초)보다 훨씬 짧게.
+        let watcher = after(300, move || {
+            let (started, mut looks, mut free) = (std::time::Instant::now(), 0, 0);
+            while started.elapsed() < std::time::Duration::from_millis(900) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                looks += 1;
+                free += usize::from(!lock.exists());
+            }
+            drop(held);
+            (free, looks)
+        });
+        let second = turn(&base, "second", "second answer");
+        save_history_delta(&file, "run-0", &second, &mut cursor, None).await.expect("saved once the file is free");
+        let (free, looks) = watcher.join().unwrap();
+        assert!(free * 2 > looks, "the lock was free in only {free} of {looks} looks");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// 압축본을 저장하지 못한 채 엔진이 끝나면 새로 더한 글만 따로 적는다 — 이미 저장된 차례를 두 번 적지 않는다.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_new_messages_are_kept_aside_after_a_compaction_that_could_not_be_saved() {
+        let (file, base, mut cursor) = saved_chat("kept-after-compact").await;
+        let control = file.with_file_name("control.json");
+        let held = hold(&file);
+        let summary = [vec![json!({ "role": "user", "content": "[Compacted] summary" })], base.clone()].concat();
+        compact_session_history(&file, "run-0", &summary, &mut cursor, None).await.expect_err("held");
+        // `/compact` 만 하고 끝난 차례 — 더한 글이 없다.
+        let mut end = TurnEnd { control_file: &control, kept: None };
+        save_turn(&file, "run-0", &summary, &mut cursor, None, Some(&mut end)).await.expect_err("still held");
+        assert!(end.kept.is_none(), "\"first\" is already in the file");
+        let second = turn(&summary, "second", "second answer");
+        let mut end = TurnEnd { control_file: &control, kept: None };
+        save_turn(&file, "run-0", &second, &mut cursor, None, Some(&mut end)).await.expect_err("still held");
+        assert!(matches!(end.kept, Some(Ok(_))), "{:?}", end.kept);
+        drop(held);
+        // 다음 시작이 하는 일: 따로 적어 둔 글을 파일에 있던 대화 뒤에 넣는다.
+        assert!(crate::session::flush_unsaved_turn(&file));
+        assert_eq!(contents(&stored(&file)["conversations"][0]), ["first", "first answer", "second", "second answer"]);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// 한 번 끝까지 기다린 파일은 풀릴 때까지 단계마다 다시 오래 기다리지 않고, 풀리면 빠짐없이 저장한다.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_stays_held_does_not_stop_every_step() {
+        let (file, base, mut cursor) = saved_chat("held-steps").await;
+        let held = hold(&file);
+        let mut history = turn(&base, "second", "step 0");
+        save_history_delta(&file, "run-0", &history, &mut cursor, None).await.expect_err("held");
+        let started = std::time::Instant::now();
+        for step in 1..=3 {
+            history.push(json!({ "role": "assistant", "content": format!("step {step}") }));
+            save_history_delta(&file, "run-0", &history, &mut cursor, None).await.expect_err("still held");
+        }
+        let took = started.elapsed();
+        assert!(took < crate::session::LOCKED_WAIT * 2, "three steps waited {took:?}");
+        drop(held);
+        save_history_delta(&file, "run-0", &history, &mut cursor, None).await.expect("free again");
+        assert_eq!(contents(&stored(&file)["conversations"][0]), ["first", "first answer", "second", "step 0", "step 1", "step 2", "step 3"]);
+        assert!(!save_debt(&file).held);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// 49차 BUG-030: 다른 저장이 잠금을 쥐고 있으면 끝내 쓰지 않는다.
+    #[tokio::test]
+    async fn nothing_is_written_while_another_save_holds_the_lock() {
+        let (file, base, mut cursor) = saved_chat("no-lock").await;
+        let before = std::fs::read(&file).unwrap();
+        std::fs::write(file.with_extension("json.lock"), format!("{} other", std::process::id())).unwrap();
+        let second = turn(&base, "second", "second answer");
+        save_history_delta(&file, "run-0", &second, &mut cursor, None).await.expect_err("another save holds the lock");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(cursor, 2);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// 49차 BUG-030: 잠긴 파일을 함께 기다리던 두 저장이 서로를 지우지 않는다.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_savers_waiting_for_a_held_file_lose_nothing() {
+        for round in 0..3 {
+            let (file, base, _) = saved_chat("two-savers").await;
+            let held = hold(&file);
+            let release = after(700, move || drop(held));
+            let (a, mut cursor_a) = (turn(&base, "A question", "A answer"), 2);
+            let (b, mut cursor_b) = (turn(&base, "B question", "B answer"), 2);
+            let (one, two) = tokio::join!(
+                save_history_delta(&file, "run-a", &a, &mut cursor_a, None),
+                save_history_delta(&file, "run-b", &b, &mut cursor_b, None),
+            );
+            one.unwrap();
+            two.unwrap();
+            release.join().unwrap();
+            let v = stored(&file);
+            let all: Vec<String> = v["conversations"].as_array().unwrap().iter().flat_map(contents).collect();
+            for wanted in ["A question", "A answer", "B question", "B answer"] {
+                assert!(all.iter().any(|t| t == wanted), "round {round}: {wanted} is gone: {v}");
+            }
+            let _ = std::fs::remove_dir_all(file.parent().unwrap());
+        }
+    }
+
+    /// 창·IDE 는 따로 저장한 대화가 현재 대화가 된다 — 엔진이 새로 떠도 다음 지시가 같은 대화로 간다.
+    #[tokio::test]
+    async fn a_window_that_saved_second_keeps_its_own_chat_current() {
+        let (file, base, _) = saved_chat("window-fork").await;
+        let mut cursor_a = 2;
+        save_history_delta(&file, "run-a", &turn(&base, "A question", "A answer"), &mut cursor_a, None).await.unwrap();
+        set_window_session(&file, true);
+        let (b, mut cursor_b) = (turn(&base, "follow-q", "follow answer"), 2);
+        save_history_delta(&file, "run-b", &b, &mut cursor_b, None).await.unwrap();
+        set_window_session(&file, false);
+        // 새로 뜬 엔진이 읽는 대화.
+        let loaded: Vec<String> = load_history(&file).iter().filter_map(|m| m["content"].as_str().map(str::to_string)).collect();
+        assert_eq!(loaded, ["first", "first answer", "follow-q", "follow answer"]);
+        // 먼저 저장한 창은 이 바뀜을 따라가지 않고, 사용자가 대화를 고르면 따라간다.
+        assert!(crate::session::moved_by_fork(&file, "run-0"));
+        assert!(crate::session::activate_conversation(&file, "run-b").unwrap());
+        assert!(!crate::session::moved_by_fork(&file, "run-0"));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// 막히자마자 답을 따로 적고, 저장한 뒤 흔적을 지우기 전에 끊겨도 두 번 들어가지 않는다.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_waiting_to_be_saved_is_kept_aside_and_added_once() {
+        let (file, base, mut cursor) = saved_chat("kept").await;
+        let held = hold(&file);
+        let own = file.with_file_name(format!("session.json.inflight-{}.json", std::process::id()));
+        let trace = own.clone();
+        let watcher = after(700, move || {
+            let copy = std::fs::read_to_string(trace);
+            drop(held);
+            copy
+        });
+        let control = file.with_file_name("control.json");
+        let mut end = TurnEnd { control_file: &control, kept: None };
+        save_turn(&file, "run-0", &turn(&base, "second", "second answer"), &mut cursor, None, Some(&mut end)).await.unwrap();
+        let copy = watcher.join().unwrap().expect("kept aside while still waiting");
+        assert!(!own.exists());
+        std::fs::write(file.with_file_name("session.json.inflight-999999999.json"), copy).unwrap();
+        crate::session::recover_interrupted_turns(&file);
+        assert_eq!(contents(&stored(&file)["conversations"][0]), ["first", "first answer", "second", "second answer"]);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_request_ends_the_wait_for_the_file() {
+        let (file, base, mut cursor) = saved_chat("shutdown").await;
+        let held = hold(&file);
+        let control = file.with_file_name("control.json");
+        std::fs::write(&control, r#"{"shutdown":true}"#).unwrap();
+        let mut end = TurnEnd { control_file: &control, kept: None };
+        let started = std::time::Instant::now();
+        save_turn(&file, "run-0", &turn(&base, "second", "second answer"), &mut cursor, None, Some(&mut end)).await.expect_err("still held");
+        assert!(started.elapsed() < std::time::Duration::from_millis(1500), "{:?}", started.elapsed());
+        assert!(matches!(end.kept, Some(Ok(_))), "the answer is kept for the next start");
+        drop(held);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// 압축 저장이 실패해도 그 뒤의 답이 말없이 버려지지 않는다.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_compacted_chat_that_could_not_be_saved_is_written_whole_next_time() {
+        let (file, base, mut cursor) = saved_chat("compact-fail").await;
+        let base = turn(&base, "second", "second answer");
+        save_history_delta(&file, "run-0", &base, &mut cursor, None).await.unwrap();
+        let held = hold(&file);
+        let compacted = turn(&[], "summary of the chat", "ok");
+        compact_session_history(&file, "run-0", &compacted, &mut cursor, None).await.expect_err("held");
+        drop(held);
+        let next = turn(&compacted, "third", "third answer");
+        save_history_delta(&file, "run-0", &next, &mut cursor, None).await.unwrap();
+        assert_eq!(cursor, 4);
+        let conv = &stored(&file)["conversations"][0];
+        assert_eq!(contents(conv), ["summary of the chat", "ok", "third", "third answer"]);
+        let shown: Vec<String> = crate::session::transcript_of(conv).iter().filter_map(|m| m["content"].as_str().map(str::to_string)).collect();
+        assert_eq!(shown, ["first", "first answer", "second", "second answer", "third", "third answer"]);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_run_that_started_without_the_history_appends_to_the_current_chat() {
+        let (file, _, _) = saved_chat("unread").await;
+        crate::session::bind_chat(&file, None);
+        set_save_debt(&file, |d| d.unread = true);
+        let mut cursor = 0;
+        save_history_delta(&file, "run-b", &turn(&[], "new question", "new answer"), &mut cursor, None).await.unwrap();
+        set_save_debt(&file, |d| *d = SaveDebt::default());
+        let v = stored(&file);
+        assert_eq!(v["conversations"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(contents(&v["conversations"][0]), ["first", "first answer", "new question", "new answer"]);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// 49차 BUG-030: 실행 중에 다른 프로세스가 새 대화를 만들어도 이번 턴은 읽었던 대화에 남는다.
+    #[tokio::test]
+    async fn a_chat_started_elsewhere_during_a_run_does_not_take_its_turn() {
+        let (file, base, mut cursor) = saved_chat("new-elsewhere").await;
+        let new = crate::session::start_new_conversation(&file).unwrap();
+        save_history_delta(&file, "run-0", &turn(&base, "second", "second answer"), &mut cursor, None).await.unwrap();
+        let v = stored(&file);
+        assert_eq!(contents(&v["conversations"][0]), ["first", "first answer", "second", "second answer"], "{v}");
+        assert_eq!(v["active"], json!(new));
+        assert_eq!(v["conversations"][1]["messages"], json!([]));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_read_only_chat_file_fails_at_once_with_the_reason() {
+        let (file, base, mut cursor) = saved_chat("read-only").await;
+        let set = |readonly: bool| {
+            let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(readonly);
+            std::fs::set_permissions(&file, permissions).unwrap();
+        };
+        set(true);
+        let started = std::time::Instant::now();
+        let err = save_history_delta(&file, "run-0", &turn(&base, "second", "second answer"), &mut cursor, None).await.expect_err("read only");
+        let took = started.elapsed();
+        set(false);
+        assert!(took < std::time::Duration::from_millis(1500), "{took:?}");
+        let text = err.to_string();
+        assert!(text.contains("읽기 전용") || text.contains("read-only"), "{text}");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// 49차 재검증: 따로 저장한 대화의 제목은 서로 겹치지 않고, 빈 대화에서 시작한 실행은 제 지시를 제목으로 쓴다.
+    #[test]
+    fn chats_saved_apart_get_their_own_titles() {
+        let user = |text: &str| json!({ "role": "user", "content": text });
+        let shared = [user("shared question"), json!({ "role": "assistant", "content": "answer" })];
+        let mut store = json!({ "active": "a", "conversations": [{ "id": "a", "messages": [&shared[0], &shared[1], user("from A")] }] });
+        let file = Path::new("no-such-window/session.json");
+        let mut titles = Vec::new();
+        for run in ["b", "c", "d"] {
+            let body = [&shared[..], &[user(run)]].concat();
+            let saved = fork_conversation(&mut store, file, run, &body, None, Some(0), None, false);
+            titles.push(saved.fork.unwrap().title);
+        }
+        assert!(titles.iter().all(|t| t.starts_with("shared question (")), "{titles:?}");
+        assert_eq!(titles.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{titles:?}");
+        let saved = fork_conversation(&mut store, file, "e", &[user("my own question")], None, Some(0), None, true);
+        let fork = saved.fork.unwrap();
+        assert_eq!((fork.title.as_str(), fork.other.as_str()), ("my own question", "shared question"));
+        assert_eq!(store["active"], "a");
+    }
+
+    /// 압축한 대화에서 갈라진 대화도 압축 전 기록을 갖는다.
+    #[tokio::test]
+    async fn a_chat_forked_from_a_compacted_one_keeps_the_earlier_record() {
+        let (file, _, mut cursor) = saved_chat("fork-archive").await;
+        let compacted = turn(&[], "summary of the chat", "ok");
+        compact_session_history(&file, "run-0", &compacted, &mut cursor, None).await.unwrap();
+        let mut cursor_a = 2;
+        save_history_delta(&file, "run-a", &turn(&compacted, "A question", "A answer"), &mut cursor_a, None).await.unwrap();
+        let mut cursor_b = 2;
+        save_history_delta(&file, "run-b", &turn(&compacted, "B question", "B answer"), &mut cursor_b, None).await.unwrap();
+        let v = stored(&file);
+        let fork = &v["conversations"][1];
+        let shown: Vec<String> = crate::session::transcript_of(fork).iter().filter_map(|m| m["content"].as_str().map(str::to_string)).collect();
+        assert_eq!(shown, ["first", "first answer", "B question", "B answer"], "{v}");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
     /// QA21-추가조사(2026-12-05, plan/05 §1.4/§3.4) — `saved_cursor` 이후로 새 메시지가
     /// 없으면 세션 파일을 전혀 건드리지 않아야 한다(디스크 읽기/쓰기 둘 다 생략).
     #[tokio::test]
@@ -13203,6 +14951,36 @@ pub(crate) mod tests {
             "추가된 메시지가 없는데 파일이 다시 쓰였다(불필요한 전체 재작성)"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 돌고 있는 동안 사용자가 그 대화를 지우면 답은 새 대화에 남는다 — 지금 열린 대화에 섞이거나 그것을 덮지 않는다.
+    #[tokio::test]
+    async fn an_answer_for_a_deleted_chat_is_not_written_into_the_open_one() {
+        for whole in [false, true] {
+            let dir = std::env::temp_dir().join(format!("connect-deleted-chat-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("session.json");
+            let chat = |id: &str| json!({ "id": id, "messages": [{ "role": "user", "content": id }, { "role": "assistant", "content": "ok" }] });
+            std::fs::write(&file, json!({ "active": "a", "conversations": [chat("a"), chat("b")] }).to_string()).unwrap();
+            crate::session::bind_active_chat(&file);
+            let mut history = load_history(&file);
+            let mut cursor = history.len();
+            assert!(crate::session::delete_conversation(&file, "a").unwrap());
+            history.push(json!({ "role": "user", "content": "still running" }));
+            history.push(json!({ "role": "assistant", "content": "done" }));
+            if whole {
+                write_whole_history(&file, "run-x", &history, &mut cursor, None, true, None).await.unwrap();
+            } else {
+                save_history_delta(&file, "run-x", &history, &mut cursor, None).await.unwrap();
+            }
+            let store = crate::session::read_store(&file);
+            let list = store["conversations"].as_array().unwrap();
+            assert_eq!((list.len(), &list[0], &store["active"]), (2, &chat("b"), &json!("b")), "whole={whole}");
+            assert_eq!(list[1]["id"], "run-x");
+            assert_eq!(list[1]["messages"].as_array().unwrap().last().unwrap()["content"], "done");
+            crate::session::bind_chat(&file, None);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// qwen-code 비교조사 후속(2026-12-05, plan/05 §3.4 점 3) — 프로세스 내 세션 캐시이 mtime이
@@ -13740,6 +15518,56 @@ pub(crate) mod tests {
         );
 
         assert!(!crate::trust::TrustStore::store_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-109: `--yes` 로도 막히는 것은 그 까닭을 말한다 — "--yes 가 필요하다"고 하지 않는다.
+    #[tokio::test]
+    async fn a_refusal_with_yes_names_the_real_reason() {
+        use crate::config::{PermissionMode, RunMode};
+        let dir = std::env::temp_dir().join(format!("connect-yes49-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let control_file = dir.join("control.json");
+        let mut settings = Settings::default();
+        settings.mode = RunMode::Run;
+        settings.permission_mode = PermissionMode::WorkspaceWrite;
+        let mut renderer = WebviewRenderer::new(&settings, &None);
+        let mut trust = crate::trust::TrustStore::load(&dir);
+        let mut allow_for_run = false;
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        for (tool, permission, input, tag) in [
+            ("bash", "execute", json!({ "command": "rm -rf build" }), "critical"),
+            ("write_file", "write", json!({ "path": ".env", "content": "A=1" }), "sensitive"),
+        ] {
+            // `--yes` 를 주지 않았을 때도, `--yes` 로 안 되는 것에는 `--yes` 를 권하지 않는다.
+            for yes in [true, false] {
+            let tc = ToolCall { id: "tc-1".into(), name: tool.into(), input: json!({}) };
+            let decision = check_permission(
+                &mut renderer, &control_file, &settings, &tc, &input, &mut trust, &mut allow_for_run, &dir,
+                false, yes, false, &Some(permission.to_string()), false, &mut queue, &cancel_tx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(decision, PermissionDecision::PolicyDenied(tag), "{tool} yes={yes}");
+            let (for_model, for_user) = policy_denied_text(tag);
+            assert!(for_model.contains("--yes does not approve"), "{for_model}");
+            assert!(!for_model.contains("only with --yes") && !for_user.contains("--yes 를 쓰"), "{for_model} / {for_user}");
+            assert!(for_user.contains("--yes"), "{for_user}");
+            }
+        }
+        // 49차 BUG-014: 분류가 read 인 web_search 도 막은 까닭은 확인 스위치다 — "작업 폴더 밖 읽기"가 아니다.
+        settings.raw["run"] = json!({ "confirmCritical": true });
+        for (tool, permission) in [("web_search", "read"), ("web_fetch", "network")] {
+            let tc = ToolCall { id: "tc-2".into(), name: tool.into(), input: json!({}) };
+            let decision = check_permission(
+                &mut renderer, &control_file, &settings, &tc, &json!({ "query": "x" }), &mut trust, &mut allow_for_run, &dir,
+                false, false, false, &Some(permission.to_string()), false, &mut queue, &cancel_tx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(decision, PermissionDecision::PolicyDenied("confirmSend"), "{tool}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14526,9 +16354,13 @@ pub(crate) mod tests {
                     let steps = q.lock().await.pop_front().unwrap_or_else(|| {
                         vec![PacedStep::Send(sse_text_turn("fallback", "stop"))]
                     });
-                    let _ = sock
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
-                        .await;
+                    // JSON 본문을 보내는 대본은 비스트리밍 답이다(끊긴 스트림의 다시 요청).
+                    let kind = match steps.first() {
+                        Some(PacedStep::Send(s)) if s.starts_with('{') => "application/json",
+                        _ => "text/event-stream",
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nConnection: close\r\n\r\n");
+                    let _ = sock.write_all(head.as_bytes()).await;
                     for step in steps {
                         match step {
                             PacedStep::Send(s) => {
@@ -14548,6 +16380,609 @@ pub(crate) mod tests {
     }
 
     /// OpenAI 스트림 조각 — `index` 번째 도구 호출(인자 통째로).
+    fn request_tool_names(req: &Value) -> Vec<String> {
+        req["tools"]
+            .as_array()
+            .map(|tools| {
+                tools.iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_string)).collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn loop_test_dir(tag: &str) -> std::path::PathBuf {
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 49차 BUG-025: PLAN 은 허용되는 도구만 모델에 주고, 그래도 부른 쓰기는 모드를 바꾸라고 답한다.
+    #[tokio::test]
+    async fn plan_mode_offers_only_reading_tools_and_a_blocked_write_says_how_to_switch() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = loop_test_dir("plan-tools");
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("w1", "write_file", json!({ "path": "out.txt", "content": "x" })),
+            sse_text_turn("switch the mode", "stop"),
+        ])
+        .await;
+        let args = make_test_args(&dir, "make out.txt", &base_url, json!({ "mode": "plan" }));
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        let names = request_tool_names(&captured[0]);
+        for offered in ["read_file", "todo_write", "ask_user_question"] {
+            assert!(names.iter().any(|n| n == offered), "{offered} missing: {names:?}");
+        }
+        for hidden in ["write_file", "edit_file", "patch_file", "bash", "delegate_task", "apply_agent_merge"] {
+            assert!(!names.iter().any(|n| n == hidden), "{hidden} offered in PLAN: {names:?}");
+        }
+        let system = captured[0]["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(system.contains("PLAN mode only reads"), "{system}");
+        assert!(!system.contains("Do not stop with a partial progress update or plan"), "{system}");
+        let result = tool_message_content(&captured[1], "w1");
+        assert!(result.contains("switch the mode to EDIT or RUN"), "{result}");
+        assert!(!dir.join("out.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-025: 파일을 바꾸는 워크플로는 PLAN 에서 시작하지 않는다.
+    #[tokio::test]
+    async fn plan_mode_does_not_start_a_workflow_that_changes_files() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = loop_test_dir("plan-workflow");
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![]).await;
+        let args = make_test_args(&dir, "/multi-edit rename everything", &base_url, json!({ "mode": "plan" }));
+        run_command(&args).await.unwrap();
+        assert!(reqs.lock().await.is_empty(), "no model request");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-026: MULTI-EDIT 는 나눈 일을 하위 에이전트에게 맡기고, 합친 변경은 /undo 로 되돌린다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_edit_mode_hands_the_parts_to_sub_agents_and_undo_restores_them() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let _delegate_guard = crate::tools::tests::DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::tools::set_delegate_runner(None);
+        let dir = loop_test_dir("multi-edit");
+        // 설정 · 세션 파일은 작업 폴더 밖에 둔다 — 커밋되지 않은 파일이 있으면 병합이 거절된다.
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let git = |args: &[&str]| {
+            let mut cmd = crate::safe_git::SafeGit::new(&ws).command();
+            cmd.args(crate::multiedit::commit_config_args(&ws)).args(args);
+            cmd.output().expect("git").status.success()
+        };
+        if !git(&["init", "-q"]) {
+            return; // git 이 없는 환경.
+        }
+        std::fs::write(ws.join("a.txt"), "a-old\n").unwrap();
+        std::fs::write(ws.join("b.txt"), "b-old\n").unwrap();
+        // 시험 프로세스는 실행 로그를 <작업 폴더>/LOG 에 둔다(exec_log).
+        std::fs::write(ws.join(".gitignore"), "LOG/\n").unwrap();
+        assert!(git(&["add", "-A"]) && git(&["commit", "-qm", "init"]));
+        let delegate = |index: usize, id: &str, file: &str| {
+            sse_tool_call_chunk(
+                index,
+                id,
+                "delegate_task",
+                json!({ "title": file, "prompt": format!("edit {file}"), "write_scope": [file] }),
+            )
+        };
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            format!("{}{}{}", delegate(0, "d1", "a.txt"), delegate(1, "d2", "b.txt"), sse_tool_calls_end()),
+            sse_tool_turn("r1", "read_file", json!({ "path": "a.txt" })),
+            sse_tool_turn("s1", "write_file", json!({ "path": "a.txt", "content": "a-new\n" })),
+            sse_text_turn("a done", "stop"),
+            sse_tool_turn("r2", "read_file", json!({ "path": "b.txt" })),
+            sse_tool_turn("s2", "write_file", json!({ "path": "b.txt", "content": "b-new\n" })),
+            sse_text_turn("b done", "stop"),
+            sse_tool_turn("m1", "apply_agent_merge", json!({ "all": true })),
+            sse_text_turn("merged", "stop"),
+        ])
+        .await;
+        let config = json!({ "mode": "multi-edit", "multiEdit": { "maxAgents": 1 } });
+        let mut args = make_test_args(&dir, "change both files", &base_url, config.clone());
+        args.cwd = Some(ws.clone());
+        run_command(&args).await.unwrap();
+        {
+            let captured = reqs.lock().await;
+            let names = request_tool_names(&captured[0]);
+            for needed in ["delegate_task", "apply_agent_merge"] {
+                assert!(names.iter().any(|n| n == needed), "{needed} missing: {names:?}");
+            }
+            let system = captured[0]["messages"][0]["content"].as_str().unwrap_or("");
+            assert!(system.contains("MULTI-EDIT mode"), "{system}");
+            let merged = tool_message_content(captured.last().unwrap(), "m1");
+            let read = |name: &str| std::fs::read_to_string(ws.join(name)).unwrap().trim().to_string();
+            assert_eq!((read("a.txt"), read("b.txt")), ("a-new".into(), "b-new".into()), "{merged}");
+        }
+        let mut undo = make_test_args(&dir, "/undo", &base_url, config);
+        undo.cwd = Some(ws.clone());
+        run_command(&undo).await.unwrap();
+        let read = |name: &str| std::fs::read_to_string(ws.join(name)).unwrap().trim().to_string();
+        assert_eq!((read("a.txt"), read("b.txt")), ("a-old".into(), "b-old".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MULTI-EDIT 시험용 — `a.txt` · `b.txt` 를 커밋한 저장소. `below` 가 비어 있지 않으면 작업 폴더는 그 하위 폴더다.
+    fn delegation_repo(tag: &str, below: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        let dir = loop_test_dir(tag);
+        // 설정 · 세션 파일은 저장소 밖에 둔다.
+        let repo = dir.join("repo");
+        let ws = repo.join(below);
+        std::fs::create_dir_all(&ws).unwrap();
+        let git = |args: &[&str]| {
+            let mut cmd = crate::safe_git::SafeGit::new(&repo).command();
+            cmd.args(crate::multiedit::commit_config_args(&repo)).args(args);
+            cmd.output().expect("git").status.success()
+        };
+        if !git(&["init", "-q"]) {
+            return None;
+        }
+        std::fs::write(ws.join("a.txt"), "a-old\n").unwrap();
+        std::fs::write(ws.join("b.txt"), "b-old\n").unwrap();
+        // 시험 프로세스는 실행 로그를 <작업 폴더>/LOG 에 둔다(exec_log).
+        std::fs::write(repo.join(".gitignore"), "LOG/\n").unwrap();
+        assert!(git(&["add", "-A"]) && git(&["commit", "-qm", "init"]));
+        Some((dir, ws))
+    }
+
+    fn delegate_chunk(index: usize, id: &str, file: &str) -> String {
+        let input = json!({ "title": file, "prompt": format!("edit {file}"), "write_scope": [file] });
+        sse_tool_call_chunk(index, id, "delegate_task", input)
+    }
+
+    /// 하위 에이전트 한 번의 응답 — 읽고, 쓰고, 끝낸다.
+    fn sub_agent_edit(file: &str, content: &str) -> [String; 3] {
+        [
+            sse_tool_turn(&format!("r-{file}"), "read_file", json!({ "path": file })),
+            sse_tool_turn(&format!("w-{file}"), "write_file", json!({ "path": file, "content": content })),
+            sse_text_turn("done", "stop"),
+        ]
+    }
+
+    fn text_chunk(text: &str) -> String {
+        format!("data: {}\n\n", json!({ "id": "1", "choices": [{ "index": 0, "delta": { "content": text } }] }))
+    }
+
+    /// `run_command` 가 화면에 낸 메시지를 모으기 시작한다. 시험 스레드에서 부른다.
+    fn capture_run_events() {
+        *crate::webview::RUN_EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::thread::current().id(), Vec::new()));
+    }
+
+    fn run_events() -> Vec<Value> {
+        let events = crate::webview::RUN_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        events.as_ref().map(|(_, all)| all.clone()).unwrap_or_default()
+    }
+
+    /// (시작 카드 수, 끝 카드 수)
+    fn card_counts(events: &[Value], id: &str) -> (usize, usize) {
+        let count = |kind: &str| events.iter().filter(|e| e["type"] == kind && e["toolUse"]["id"] == id).count();
+        (count("toolStart"), count("toolEnd"))
+    }
+
+    fn assistant_texts(dir: &std::path::Path) -> Vec<String> {
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("session.json")).unwrap()).unwrap();
+        saved["conversations"][0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .filter_map(|m| m["content"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// 49차 BUG-026: 메인이 같은 턴에 다른 파일을 고쳐도 위임한 결과는 합쳐진다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn merging_still_works_after_the_main_model_wrote_another_file_in_the_same_turn() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let _delegate_guard = crate::tools::tests::DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::tools::set_delegate_runner(None);
+        let Some((dir, ws)) = delegation_repo("merge-dirty", "") else { return };
+        let own = sse_tool_call_chunk(2, "w0", "write_file", json!({ "path": "c.txt", "content": "small\n" }));
+        let mut script =
+            vec![format!("{}{}{own}{}", delegate_chunk(0, "d1", "a.txt"), delegate_chunk(1, "d2", "b.txt"), sse_tool_calls_end())];
+        script.extend(sub_agent_edit("a.txt", "a-new\n"));
+        script.extend(sub_agent_edit("b.txt", "b-new\n"));
+        script.push(sse_tool_turn("m1", "apply_agent_merge", json!({ "all": true })));
+        script.push(sse_text_turn("merged", "stop"));
+        let (base_url, reqs) = spawn_scripted_sse_server(script).await;
+        let mut args = make_test_args(&dir, "change the files", &base_url, json!({ "mode": "multi-edit", "multiEdit": { "maxAgents": 1 } }));
+        args.cwd = Some(ws.clone());
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        let system = captured[0]["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(system.contains("Do not change any file yourself before the merge"), "{system}");
+        assert!(system.contains("with the taskIds you got back"), "{system}");
+        let merged = tool_message_content(captured.last().unwrap(), "m1");
+        let read = |name: &str| std::fs::read_to_string(ws.join(name)).unwrap().trim().to_string();
+        assert_eq!((read("a.txt"), read("b.txt"), read("c.txt")), ("a-new".into(), "b-new".into(), "small".into()), "{merged}");
+        drop(captured);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-026: 작업 폴더가 저장소 아래쪽이면 하위 에이전트의 파일도 그 폴더에 생긴다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sub_agent_of_a_workspace_below_the_repository_root_writes_inside_it() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let _delegate_guard = crate::tools::tests::DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::tools::set_delegate_runner(None);
+        let Some((dir, ws)) = delegation_repo("merge-below", "app") else { return };
+        let mut script = vec![format!("{}{}", delegate_chunk(0, "d1", "a.txt"), sse_tool_calls_end())];
+        script.extend(sub_agent_edit("a.txt", "a-new\n"));
+        script.push(sse_tool_turn("m1", "apply_agent_merge", json!({ "all": true })));
+        script.push(sse_text_turn("merged", "stop"));
+        let (base_url, reqs) = spawn_scripted_sse_server(script).await;
+        let mut args = make_test_args(&dir, "change a", &base_url, json!({ "mode": "multi-edit" }));
+        args.cwd = Some(ws.clone());
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        let merged = tool_message_content(captured.last().unwrap(), "m1");
+        assert!(merged.contains("Changed files: a.txt") || merged.contains("\"changed_files\":[\"a.txt\"]"), "{merged}");
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap().trim(), "a-new", "{merged}");
+        assert!(!ws.parent().unwrap().join("a.txt").exists(), "written outside the workspace");
+        drop(captured);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-026: 함께 돌던 위임을 중지하면 두 카드가 모두 닫힌다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stopping_two_running_sub_agents_closes_both_cards() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let _delegate_guard = crate::tools::tests::DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::tools::set_delegate_runner(None);
+        let Some((dir, ws)) = delegation_repo("stop-two", "") else { return };
+        let slow = || vec![PacedStep::Sleep(30_000), PacedStep::Send(sse_text_turn("late", "stop"))];
+        let both = format!("{}{}{}", delegate_chunk(0, "d1", "a.txt"), delegate_chunk(1, "d2", "b.txt"), sse_tool_calls_end());
+        let (base_url, reqs) = spawn_paced_sse_server(vec![vec![PacedStep::Send(both)], slow(), slow()]).await;
+        let mut args = make_test_args(&dir, "change both", &base_url, json!({ "mode": "multi-edit" }));
+        args.cwd = Some(ws.clone());
+        let (control, seen) = (args.control_file.clone().unwrap(), reqs.clone());
+        let driver = tokio::spawn(async move {
+            while seen.lock().await.len() < 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            control::write_abort(&control).unwrap();
+        });
+        capture_run_events();
+        tokio::time::timeout(Duration::from_secs(120), run_command(&args)).await.expect("stop ends the run").unwrap();
+        driver.await.unwrap();
+        let events = run_events();
+        for id in ["d1", "d2"] {
+            assert_eq!(card_counts(&events, id), (1, 1), "{id}: {events:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-026·032: 둘째 승인 카드에서 중지하면 첫 카드는 한 번만 시작하고 닫히며, 앞의 글은 한 번만 저장된다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stopping_at_the_second_delegate_approval_shows_the_first_card_once() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let _delegate_guard = crate::tools::tests::DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::tools::set_delegate_runner(None);
+        let Some((dir, ws)) = delegation_repo("stop-card", "") else { return };
+        let turn = format!(
+            "{}{}{}{}",
+            text_chunk("I will split it."),
+            delegate_chunk(0, "d1", "a.txt"),
+            delegate_chunk(1, "d2", "b.txt"),
+            sse_tool_calls_end()
+        );
+        let (base_url, _reqs) = spawn_scripted_sse_server(vec![turn]).await;
+        let mut args = make_test_args(&dir, "change both", &base_url, json!({ "mode": "multi-edit" }));
+        args.cwd = Some(ws.clone());
+        args.yes = false;
+        args.interactive_control = true;
+        let control = args.control_file.clone().unwrap();
+        capture_run_events();
+        let driver = tokio::spawn(async move {
+            let cards = || -> Vec<String> {
+                run_events()
+                    .iter()
+                    .filter(|e| e["type"] == "permissionRequest")
+                    .filter_map(|e| e["request"]["requestId"].as_str().map(str::to_string))
+                    .collect()
+            };
+            while cards().is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            control::write_permission_response(&control, &cards()[0], true, "", false).unwrap();
+            while cards().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            control::write_abort(&control).unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(120), run_command(&args)).await.expect("stop ends the run").unwrap();
+        driver.await.unwrap();
+        let events = run_events();
+        assert_eq!(card_counts(&events, "d1"), (1, 1), "{events:?}");
+        assert_eq!(card_counts(&events, "d2").0, 0, "{events:?}");
+        let texts = assistant_texts(&dir);
+        assert_eq!(texts.iter().map(|t| t.matches("I will split it.").count()).sum::<usize>(), 1, "{texts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-032: 도구를 쓴 뒤 답 도중 서버가 죽어도 앞의 글은 한 번만 저장된다.
+    #[tokio::test]
+    async fn text_before_a_tool_call_is_not_stored_twice_when_the_server_dies_later() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = loop_test_dir("lost-second");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let first = format!(
+            "{}{}{}",
+            text_chunk("first part."),
+            sse_tool_call_chunk(0, "r1", "read_file", json!({ "path": "a.txt" })),
+            sse_tool_calls_end()
+        );
+        let broken = || vec![PacedStep::Send(text_chunk("second half")), PacedStep::Close];
+        let (base_url, _reqs) = spawn_paced_sse_server(vec![vec![PacedStep::Send(first)], broken(), broken(), broken()]).await;
+        let args = make_test_args(&dir, "explain", &base_url, json!({ "retry": { "maxAttempts": 1 } }));
+        run_command(&args).await.unwrap();
+        let texts = assistant_texts(&dir);
+        assert_eq!(texts.iter().map(|t| t.matches("first part.").count()).sum::<usize>(), 1, "{texts:?}");
+        assert!(texts.last().is_some_and(|t| t.contains("second half") && t.contains("[중단됨]")), "{texts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-032: 끊긴 답을 다시 받은 것이 비어 있어도 받은 글은 남고, 사고 설정 탓으로 돌리지 않는다.
+    #[tokio::test]
+    async fn an_empty_resend_after_a_broken_stream_keeps_the_text_received_so_far() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = loop_test_dir("lost-empty");
+        let broken = vec![PacedStep::Send(text_chunk("half of the answer")), PacedStep::Close];
+        // 끊긴 스트림의 다시 요청은 스트리밍이 아니라 JSON 하나를 받는다.
+        let empty = || {
+            let body = json!({ "choices": [{ "index": 0, "message": { "role": "assistant", "content": "" }, "finish_reason": "stop" }] });
+            vec![PacedStep::Send(body.to_string())]
+        };
+        let (base_url, _reqs) = spawn_paced_sse_server(vec![broken, empty(), empty(), empty()]).await;
+        let off = json!({ "hooks": { "sessionRecovery": { "emptyResponseRecovery": { "enabled": false } } } });
+        let args = make_test_args(&dir, "explain", &base_url, off);
+        capture_run_events();
+        run_command(&args).await.unwrap();
+        let texts = assistant_texts(&dir);
+        assert_eq!(texts.iter().map(|t| t.matches("half of the answer").count()).sum::<usize>(), 1, "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("half of the answer") && t.contains("[중단됨]")), "{texts:?}");
+        let warnings = run_events().iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        assert!(warnings.contains("received so far") || warnings.contains("받은 부분까지만"), "{warnings}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-026: 창이 작아 도구를 줄여도 나눠 맡기는 도구는 남고, 맡길 수 없는 폴더면 모델에게 알린다.
+    #[tokio::test]
+    async fn multi_edit_keeps_the_delegation_tools_in_a_small_window_and_says_when_it_cannot_delegate() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = loop_test_dir("multi-small");
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![sse_text_turn("ok", "stop")]).await;
+        let config = json!({ "mode": "multi-edit", "contextWindow": { "maxTokens": 8192 } });
+        let args = make_test_args(&dir, "change both files", &base_url, config);
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        let names = request_tool_names(&captured[0]);
+        for needed in ["delegate_task", "apply_agent_merge"] {
+            assert!(names.iter().any(|n| n == needed), "{needed} missing: {names:?}");
+        }
+        let sent = captured[0]["messages"].to_string();
+        assert!(sent.contains("Sub-agents cannot be used in this folder"), "{sent}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-026: git 이 저장소를 읽지 못한 것을 "저장소가 아니다" 라고 하지 않고, 하위 모듈은 맡기지 않게 한다.
+    #[test]
+    fn delegation_reasons_tell_an_unreadable_repository_and_submodules_apart() {
+        let dir = std::env::temp_dir().join(format!("connect-blocker-{}", uuid::Uuid::new_v4().simple()));
+        let plain = dir.join("plain");
+        let broken = dir.join("broken");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&broken).unwrap();
+        if crate::safe_git::SafeGit::new(&plain).command().arg("--version").output().is_err() {
+            return;
+        }
+        std::fs::write(broken.join(".git"), "gitdir: does-not-exist\n").unwrap();
+        let (model, _) = delegation_blocker(&plain).expect("not a repository");
+        assert!(model.contains("not a git repository with a commit"), "{model}");
+        let (model, user) = delegation_blocker(&broken).expect("unreadable repository");
+        // git 이 말한 까닭을 그대로 전한다 — 늦은 것이 아니므로 "잠시 뒤 다시" 는 도움이 되지 않는다.
+        assert!(model.contains("does not open the repository") && model.contains("not a git repository"), "{model}");
+        assert!(user.contains("not a git repository") && !user.contains("git init") && !user.contains("in time"), "{user}");
+        assert!(!crate::multiedit::may_use_worktree(&broken) && !crate::multiedit::may_use_worktree(&plain));
+        assert_eq!(submodule_reminder(&broken), None);
+        std::fs::write(broken.join(".gitmodules"), "[submodule \"x\"]\n\tpath = vendor/lib\n\turl = ../lib\n").unwrap();
+        assert!(submodule_reminder(&broken).is_some_and(|r| r.contains("vendor/lib")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_independent_foreground_delegates_are_run_together() {
+        let call = |name: &str, input: Value| ToolCall { id: name.into(), name: name.into(), input };
+        let delegate = |extra: Value| {
+            let mut input = json!({ "title": "t", "prompt": "p" });
+            for (k, v) in extra.as_object().unwrap() {
+                input[k] = v.clone();
+            }
+            call("delegate_task", input)
+        };
+        let read = call("read_file", json!({ "path": "a" }));
+        let write = call("write_file", json!({ "path": "a", "content": "x" }));
+        let plain = || delegate(json!({}));
+        assert_eq!(delegates_to_run_together(&[plain(), plain()]), vec![0, 1]);
+        assert_eq!(delegates_to_run_together(&[read.clone(), plain(), plain(), write.clone()]), vec![1, 2]);
+        assert!(delegates_to_run_together(&[write.clone(), plain(), plain()]).is_empty());
+        assert_eq!(delegates_to_run_together(&[plain(), read, plain()]), vec![0]);
+        assert_eq!(
+            delegates_to_run_together(&[plain(), delegate(json!({ "background": true }))]),
+            vec![0]
+        );
+        assert_eq!(
+            delegates_to_run_together(&[plain(), delegate(json!({ "depends_on": ["x"] }))]),
+            vec![0]
+        );
+    }
+
+    /// 49차 BUG-032: 답 도중 서버가 죽어도 받은 글은 대화에 남는다.
+    #[tokio::test]
+    async fn text_received_before_the_server_died_stays_in_the_conversation() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = loop_test_dir("lost-answer");
+        let chunk = json!({ "id": "1", "choices": [{ "index": 0, "delta": { "content": "half of the answer" } }] });
+        let (base_url, _reqs) = spawn_paced_sse_server(vec![vec![
+            PacedStep::Send(format!("data: {chunk}\n\n")),
+            PacedStep::Sleep(100),
+            PacedStep::Close,
+        ]])
+        .await;
+        let args = make_test_args(&dir, "explain", &base_url, json!({ "retry": { "maxAttempts": 1 } }));
+        run_command(&args).await.unwrap();
+        assert!(RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst));
+        let saved = std::fs::read_to_string(dir.join("session.json")).unwrap();
+        assert!(saved.contains("half of the answer"), "{saved}");
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-036: 사고를 끈 요청에 빈 답이 오면 끄는 신호를 빼고 다시 묻는다.
+    #[tokio::test]
+    async fn an_empty_answer_with_thinking_switched_off_is_asked_again_without_the_off_signal() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = loop_test_dir("think-off-empty");
+        let (base_url, reqs) =
+            spawn_scripted_sse_server(vec![sse_text_turn("", "stop"), sse_text_turn("hello", "stop")]).await;
+        let args = make_test_args(&dir, "hi", &base_url, json!({}));
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        assert_eq!(captured[0]["reasoning_effort"].as_str(), Some("none"), "{}", captured[0]);
+        assert!(captured[1].get("reasoning_effort").is_none(), "{}", captured[1]);
+        assert!(captured[1].get("chat_template_kwargs").is_none(), "{}", captured[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-036: 빈 답 한 번 때문에 상주 엔진이 끝까지 "끔" 신호를 빼지 않는다 — 다음 지시에는 다시 싣는다.
+    #[tokio::test]
+    async fn the_next_prompt_of_a_resident_engine_sends_the_thinking_off_signal_again() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = loop_test_dir("think-off-next");
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_text_turn("", "stop"),
+            sse_text_turn("hello", "stop"),
+            sse_text_turn("again", "stop"),
+        ])
+        .await;
+        let ctl = dir.join("ctl.json");
+        let mut args = make_test_args(&dir, "First", &base_url, json!({}));
+        args.daemon = true;
+        args.interactive_control = true;
+        args.control_file = Some(ctl.clone());
+        let (workspace, control, seen) = (dir.clone(), ctl.clone(), reqs.clone());
+        let driver = tokio::spawn(async move {
+            let session = workspace.join("session.json");
+            let saved = move || std::fs::read_to_string(&session).unwrap_or_default();
+            while seen.lock().await.len() < 2 || !saved().contains("hello") {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            control::write_prompt(&control, "Second", "queue").unwrap();
+            while seen.lock().await.len() < 3 || !saved().contains("again") {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            std::fs::write(&control, r#"{"shutdown":true}"#).unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(90), run_command(&args)).await.expect("daemon ends").unwrap();
+        driver.await.unwrap();
+        let captured = reqs.lock().await;
+        assert!(captured[1].get("reasoning_effort").is_none(), "{}", captured[1]);
+        assert_eq!(captured[2]["reasoning_effort"].as_str(), Some("none"), "{}", captured[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-049: 경고 비율은 넘는 순간 한 번만 알리고, 내려갔다 다시 넘으면 다시 알린다.
+    #[test]
+    fn the_context_warning_is_given_once_each_time_the_ratio_is_passed() {
+        let mut settings = Settings::default();
+        settings.raw = json!({ "contextWindow": { "warnThresholdRatio": 0.5 } });
+        let session = std::env::temp_dir().join(format!("connect-warn-{}.json", uuid::Uuid::new_v4()));
+        let due = |used: u64, compacted: bool| context_warning_due(&settings, &session, used, 1_000, compacted);
+        assert_eq!(due(400, false), None);
+        assert_eq!(due(600, false), Some(60));
+        assert_eq!(due(700, false), None, "not again at every step");
+        assert_eq!(due(300, false), None);
+        assert_eq!(due(550, false), Some(55), "again after it dropped and rose");
+        assert_eq!(due(200, false), None);
+        assert_eq!(due(800, true), None, "compaction speaks for itself");
+        assert_eq!(due(800, false), None);
+    }
+
+    /// 49차 BUG-074: 할 일 목록은 모델의 메모다 — 읽기 전용에서도 승인 없이 적는다.
+    #[tokio::test]
+    async fn the_todo_list_needs_no_approval_and_works_in_read_only() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        for (mode, permission) in [("edit", "readOnly"), ("edit", "workspaceWrite")] {
+            let dir = loop_test_dir("todo-approval");
+            let (base_url, reqs) = spawn_scripted_sse_server(vec![
+                sse_tool_turn("t1", "todo_write", json!({ "items": [{ "content": "look", "status": "completed" }] })),
+                sse_text_turn("done", "stop"),
+            ])
+            .await;
+            let mut args =
+                make_test_args(&dir, "plan it", &base_url, json!({ "mode": mode, "permissionMode": permission }));
+            args.yes = false;
+            tokio::time::timeout(Duration::from_secs(60), run_command(&args))
+                .await
+                .expect("no approval wait")
+                .unwrap();
+            let captured = reqs.lock().await;
+            let result = tool_message_content(&captured[1], "t1");
+            assert!(
+                !result.contains("Not run") && !result.contains("denied") && !result.contains("\"error\""),
+                "{permission}: {result}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// 49차 BUG-075: 계획 단계는 프로젝트 파일 목록을 받고 계획한다.
+    #[tokio::test]
+    async fn the_planning_step_is_given_the_project_outline() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = loop_test_dir("plan-outline");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("widget_store.rs"), "pub fn widgets() {}\n").unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_text_turn("1. read\n2. edit", "stop"),
+            sse_text_turn("done", "stop"),
+        ])
+        .await;
+        let args = make_test_args(&dir, "/plan-execute add a widget", &base_url, json!({}));
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        let planning = captured[0]["messages"].to_string();
+        assert!(planning.contains("src/widget_store.rs"), "{planning}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-084: 빈 답 복구를 꺼 두었어도 빈 답은 성공으로 끝나지 않는다(안내와 함께 끝난다).
+    #[tokio::test]
+    async fn an_empty_answer_with_recovery_off_is_not_reported_as_success() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = loop_test_dir("empty-off");
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![sse_text_turn("", "stop")]).await;
+        let config = json!({ "hooks": { "sessionRecovery": { "emptyResponseRecovery": { "enabled": false } } } });
+        let args = make_test_args(&dir, "hi", &base_url, config);
+        run_command(&args).await.unwrap();
+        assert_eq!(reqs.lock().await.len(), 1);
+        assert!(RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst));
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-096: 상한이 따로 있는 도구는 "기타 도구" 상한에 걸리지 않는다.
+    #[test]
+    fn a_tool_with_its_own_limit_is_not_capped_by_the_limit_for_other_tools() {
+        let mut settings = Settings::default();
+        settings.raw = json!({ "runtime": { "maxToolCallsPerRunDefault": 2 } });
+        assert_eq!(tool_cap_for_name(&settings, "read_file"), 999);
+        assert_eq!(tool_cap_for_name(&settings, "bash"), 999);
+        assert_eq!(tool_cap_for_name(&settings, "list_dir"), 2);
+    }
+
     fn sse_tool_call_chunk(index: usize, id: &str, name: &str, input: Value) -> String {
         let chunk = json!({
             "id": "1",
@@ -14930,6 +17365,38 @@ pub(crate) mod tests {
         }
         assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-070·027: 연결 거부는 한 번만 곧바로, 응답 없는 서버는 한 번만 더 기다린다.
+    #[test]
+    fn a_refused_connection_is_tried_once_more_and_quickly() {
+        use crate::recovery::FailureKind;
+        let refused = format!("error sending request for url (http://127.0.0.1:1/v1) ({})", crate::provider::CONNECTION_REFUSED);
+        assert_eq!(run_failure_kind(&refused), FailureKind::Transient);
+        assert_eq!(retry_bounds(&refused, 3, 8_000), (2, 500));
+        assert_eq!(retry_bounds(&refused, 1, 8_000), (1, 500), "the user turned retries off");
+        let good = "http://127.0.0.1:1/v1";
+        assert!(unsent_text(&refused, good).is_some() && unsent_text("provider 503", good).is_none());
+        // 답 없이 끊은 서버는 꺼진 서버가 아니다 — 다른 끊김처럼 횟수를 다 쓰고, 끝에 이유를 풀어 쓴다.
+        let closed = format!("error sending request for url (http://127.0.0.1:1/v1) ({})", crate::provider::CONNECTION_CLOSED);
+        assert_eq!(run_failure_kind(&closed), FailureKind::Transient);
+        assert_eq!(retry_bounds(&closed, 3, 1_000), (3, 1_000));
+        assert!(unsent_text(&closed, good).is_none() && cut_off_text(&closed).is_some());
+        assert!(friendly_run_error(&closed, good).ends_with(&format!("\n({closed})")));
+        let unbuilt = unsent_text("builder error", good).unwrap();
+        assert!(unbuilt.contains("baseUrl") && !unbuilt.contains("builder"), "{unbuilt}");
+        // 49차 BUG-106: 주소가 문제면 그 주소와 이유를 말한다.
+        for bad in ["", "  ", "127.0.0.1:8080/v1", "ftp://host/v1", "http://127.0.0.1:99999/v1"] {
+            let shown = friendly_run_error("builder error", bad);
+            assert!(!shown.contains("builder error") && shown.contains("(baseUrl)") && shown.contains(bad.trim()), "{bad:?}: {shown}");
+        }
+        let busy = server_error_text("provider 503 Service Unavailable: loading").unwrap();
+        assert!(!busy.starts_with("provider") && busy.contains("503") && busy.contains("loading"), "{busy}");
+        assert!(server_error_text("provider 500 Internal Server Error").is_some_and(|text| text.contains("HTTP 500")));
+        assert!(server_error_text("provider 400 Bad Request").is_none());
+        assert_eq!(retry_bounds("provider 503 Service Unavailable", 6, 8_000), (6, 8_000));
+        let silent = format!("first token timeout after 300000ms ({})", crate::provider::NO_RESPONSE_HEADERS);
+        assert_eq!(retry_bounds(&silent, 3, 1_000), (2, 1_000));
     }
 
     /// plan/45 F-02: 과부하로 바꾼 대체 모델은 그 지시에만 쓴다 — 다음 지시는 원래 모델이다.
@@ -15327,16 +17794,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn build_compactor_reads_warn_threshold_ratio_and_summary_max_tokens() {
+    fn the_warning_ratio_does_not_move_the_compaction_start_and_summary_max_tokens_is_read() {
         let mut s = Settings::default();
         s.raw["contextWindow"]["maxTokens"] = json!(100_000);
-        s.raw["contextWindow"]["warnThresholdRatio"] = json!(0.50);
+        s.raw["contextWindow"]["warnThresholdRatio"] = json!(0.40);
         s.raw["contextWindow"]["compaction"]["summaryMaxTokens"] = json!(4_000);
         let c = build_compactor(&s, 20_000, Some(400_000));
-        assert_eq!(c.config.budget_tokens, 50_000);
+        assert_eq!(c.config.budget_tokens, 78_000, "경고 비율은 압축 시작을 바꾸지 않는다 (49차 BUG-049)");
+        assert_eq!(compaction_trigger_ratio(&s), 0.78);
+        s.raw["compaction"]["triggerRatio"] = json!(0.50);
+        assert_eq!(build_compactor(&s, 20_000, Some(400_000)).config.budget_tokens, 50_000);
         assert_eq!(c.summary_max_tokens, 4_000);
         let unset = build_compactor(&Settings::default(), 20_000, Some(400_000));
         assert_eq!(unset.config.budget_tokens, 312_000, "설정이 없으면 서버 창으로 예산을 잡는다");
+    }
+
+    #[tokio::test]
+    async fn the_hook_list_hides_secrets_and_is_not_sent_to_the_model() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-ac-hooklist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        let _root = crate::session::TestRootGuard::set(&dir.join("data"));
+        std::fs::write(
+            dir.join(".claude").join("settings.json"),
+            json!({ "hooks": { "PostToolUse": [{ "hooks": [{ "command": "tool --password DUMMYSECRET123" }] }] } }).to_string(),
+        )
+        .unwrap();
+        let ok_sse = "data: {\"id\":\"1\",\"model\":\"mock-gpt\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![ok_sse]).await;
+        let settings = crate::config::Settings::default();
+        let listed = crate::hooks::HookExecutor::describe(&dir, &settings);
+        assert!(listed.contains("tool --password") && !listed.contains("SECRET123"), "{listed}");
+        run_command(&make_test_args(&dir, "/hooks", &base_url, json!({}))).await.unwrap();
+        // 목록은 화면에만 — 마지막 실행 기록과 실행 이력에는 명령줄이 없다.
+        let logged = |name: &str| std::fs::read_to_string(crate::exec_log::resolve_logs_dir(&dir).join(name)).unwrap();
+        assert!(!logged("last-run.json").contains("tool --password"), "{}", logged("last-run.json"));
+        run_command(&make_test_args(&dir, "follow up", &base_url, json!({}))).await.unwrap();
+        assert!(!logged("run-history.jsonl").contains("tool --password") && logged("run-history.jsonl").contains("follow up"));
+        let sent = reqs.lock().await.iter().map(Value::to_string).collect::<String>();
+        assert!(sent.contains("follow up") && !sent.contains("tool --password"), "{sent}");
+        assert!(!std::fs::read_to_string(dir.join("session.json")).unwrap().contains("SECRET123"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -16928,6 +19427,38 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 49차 BUG-088 · BUG-041: 모르는 인자는 아무것도 바꾸지 않고, `/redo --skip` 은 막힌 다시 적용을 지나간다.
+    #[tokio::test]
+    async fn undo_and_redo_refuse_unknown_arguments_and_redo_skips() {
+        let dir = std::env::temp_dir().join(format!("connect-undo-args-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "before").unwrap();
+        let mut undo = crate::undo::UndoManager::new(&dir);
+        let id = undo.start_prompt();
+        undo.record_before("a.txt");
+        std::fs::write(dir.join("a.txt"), "after").unwrap();
+        undo.record_after("a.txt");
+        undo.commit(&id);
+        let (v, p, settings) = (CompletionVerifier::new(vec![]), stub_provider(), Settings::default());
+        for (name, args) in [("undo", "a.txt"), ("undo", "--bad"), ("undo", "--skip a.txt"), ("redo", "--force")] {
+            let r = run_workflow_with_settings(name, args, &dir, None, &v, &p, &mut undo, &settings).await;
+            assert_eq!(r["ok"], false, "{r}");
+            assert!(r["message"].as_str().unwrap().contains(&format!("/{name} {args}")), "{r}");
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "after", "nothing was touched");
+
+        run_workflow_with_settings("undo", "", &dir, None, &v, &p, &mut undo, &settings).await;
+        std::fs::write(dir.join("a.txt"), "typed since").unwrap();
+        assert_eq!(restore_args("--skip\n[Attachment: C:/data/my notes.txt]"), ["--skip"], "an attachment chip is not an argument");
+        let blocked = run_workflow_with_settings("redo", "", &dir, None, &v, &p, &mut undo, &settings).await;
+        assert!(blocked["message"].as_str().unwrap().contains("/redo --skip"), "{blocked}");
+        let skipped = run_workflow_with_settings("redo", "--skip", &dir, None, &v, &p, &mut undo, &settings).await;
+        assert_eq!((&skipped["ok"], &skipped["skipped"]), (&json!(true), &json!(true)), "{skipped}");
+        assert!(undo.redo_stack().is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "typed since");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 일부 파일만 잠겼어도 `/undo --skip` 한 번으로 넘어간다 — 나머지는 되돌리고, 잠긴 파일은 기록에서 뺀다.
     #[tokio::test]
     async fn undo_skip_passes_a_partly_locked_checkpoint_in_one_step() {
@@ -17384,19 +19915,24 @@ mod qa35_history_tests {
 
     #[test]
     fn broken_tool_arguments_get_a_plain_explanation() {
-        let shown = friendly_run_error("provider stream truncated: invalid tool call arguments JSON for 'write_file': EOF");
+        let shown = friendly_run_error("provider stream truncated: invalid tool call arguments JSON for 'write_file': EOF", "http://127.0.0.1:1/v1");
         // 문구는 UI 언어를 따른다(42차 QA) — 어느 언어든 풀어 쓴 설명과 원문 사유가 함께 있어야 한다.
         assert!(shown.contains("올바른 JSON") || shown.contains("valid JSON"), "{shown}");
         assert!(shown.contains("invalid tool call arguments JSON for 'write_file'"), "{shown}");
-        assert_eq!(friendly_run_error("HTTP 500"), "HTTP 500");
+        assert_eq!(friendly_run_error("HTTP 500", "http://127.0.0.1:1/v1"), "HTTP 500");
+        // 다시 시도하는 안내도 원문만 보이지 않는다.
+        for raw in ["provider stream truncated: connection closed before [DONE] or finish_reason", "error decoding response body", "error sending request for url (http://127.0.0.1:1/v1)"] {
+            assert!(cut_off_text(raw).is_some_and(|text| text.ends_with(&format!(" ({raw})"))), "{raw}");
+        }
+        assert_eq!(cut_off_text("first token timeout after 1000ms"), None);
         // 첫 토큰 시간 초과는 이유·대화 크기·할 일을 말하고, 원문은 괄호에 남긴다.
-        let slow = friendly_run_error("first token timeout after 1548000ms (server connected, prompt ~188238 tokens)");
+        let slow = friendly_run_error("first token timeout after 1548000ms (server connected, prompt ~188238 tokens)", "http://127.0.0.1:1/v1");
         assert!(slow.contains("1548") && slow.contains("188,000") && slow.contains("/compact") && slow.contains("first token timeout"), "{slow}");
-        let short = friendly_run_error("first token timeout after 60000ms (server connected, prompt ~900 tokens)");
+        let short = friendly_run_error("first token timeout after 60000ms (server connected, prompt ~900 tokens)", "http://127.0.0.1:1/v1");
         assert!(short.contains("60") && !short.contains("900 토큰") && !short.contains("900 tokens)."), "{short}");
-        let hung = friendly_run_error("first token timeout after 300000ms (server connected, no data, prompt ~900 tokens)");
+        let hung = friendly_run_error("first token timeout after 300000ms (server connected, no data, prompt ~900 tokens)", "http://127.0.0.1:1/v1");
         assert!(hung.contains("300") && hung.contains("900") && !hung.contains("188"), "{hung}");
-        let silent = friendly_run_error("first token timeout after 300000ms (no response headers)");
+        let silent = friendly_run_error("first token timeout after 300000ms (no response headers)", "http://127.0.0.1:1/v1");
         assert!(silent.contains("300") && !silent.contains("/compact"), "{silent}");
     }
 
@@ -17557,8 +20093,29 @@ mod daemon_stamp_tests {
             journal: f,
             run_history: f,
             mcp_revision: n as u64,
-            sources: [f; 5],
+            sources: [f; 9],
         }
+    }
+
+    /// 하위 에이전트가 뒤에서 도는 동안에는 화면이 엔진을 다시 띄우지 않는다 — 키 · `.env` 를 바꾼 것도 다음 지시가 읽어야 한다.
+    #[test]
+    fn a_saved_key_or_env_file_counts_as_a_changed_setting() {
+        let dir = std::env::temp_dir().join(format!("connect-stamp-{}", uuid::Uuid::new_v4().simple()));
+        let _guard = crate::session::TestRootGuard::set(&dir.join("data"));
+        let (cfg, ws) = (dir.join("cfg"), dir.join("ws"));
+        for folder in [&cfg, &ws, &dir.join("data")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let config = Some(cfg.join("config.json"));
+        let sources = || DaemonReloadStamp::capture(&config, &ws, &dir.join("session.json")).sources;
+        let mut seen = vec![sources()];
+        for file in [crate::session::shared_env_path(), crate::session::shared_secrets_path(), crate::config::SecretStore::file_for(&cfg)] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "{}").unwrap();
+            seen.push(sources());
+            assert_ne!(seen[seen.len() - 1], seen[seen.len() - 2], "{}", file.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 37차 QA BUG-1210-001: 실행이 끝날 때 엔진 자신의 쓰기만 흡수하고, 실행 중 외부에서 바뀐
@@ -17657,18 +20214,23 @@ mod abort_watch_tests {
         let control_file = dir.join("control.json");
         let inbox = dir.join("control.inbox");
         std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("0.json"), r#"{"prompts":[{"text":"before","mode":"inject"}]}"#).unwrap();
         std::fs::write(inbox.join("1.json"), r#"{"prompts":[{"text":" ","mode":"abort-redirect"}]}"#).unwrap();
         std::fs::write(inbox.join("2.json"), r#"{"prompts":[{"text":"next","mode":"queue"}]}"#).unwrap();
         std::fs::write(inbox.join("3.json"), r#"{"shutdown":true}"#).unwrap();
 
         let mut queue = crate::p16_admission::PromptQueue::default();
-        assert!(!take_leftover_abort(&control_file, &mut queue), "빈 중지에는 이어 할 일이 없다");
+        assert_eq!(take_leftover_abort(&control_file, &mut queue), Some(false), "빈 중지에는 이어 할 일이 없다");
         assert!(!inbox.join("1.json").exists(), "중지 신호는 꺼낸다");
         assert!(inbox.join("2.json").exists() && inbox.join("3.json").exists(), "나머지는 유휴 루프 몫");
+        assert_eq!(queue.dequeue().unwrap().text, "before", "중지보다 먼저 온 지시는 중지가 함께 거둔다");
+        assert_eq!(take_leftover_abort(&control_file, &mut queue), None);
 
         std::fs::write(inbox.join("4.json"), r#"{"prompts":[{"text":"instead","mode":"abort-redirect"}]}"#).unwrap();
-        assert!(take_leftover_abort(&control_file, &mut queue));
+        assert_eq!(take_leftover_abort(&control_file, &mut queue), Some(true));
+        assert!(queue.has_redirect());
         assert_eq!(queue.dequeue().unwrap().text, "instead");
+        assert!(!queue.has_redirect());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

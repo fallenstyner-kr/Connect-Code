@@ -1547,7 +1547,7 @@ pub fn intact_full_read_paths(history: &[Value]) -> std::collections::HashSet<St
         if !seen.insert(key.clone()) {
             continue;
         }
-        let whole = args["offset"].as_u64().unwrap_or(0) <= 1 && args["limit"].is_null();
+        let whole = crate::tools::whole_number(&args["offset"]).unwrap_or(0) <= 1 && args["limit"].is_null();
         if name == "read_file"
             && whole
             && result["content"].is_string()
@@ -1733,7 +1733,7 @@ pub fn carry_state_text(
     if !todo_call_kept && todos.iter().any(|t| t["status"] != "completed") {
         let lines: Vec<String> = todos
             .iter()
-            .map(|t| format!("- [{}] {}", t["status"].as_str().unwrap_or("pending"), t["title"].as_str().unwrap_or("")))
+            .map(|t| format!("- [{}] {}", t["status"].as_str().unwrap_or("pending"), crate::tools::todo_text(t)))
             .collect();
         sections.push(format!("### Todo list\n{}", lines.join("\n")));
     }

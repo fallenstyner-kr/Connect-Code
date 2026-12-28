@@ -80,9 +80,16 @@ pub struct CliArgs {
 /// 원본 `CONNECT_CODE_VERSION` — 이 워크스페이스 버전.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 원본 `CliArgumentError` — 파싱 실패는 exit 2 로 끝난다.
+/// 원본 `CliArgumentError` — 파싱 실패는 exit 2 로 끝난다. 앞이 영어, 뒤가 한국어 글이다.
 #[derive(Debug)]
-pub struct CliArgumentError(pub String);
+pub struct CliArgumentError(pub String, String);
+
+impl CliArgumentError {
+    /// 지금 쓰는 언어의 글.
+    pub fn message(&self) -> String {
+        crate::i18n::tr(&self.1, &self.0)
+    }
+}
 
 /// 원본 `enumValue` — 목록에 없는 값은 큰 소리로 거부한다.
 fn enum_value(name: &str, value: &str, allowed: &[&str], shown: Option<&[&str]>) -> Result<String, CliArgumentError> {
@@ -97,28 +104,41 @@ fn enum_value(name: &str, value: &str, allowed: &[&str], shown: Option<&[&str]>)
         }
     }
     let options = shown.unwrap_or(allowed).join(", ");
-    Err(CliArgumentError(format!(
-        "Invalid value for --{name}: {value} (expected one of: {options})"
-    )))
+    Err(CliArgumentError(
+        format!("Invalid value for --{name}: {value} (expected one of: {options})"),
+        format!("--{name} 값이 올바르지 않습니다: {value} — 가능한 값: {options}"),
+    ))
 }
 
 /// 원본 `numberValue` — 유한하지 않거나 범위 밖이면 거부 (BUG-013: 상한 f64::MAX 는 읽기 쉽게 표기).
 fn number_value(name: &str, raw: &str, min: f64, max: f64) -> Result<f64, CliArgumentError> {
-    let range = if max >= f64::MAX / 2.0 {
-        format!(">= {min}")
+    let (range, range_ko) = if max >= f64::MAX / 2.0 {
+        (format!(">= {min}"), format!("{min} 이상의"))
     } else {
-        format!("in [{min}, {max}]")
+        (format!("in [{min}, {max}]"), format!("{min}~{max} 범위의"))
     };
-    let value: f64 = raw.parse().map_err(|_| {
-        CliArgumentError(format!("Invalid value for --{name}: expected a finite number {range}."))
-    })?;
-    if !value.is_finite() || value < min || value > max {
-        return Err(CliArgumentError(format!(
-            "Invalid value for --{name}: expected a finite number {range}."
-        )));
+    match raw.parse::<f64>() {
+        Ok(value) if value.is_finite() && value >= min && value <= max => Ok(value),
+        _ => Err(CliArgumentError(
+            format!("Invalid value for --{name}: expected a finite number {range}."),
+            format!("--{name} 값이 올바르지 않습니다: {range_ko} 숫자여야 합니다."),
+        )),
     }
-    Ok(value)
 }
+
+/// `main` 이 처리하는 명령 이름.
+pub const COMMANDS: &[&str] = &[
+    "run", "doctor", "set-api-key", "models", "agents", "sessions", "help", "version", "ui-html", "ui-i18n", "ui-init",
+    "ui-sessions", "ui-session", "ui-attach", "ui-agent-manager",
+];
+
+/// 도움말·버전 표시 옵션이 명령 자리에 온 것도 명령으로 본다.
+pub fn is_command(name: &str) -> bool {
+    COMMANDS.contains(&name) || matches!(name, "--help" | "-h" | "--version" | "-v" | "-V")
+}
+
+/// `--think` 와 `CONNECT_CODE_THINK_MODE` 가 받는 값.
+pub const THINK_VALUES: &[&str] = &["off", "auto", "xhigh", "medium", "low", "always", "mid"];
 
 /// `--context-tokens` 상한 — 이보다 큰 값은 오타로 본다 (BUG-008).
 const MAX_CONTEXT_TOKENS: f64 = 10_000_000.0;
@@ -147,9 +167,10 @@ fn assert_http_url(label: &str, raw: &str) -> Result<String, CliArgumentError> {
 }
 
 fn url_err(label: &str, raw: &str) -> CliArgumentError {
-    CliArgumentError(format!(
-        "Invalid URL for {label}: {raw} (expected an http:// or https:// address such as http://127.0.0.1:8000/v1 — add the http:// prefix if it is missing)"
-    ))
+    CliArgumentError(
+        format!("Invalid URL for {label}: {raw} (expected an http:// or https:// address such as http://127.0.0.1:8000/v1 — add the http:// prefix if it is missing)"),
+        format!("{label} 값이 올바른 주소가 아닙니다: {raw} — http:// 또는 https:// 로 시작해야 합니다(예: http://127.0.0.1:8000/v1). http:// 가 빠졌다면 앞에 붙이세요."),
+    )
 }
 
 /// 원본 `sessionPathValue` — Windows 파일 이름에 허용하지 않는 문자 검사.
@@ -178,9 +199,10 @@ fn session_path_value(raw: &str) -> Result<String, CliArgumentError> {
         .find(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\0'..='\u{1f}'));
     if let Some(c) = bad {
         let shown = if c <= '\u{1f}' { "control character".to_string() } else { c.to_string() };
-        return Err(CliArgumentError(format!(
-            "--session path contains a character Windows does not allow in file names ({shown}): {raw}"
-        )));
+        return Err(CliArgumentError(
+            format!("--session path contains a character Windows does not allow in file names ({shown}): {raw}"),
+            format!("--session 경로에 Windows 가 파일 이름에 허용하지 않는 문자가 있습니다({shown}): {raw}"),
+        ));
     }
     Ok(raw.to_string())
 }
@@ -193,8 +215,8 @@ pub fn print_help() -> String {
     // 아래 명령 전체 목록·순서는 원본 그대로 바꾸지 않는다.
     let quick_start = "Quick start:\n  connect-code-cli run \"<prompt>\" --base-url <http://host:port/v1> --model <id>\n                              (sends one prompt, prints the answer, exits — see \"run --help\")\n  connect-code-cli doctor --output-format tty\n                              (checks whether that server answers before running anything)\n\n";
     format!(
-        "connect-code-cli\n\n{quick_start}Commands:\n  help [command]             (usage of one command: run | doctor | models | sessions;\n                              \"<command> --help\" does the same)\n  run <prompt>\n  run -                      (read the prompt from standard input — for prompts longer than the\n                              command line allows; see \"run --help\")\n  run --prompt-file <absolute path>   (read the prompt from a file; same limits as \"run -\")\n  models\n  set-api-key [--profile <id>]   (read the API key from standard input and store it; never shown or put on the command line. Or set CONNECT_CODE_API_KEY)\n  doctor [--strict]          (--strict: exit 1 when the diagnosis is not \"ok\", e.g. the server\n                              is unreachable; without it doctor prints the report and exits 0)\n  sessions list              (id, updated, file, workspace — tab separated;\n                              add --session <path> to list the chats stored beside that file;\n                              add --cwd <path> to keep only the chats of that workspace)\n  sessions export --session <path> --format markdown|json\n  --version | -v | -V | version   (print the version)
-  agents [list|test <id>|validate]   (multi-agent management mode: show, probe or validate agents_config.json)\n\nHost integration (used by the editor extensions, not needed by hand):\n  ui-html --asset-base <url> (chat webview page; assets are served by the host)\n  ui-i18n                    (i18n:update payload for the chat webview)\n  ui-init                    (init + modelsList + modeState payloads for the chat webview)\n  ui-sessions                (sessionList payload for the chat webview)\n  ui-session new|load <id>   (switch chats; emits clearChat + restoreMessages + sessionRestored)\n  ui-session restore         (redraw the ACTIVE chat without switching — what a host calls on\n                              startup so a restored window is not blank while the model still\n                              has the context)\n\nGlobal options:\n  --profile <id-or-label>\n  --engine <openai-compat|anthropic>\n  --base-url <url>\n  --server <url>            (alias of --base-url)\n  --model <id>\n  --permission-mode <readOnly|workspaceWrite|dangerFullAccess>\n                                 (readOnly blocks writes, shell and network in every mode. workspaceWrite\n                                 keeps file tools inside the folder: reading outside it asks first\n                                 (readOnly too; attachments and skill folders stay open) and is refused\n                                 when nobody can answer, unless --yes. Shell commands are not confined,\n                                 but one that shows a path outside the folder asks first and is refused when\n                                 nobody can answer, unless --yes. That check is best-effort static inspection:\n                                 variables, scripts and programs can hide a path, so use readOnly for strict\n                                 guarantees)\n  --output-format <tty|json|webview>   (webview is for editor hosts; json|webview also\n                                 enable the control file below)\n  --mode <plan|edit|multi-edit|run|auto>{auto_note}\n                                 (run skips the cards for ordinary edits, commands and network tools; auto skips every card, including deletions, sensitive files, outside-folder paths, risky commands and screen control.\n                                 Set run.confirmCritical=true to make run ask before network tools. Without anyone to answer (no terminal, no host) it never waits: the request\n                                 follows permissions.nonInteractive.defaultAction - auto approves, deny refuses with a clear message - so\n                                 unattended /goal and /autopilot runs always finish; --yes approves it too)\n  --cwd <path>\n  --timeout <seconds>        (one model request, including its retries)\n  --context-tokens <n>       (declared model context window, at most 10000000; also CONNECT_CODE_CONTEXT_TOKENS)\n  --max-iterations <n>       (total for this run, including auto-continue)\n  --phase-max-iterations <n>  (per-phase turn cap for /plan-execute and /autopilot — the whole plan gets n × phases turns; default 40)\n  --auto-continue-until-complete <true|false>\n  --max-auto-continues <n>\n  --think <off|auto|low|medium|xhigh>  (thinking level, weakest to strongest; also\n                                 CONNECT_CODE_THINK_MODE; default auto)\n  --temperature <0-2>\n  --top-p <0-1>\n  --top-k <n>\n  --session <path>\n  --answer <value>\n  --memory-log <path>            (accepted for compatibility; has no effect in this build)\n  --memory-log-disabled\n  --context-store-disabled       (do not use the context store for this run; parallel\n                                 workers pass it)\n  --client-instance <kind:id>    (accepted for compatibility; this build does not use it, so it has no effect)\n  --prompt-id <id[,id…]>         (host-assigned ids of the first instruction; echoed back as\n                                 streamStart.promptIds with --output-format webview)\n  --memory-rollup-after <days>   (accepted for compatibility; this build has no memory roll-up, so it has no effect)\n  --tool-os <windows|mac|linux>  (accepted for compatibility; tools always run in the host shell — PowerShell on Windows, sh elsewhere)\n  --interrupt-mode <queue|inject|abort-redirect>  (accepted for compatibility; each follow-up prompt carries its own mode)\n  --config <path>                (settings file: VS Code settings.json, dotted keys, or\n                                 nested JSON, also {{\"connectCode\":{{…}}}}. Flags > this file >\n                                 env > defaults, except the profile env vars\n                                 CONNECT_CODE_ENGINE/BASE_URL/MODEL/PROFILE, which override\n                                 the file's profile. Unread top-level keys are reported\n                                 on stderr)\n  --queue-control-file <path>    (queue/steer/stop a running turn by writing to this file;\n                                 read ONLY with --output-format json|webview)\n  --terminal                     (ask permission and question cards on this terminal; turned on
+        "connect-code-cli\n\n{quick_start}Commands:\n  help [command]             (usage of one command: run | doctor | models | sessions;\n                              \"<command> --help\" does the same)\n  run <prompt>\n  run -                      (read the prompt from standard input — for prompts longer than the\n                              command line allows; see \"run --help\")\n  run --prompt-file <absolute path>   (read the prompt from a file; same limits as \"run -\")\n  models\n  set-api-key [--profile <id>] [--base-url <url>]   (read the API key from standard input and store it for that server\n                              (default: the configured one); never shown or put on the command line. Or set CONNECT_CODE_API_KEY)\n  doctor [--strict]          (--strict: exit 1 when the diagnosis is not \"ok\", e.g. the server\n                              is unreachable; without it doctor prints the report and exits 0)\n  sessions list              (id, updated, file, workspace — tab separated;\n                              add --session <path> to list the chats stored beside that file;\n                              add --cwd <path> to keep only the chats of that workspace)\n  sessions export --session <path> --format markdown|json\n  --version | -v | -V | version   (print the version)
+  agents [list|test <id>|validate]   (multi-agent management mode: show, probe or validate agents_config.json)\n\nHost integration (used by the editor extensions, not needed by hand):\n  ui-html --asset-base <url> (chat webview page; assets are served by the host)\n  ui-i18n                    (i18n:update payload for the chat webview)\n  ui-init                    (init + modelsList + modeState payloads for the chat webview)\n  ui-sessions                (sessionList payload for the chat webview)\n  ui-session new|load <id>   (switch chats; emits clearChat + restoreMessages + sessionRestored)\n  ui-session restore         (redraw the ACTIVE chat without switching — what a host calls on\n                              startup so a restored window is not blank while the model still\n                              has the context)\n\nGlobal options:\n  --profile <id-or-label>\n  --engine <openai-compat|anthropic>\n  --base-url <url>\n  --server <url>            (alias of --base-url)\n  --model <id>\n  --permission-mode <readOnly|workspaceWrite|dangerFullAccess>\n                                 (readOnly blocks writes, shell and network in every mode. workspaceWrite\n                                 keeps file tools inside the folder: reading outside it asks first\n                                 (readOnly too; attachments and skill folders stay open) and is refused\n                                 when nobody can answer, unless --yes. Shell commands are not confined,\n                                 but one that shows a path outside the folder asks first and is refused when\n                                 nobody can answer, unless --yes. That check is best-effort static inspection:\n                                 variables, scripts and programs can hide a path, so use readOnly for strict\n                                 guarantees)\n  --output-format <tty|json|webview>   (webview is for editor hosts; json|webview also\n                                 enable the control file below)\n  --mode <plan|edit|multi-edit|run|auto>{auto_note}\n                                 (run skips the cards for ordinary edits, commands and network tools; auto skips every card, including deletions, sensitive files, outside-folder paths, risky commands and screen control.\n                                 Set run.confirmCritical=true to make run ask before network tools. Without anyone to answer (no terminal, no host) it never waits: the request\n                                 follows permissions.nonInteractive.defaultAction - auto approves, deny refuses with a clear message - so\n                                 unattended /goal and /autopilot runs always finish; --yes approves it too)\n  --cwd <path>\n  --timeout <seconds>        (one model request, including its retries)\n  --context-tokens <n>       (declared model context window, at most 10000000; also CONNECT_CODE_CONTEXT_TOKENS)\n  --max-iterations <n>       (total for this run, including auto-continue)\n  --phase-max-iterations <n>  (per-phase turn cap for /plan-execute and /autopilot — the whole plan gets n × phases turns; default 40)\n  --auto-continue-until-complete <true|false>\n  --max-auto-continues <n>\n  --think <off|auto|low|medium|xhigh>  (thinking level, weakest to strongest; also\n                                 CONNECT_CODE_THINK_MODE; default off)\n  --temperature <0-2>\n  --top-p <0-1>\n  --top-k <n>\n  --session <path>\n  --answer <value>\n  --memory-log <path>            (accepted for compatibility; has no effect in this build)\n  --memory-log-disabled\n  --context-store-disabled       (do not use the context store for this run; parallel\n                                 workers pass it)\n  --client-instance <kind:id>    (accepted for compatibility; this build does not use it, so it has no effect)\n  --prompt-id <id[,id…]>         (host-assigned ids of the first instruction; echoed back as\n                                 streamStart.promptIds with --output-format webview)\n  --memory-rollup-after <days>   (accepted for compatibility; this build has no memory roll-up, so it has no effect)\n  --tool-os <windows|mac|linux>  (accepted for compatibility; tools always run in the host shell — PowerShell on Windows, sh elsewhere)\n  --interrupt-mode <queue|inject|abort-redirect>  (accepted for compatibility; each follow-up prompt carries its own mode)\n  --config <path>                (settings file: VS Code settings.json, dotted keys, or\n                                 nested JSON, also {{\"connectCode\":{{…}}}}. Order of precedence: options >\n                                 this file (and the saved key) > environment variables\n                                 CONNECT_* / CONNECT_CODE_* > the shared .env file > defaults.\n                                 CONNECT_CODE_PROFILE picks the profile. In .env the data folder\n                                 cannot be moved; CONNECT_CODE_LOG_DIR works there. Unread top-level keys are reported\n                                 on stderr)\n  --queue-control-file <path>    (queue/steer/stop a running turn by writing to this file;\n                                 read ONLY with --output-format json|webview)\n  --terminal                     (ask permission and question cards on this terminal; turned on
                                  automatically when run is started from a terminal without --yes,
                                  --interactive-control or --daemon)
   --interactive-control          (with --output-format json: answer permission/question\n                                 requests by writing {{\"responses\":[…]}} to the control file;\n                                 the entry format is in \"run --help\")\n  --interactive-control-timeout <ms>  (default 300000, min 1000; falls back to the usual\n                                 non-interactive behavior when no answer arrives)\n  --yes                          (approve permission requests automatically, including delete\n                                 and outside-workspace confirmations; critical system commands stay blocked;\n                                 use --mode run or edit without --yes to keep confirmations.\n                                 Does NOT cover workspace execution items — plugin adapters, local programs,\n                                 language servers, agent server settings: those\n                                 always need a one-time `run \"/hooks trust\"` or an interactive/host approval\n                                 screen, with or without --yes, by design)\n  --profile-startup              (write startup phase timings to the logs folder; also CONNECT_CODE_PROFILE_STARTUP=1)\n  --allow-unlisted-model         (do not fail when the server answers as a different model\n                                 than --model asked for; without it such a run still prints\n                                 its answer but exits 2, so scripts notice the substitution)\n"
@@ -419,7 +441,7 @@ impl CliArgs {
                     a.think = Some(enum_value(
                         "think",
                         &argv.get(i).cloned().unwrap_or_default(),
-                        &["off", "auto", "xhigh", "medium", "low", "always", "mid"],
+                        THINK_VALUES,
                         Some(&["off", "auto", "low", "medium", "xhigh"]),
                     )?);
                 }
@@ -502,9 +524,10 @@ impl CliArgs {
                     i += 1;
                     let v = argv.get(i).cloned().unwrap_or_default();
                     if v != "true" && v != "false" {
-                        return Err(CliArgumentError(format!(
-                            "Invalid value for --auto-continue-until-complete: expected true or false, got {v}"
-                        )));
+                        return Err(CliArgumentError(
+                            format!("Invalid value for --auto-continue-until-complete: expected true or false, got {v}"),
+                            format!("--auto-continue-until-complete 값이 올바르지 않습니다: {v} — 가능한 값: true, false"),
+                        ));
                     }
                     a.auto_continue_until_complete = Some(v);
                 }
@@ -540,7 +563,7 @@ impl CliArgs {
                 "--auto-answer-default" => {}
                 s if s.starts_with("--") => {
                     // 원본은 모르는 플래그를 큰 소리로 거부한다 (exit 2).
-                    return Err(CliArgumentError(format!("Unknown option: {s}")));
+                    return Err(CliArgumentError(format!("Unknown option: {s}"), format!("알 수 없는 옵션입니다: {s}")));
                 }
                 _ => positional.push(arg.clone()),
             }
@@ -602,14 +625,17 @@ impl CliArgs {
             return Err(CliArgumentError(
                 "--interactive-control needs --queue-control-file <path>: answers to permission and question cards are read from that file (see \"run --help\")."
                     .to_string(),
+                "--interactive-control 에는 --queue-control-file <경로> 가 필요합니다: 승인 · 질문 카드의 답을 그 파일에서 읽습니다(\"run --help\" 참조)."
+                    .to_string(),
             ));
         }
         if let Some(session) = &self.session {
             if session.is_dir() {
-                return Err(CliArgumentError(format!(
-                    "--session must be a file path, but this is a folder: {}",
-                    session.display()
-                )));
+                let shown = session.display();
+                return Err(CliArgumentError(
+                    format!("--session must be a file path, but this is a folder: {shown}"),
+                    format!("--session 은 파일 경로여야 하는데 폴더입니다: {shown}"),
+                ));
             }
         }
         Ok(())
@@ -622,7 +648,7 @@ impl CliArgs {
 fn required_value(flag: &str, value: Option<&String>) -> Result<String, CliArgumentError> {
     match value {
         Some(v) if !v.trim().is_empty() && !v.starts_with("--") => Ok(v.clone()),
-        _ => Err(CliArgumentError(format!("Missing value for {flag}."))),
+        _ => Err(CliArgumentError(format!("Missing value for {flag}."), format!("{flag} 에 값이 없습니다."))),
     }
 }
 

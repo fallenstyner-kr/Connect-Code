@@ -1,4 +1,7 @@
 window.ConnectFormatter = (() => {
+  // 화면 언어를 아는 쪽(main.js)이 바꿔 넣는 글자 (49차 BUG-085).
+  const labels = { copy: "Copy" };
+
   function escapeHtml(value) {
     return String(value ?? "")
       .replace(/&/g, "&amp;")
@@ -37,6 +40,205 @@ window.ConnectFormatter = (() => {
     return out + escapeHtml(src.slice(last));
   }
 
+  /*
+   * `*` · `_` 강조 — CommonMark 의 좌우 붙임(flanking) 규칙으로 짝을 짓는다. 짝이 없는 기호는 글자로 남는다(49차 BUG-062:
+   * `2 * 3 * 4` · `*.ts 와 *.js` 의 `*` 가 사라졌다). 답에서 흔한 글은 규칙보다 글자를 지킨다:
+   *   - 영문 · 숫자 사이의 `*` 하나(`a*b*c`), 숫자 사이의 `**`(`2**3**4`), 경로 무늬(`src/**\/*.ts`)는 강조가 아니다.
+   *   - 한글 · 한자 옆에서는 문장 부호가 있어도 붙인 것으로 본다(`**'설정'**을`).
+   *   - `_` 는 낱말의 경계에서만 연다 · 닫는다(`$_` · `{_` · `(_.x` · `__init__` 은 글자).
+   *   - `\` 는 글자다. 바로 뒤의 `*` · `_` · 백틱이 정말 강조 · 코드가 될 자리에서만 그것을 막고 사라진다(Windows 경로 · 정규식).
+   * 받는 글은 이미 HTML 이스케이프한 것이라 여기서 더하는 것은 정해진 태그뿐이다. 글 길이에 비례하는 시간만 쓴다.
+   */
+  const PUNCT = /[\p{P}\p{S}\u0000-\u001f]/u;
+  const CJK = /[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u3400-\u9fff\uac00-\ud7af]/;
+  const ALNUM = /[A-Za-z0-9]/;
+  const DIGIT = /[0-9]/;
+  const SLASH = /[/\\]/;
+  const UNDER_OPEN_AFTER = /[\s([{;,.:!?]/; // `_` 를 열 수 있는 앞 글자
+  const UNDER_OPEN_NOT_BEFORE = /[\s_.,:;!?)\]}=+\-/\\|]/; // 여는 `_` 뒤에 올 수 없는 글자
+  const UNDER_CLOSE_NOT_AFTER = /[\s_([{=+\-/\\|$]/; // 닫는 `_` 앞에 올 수 없는 글자
+  const WORD = /[\p{L}\p{N}_/\\]/u;
+
+  function delimiterRun(src, start, length) {
+    const ch = src[start];
+    const prev = start ? src[start - 1] : " ";
+    const after = start + length;
+    const next = src[after] ?? " ";
+    let open = false;
+    let close = false;
+    if (ch === "_") {
+      if (length === 1) {
+        open = (start === 0 || UNDER_OPEN_AFTER.test(prev)) && !UNDER_OPEN_NOT_BEFORE.test(next);
+        close = !UNDER_CLOSE_NOT_AFTER.test(prev) && !WORD.test(next);
+      }
+    } else {
+      const prevSpace = /\s/.test(prev);
+      const nextSpace = /\s/.test(next);
+      const prevPunct = PUNCT.test(prev);
+      const nextPunct = PUNCT.test(next);
+      open = !nextSpace && (!nextPunct || prevSpace || prevPunct || CJK.test(prev));
+      // `**` 는 열린 것만 닫으므로 앞 글자만 본다 — `**C#**language` · `**Note:**text`.
+      close = !prevSpace && (length > 1 || !prevPunct || nextSpace || nextPunct || CJK.test(next));
+      const inWord = ALNUM.test(prev) && ALNUM.test(next) && (length === 1 || (DIGIT.test(prev) && DIGIT.test(next)));
+      // 홀로 선 `.*`(`.\*` · `ls .*`)는 파일 무늬다.
+      const dotGlob = length === 1 && prev === "." && (start < 2 || /[\s/\\]/.test(src[start - 2]));
+      if (inWord || dotGlob || (SLASH.test(prev) && (SLASH.test(next) || next === "."))) {
+        open = false;
+        close = false;
+      } else if (next === "." && ALNUM.test(src[after + 1] ?? "")) {
+        close = false;
+      }
+    }
+    return { start, ch, length, left: length, open, close, opening: "", closing: "" };
+  }
+
+  // `literal` 은 `\` 로 막은 글자의 자리 — 기호가 아니므로 거기서 묶음이 갈린다.
+  function delimiterRuns(src, literal) {
+    const runs = [];
+    for (const m of src.matchAll(/\*+|_+/g)) {
+      let from = m.index;
+      for (let at = m.index; at <= m.index + m[0].length; at++) {
+        if (at < m.index + m[0].length && !literal.has(at)) continue;
+        if (at > from) runs.push(delimiterRun(src, from, at - from));
+        from = at + 1;
+      }
+    }
+    return runs;
+  }
+
+  // CommonMark 의 3 의 배수 규칙. `*` 하나와 둘은 짝이 아니다 — `**skill_mcp_* 3종**` 의 `*` 는 글자다.
+  const pairable = (opener, closer) =>
+    opener.length + closer.length !== 3
+    && (!(opener.close || closer.open) || (opener.length + closer.length) % 3 !== 0 || (opener.length % 3 === 0 && closer.length % 3 === 0));
+
+  // 열려 있는 것을 쌓아 두고 짝을 짓는다. 짝을 못 찾은 깊이(`bottom`)는 다시 훑지 않는다 — 기호가 많아도 한 번씩만 본다.
+  function pairRuns(runs) {
+    const stack = [];
+    const bottom = {};
+    let under = null; // `_` 는 바로 앞의 `_` 하고만 짝이 된다 — 사이에 `_` 가 있으면 이름이다.
+    for (const run of runs) {
+      const key = `${run.length % 3}${run.open}`;
+      while (run.close && run.left > 0) {
+        let at = -1;
+        if (run.ch === "_") {
+          if (under && stack[under.depth] === under) at = under.depth;
+        } else {
+          for (let i = stack.length - 1; i >= (bottom[key] || 0); i--) {
+            if (stack[i].ch === "*" && pairable(stack[i], run)) { at = i; break; }
+          }
+        }
+        if (at < 0) {
+          if (run.ch === "*") bottom[key] = stack.length;
+          break;
+        }
+        const opener = stack[at];
+        const use = opener.left >= 2 && run.left >= 2 ? 2 : 1;
+        const tag = use === 2 ? "strong" : "em";
+        opener.left -= use;
+        run.left -= use;
+        opener.opening = `<${tag}>${opener.opening}`;
+        run.closing += `</${tag}>`;
+        // 사이에 남은 기호는 버린다 — 태그가 어긋나게 겹치지 않는다.
+        stack.length = opener.left > 0 ? at + 1 : at;
+        for (const k in bottom) if (bottom[k] > stack.length) bottom[k] = stack.length;
+      }
+      const opens = run.open && run.left > 0;
+      if (run.ch === "_") under = opens ? run : null;
+      if (opens) {
+        run.depth = stack.length;
+        stack.push(run);
+      }
+    }
+  }
+
+  // `\*` · `\_` 가 있으면 `\` 가 없다고 치고 먼저 짝지어 본다. 거기서 쓰인 기호의 `\` 만 없앤다.
+  function unescapeDelimiters(src) {
+    const marks = []; // 막는 `\` 의 자리
+    for (const m of src.matchAll(/\\+/g)) {
+      const after = src[m.index + m[0].length];
+      const at = m.index + m[0].length - 1;
+      // `**C:\tmp\**` 의 끝 `\` 는 폴더 이름의 것이다 — `**` 앞에서는 낱말의 시작일 때만 막는다.
+      const guards = src[at + 2] !== after || /^[\s*_]?$/.test(src[at - 1] ?? "");
+      if (m[0].length % 2 && (after === "*" || after === "_") && guards) marks.push(at);
+    }
+    if (!marks.length) return { text: src, literal: new Set() };
+    const without = (dropped) => {
+      let text = "";
+      let last = 0;
+      for (const at of dropped) {
+        text += src.slice(last, at);
+        last = at + 1;
+      }
+      return text + src.slice(last);
+    };
+    const bare = without(marks);
+    const runs = delimiterRuns(bare, new Set());
+    pairRuns(runs);
+    const dropped = [];
+    let r = 0;
+    marks.forEach((at, i) => {
+      const pos = at - i; // `bare` 안에서 그 기호의 자리
+      while (runs[r].start + runs[r].length <= pos) r++;
+      if (runs[r].opening || runs[r].closing) dropped.push(at);
+    });
+    const literal = new Set();
+    let gone = 0;
+    for (const at of marks) {
+      if (dropped[gone] === at) literal.add(at - gone++);
+      else literal.add(at + 1 - gone);
+    }
+    return { text: without(dropped), literal };
+  }
+
+  function emphasizeRuns(source) {
+    const { text, literal } = unescapeDelimiters(source);
+    const runs = delimiterRuns(text, literal);
+    pairRuns(runs);
+    let out = "";
+    let last = 0;
+    for (const run of runs) {
+      out += text.slice(last, run.start) + run.closing + run.ch.repeat(run.left) + run.opening;
+      last = run.start + run.length;
+    }
+    return out + text.slice(last);
+  }
+
+  /*
+   * 한 줄 코드(`` `…` ``)를 떼어 둔다. 코드 안의 `\` 는 글자다. 코드 밖의 `\`…\`` 처럼 두 백틱을 다 막았을 때만
+   * `\` 를 없애고 백틱을 글자로 둔다 — 그 밖에는 `\` 가 그대로 보인다.
+   */
+  function stashCode(value, stash) {
+    const token = /(?<!\\)(\\+)`|`([^`\r\n]+)`/g;
+    const stop = /[`\r\n]/g;
+    let out = "";
+    let last = 0;
+    let partner = -1;
+    for (let m = token.exec(value); m; m = token.exec(value)) {
+      out += value.slice(last, m.index);
+      if (m[2] !== undefined) {
+        out += stash(`<code>${escapeHtml(m[2])}</code>`);
+        last = token.lastIndex;
+        continue;
+      }
+      const tick = m.index + m[1].length;
+      stop.lastIndex = tick + 1;
+      const next = m[1].length % 2 ? stop.exec(value) : null;
+      // 짝 백틱도 `\\` 로 막았을 때만 글자로 본다(`` \`x\` ``). 하나뿐이면 경로의 `\\` 뒤에서 코드가 열리는 것이다.
+      let slashes = 0;
+      if (next !== null && next[0] === "`") while (value[next.index - 1 - slashes] === "\\") slashes++;
+      const opens = slashes % 2 === 1 && next.index > tick + 1;
+      if (!opens && !(m[1].length % 2 && tick === partner)) {
+        out += m[1];
+        last = token.lastIndex = tick; // 이 백틱은 막히지 않았다
+        continue;
+      }
+      if (opens) partner = next.index;
+      out += m[1].slice(0, -1) + stash("`");
+      last = token.lastIndex;
+    }
+    return out + value.slice(last);
+  }
+
   function formatMarkdown(text) {
     let value = String(text ?? "");
     if ((value.match(/```/g) || []).length % 2 !== 0) {
@@ -68,19 +270,14 @@ window.ConnectFormatter = (() => {
     });
     value = value.replace(/```([^\n\r`]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
       const label = escapeHtml((lang || "code").trim() || "code");
-      return stashBlock(`<div class="code-wrap"><span class="code-lang">${label}</span><pre><code>${highlight(code)}</code></pre><button class="copy-code" data-copy-code>Copy</button></div>`);
+      return stashBlock(`<div class="code-wrap"><span class="code-lang">${label}</span><pre><code>${highlight(code)}</code></pre><button class="copy-code" data-copy-code>${escapeHtml(labels.copy)}</button></div>`);
     });
-    value = value.replace(/`([^`\r\n]+)`/g, (_, code) => stashInline(`<code>${escapeHtml(code)}</code>`));
+    value = stashCode(value, stashInline);
 
     const html = escapeHtml(value);
     const lines = html.split(/\r?\n/);
     const out = [];
-    // `_기울임_` 은 낱말 앞뒤에서만 — `snake_case` · `__init__` · 주소 속의 밑줄은 글자다.
-    const emphasize = (s) => s
-      .replace(/\*\*([^*\r\n]+)\*\*/g, "<strong>$1</strong>")
-      .replace(/(^|[^*])\*([^*\r\n]+)\*(?!\*)/g, "$1<em>$2</em>")
-      .replace(/~~(?=[^\s~])([^~\r\n]*[^\s~])~~/g, "<del>$1</del>")
-      .replace(/(^|[\s([{;,.:!?])_(?![\s_])([^_\r\n]*[^\s_])_(?![\p{L}\p{N}_/\\])/gu, "$1<em>$2</em>");
+    const emphasize = (s) => emphasizeRuns(s).replace(/~~(?=[^\s~])([^~\r\n]*[^\s~])~~/g, "<del>$1</del>");
     const renderInline = (s) => {
       // 링크는 먼저 떼어 둔다 — 주소 속의 `*` · `_` · `~` 가 강조로 바뀌면 주소가 달라진다.
       const links = [];
@@ -224,5 +421,5 @@ window.ConnectFormatter = (() => {
     }
   }
 
-  return { escapeHtml, formatMarkdown };
+  return { escapeHtml, formatMarkdown, labels };
 })();

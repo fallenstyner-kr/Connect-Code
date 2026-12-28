@@ -732,7 +732,7 @@
   chat.addEventListener("click", (event) => {
     const example = event.target && event.target.closest ? event.target.closest(".welcome-example") : null;
     if (!example) return;
-    input.value = example.textContent.trim();
+    input.focus(); input.select(); if (!document.execCommand("insertText", false, example.textContent.trim())) input.value = example.textContent.trim(); // Ctrl+Z 로 쓰던 글이 돌아온다
     autosize();
     input.focus();
   });
@@ -1935,7 +1935,7 @@
       case "incomplete":
         return "Task did not reach a final answer. Continue to resume from the saved state.";
       default:
-        return stopReason ? `Stop reason: ${stopReason}` : "Task stopped before a final answer.";
+        return "Task stopped before a final answer."; // 내부 사유 이름은 보이지 않는다 (49차 BUG-085).
     }
   }
 
@@ -3694,7 +3694,8 @@
     const mode = promptMode(event);
     // 실행 중의 중지 낱말(`/cancel` 등)은 일감이 아니라 중지 명령이다 — 말풍선도 "전달했습니다" 줄도 남기지 않고, 정지 안내는 호스트가 낸다 (4차 QA Q4-18).
     const stopWord = sending && !pendingFiles.length && STOP_WORD_PATTERN.test(text);
-    if (!stopWord) preserveAssistantOutputBeforeUserMessage();
+    // 도는 실행의 답 상자는 닫지 않는다 — 닫으면 뒤에 오는 `finalAnswer` 가 같은 답을 새 상자에 한 번 더 그렸다 (49차 BUG-034).
+    if (!sending && !runInFlight) preserveAssistantOutputBeforeUserMessage();
     const displayText = text + (pendingFiles.length ? `\nFiles: ${pendingFiles.map((file) => file.name).join(", ")}` : "");
     // 실행 중의 "지금 반영" 은 도는 실행에 들어가는 말이다 — 맨 아래 말풍선으로 두면 이후 출력이 전부 그 위에 쌓인다. 그 자리에 한 줄로 남긴다.
     const steering = sending && mode === "inject" && !stopWord;
@@ -3878,6 +3879,38 @@
     lastRunStreamEl = null;
   }
 
+  /**
+   * 보냈지만 아직 시작하지 않은 지시의 말풍선과 그 아래 빈 묶음. 새 대화 · 불러오기의 다시 그리기는 늦게 올 수 있어,
+   * 그 사이 보낸 지시를 지우면 질문이 화면에서 사라진다(49차 BUG-035).
+   */
+  function unsentBubbles() {
+    if (!sending) return [];
+    const kept = [];
+    for (const bubble of queuedBubbles) {
+      if (!bubble.isConnected || bubble._settled || bubble.classList.contains("msg-not-run")) continue;
+      const next = bubble.nextElementSibling;
+      const opened = next && next._ownerBubble === bubble ? next : null;
+      if (opened && opened.querySelector(".output-sequence").childElementCount) continue;
+      kept.push({ bubble, opened });
+    }
+    return kept;
+  }
+
+  /** 다시 그린 대화 아래에 `unsentBubbles` 를 되붙인다 — `streamStart.promptIds` 가 찾을 수 있게 기억에도 넣는다. */
+  function restoreUnsentBubbles(kept) {
+    if (!kept.length) return;
+    if (document.body.classList.contains("is-empty")) {
+      document.body.classList.remove("is-empty");
+      chat.innerHTML = "";
+    }
+    for (const { bubble, opened } of kept) {
+      chat.appendChild(bubble);
+      if (opened) chat.appendChild(opened);
+      queuedBubbles.push(bubble);
+    }
+    scrollToBottomForUser();
+  }
+
   /** 이 id 의 말풍선 — 대화에 없으면(지웠거나 다시 그렸다) null. */
   function bubbleForPrompt(promptId) {
     for (const el of chat.querySelectorAll(".msg-user")) if (el._promptId === promptId) return el;
@@ -3899,6 +3932,7 @@
       }
       queuedBubbles = queuedBubbles.filter((bubble) => bubble.isConnected && !owners.includes(bubble));
       const target = owners[owners.length - 1];
+      moveAheadOfWaiting(owners, target);
       // 한 실행으로 묶인 앞 지시들이 보낼 때 열어 둔 빈 묶음은 쓰이지 않는다 — 답은 마지막 말풍선 아래 하나에 그린다.
       for (const bubble of owners) {
         const opened = bubble.nextElementSibling;
@@ -3926,6 +3960,21 @@
       return;
     }
     if (!streamEl || userBubbleAfterStream()) startStream({ forceNew: true });
+  }
+
+  /**
+   * 화면의 순서를 실행 순서에 맞춘다. "바로 실행" 은 뒤에 기다리던 지시를 앞당기므로, 그 말풍선(과 미리 연 묶음)을
+   * 아직 기다리는 앞 지시들 위로 옮긴다 (49차 BUG-078).
+   */
+  function moveAheadOfWaiting(owners, target) {
+    const waiting = queuedBubbles.find((bubble) => bubble.isConnected && bubble.classList.contains("msg-queued")
+      && bubble.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING);
+    if (!waiting) return;
+    for (const bubble of owners) {
+      const opened = bubble.nextElementSibling;
+      chat.insertBefore(bubble, waiting);
+      if (opened && opened._ownerBubble === bubble) chat.insertBefore(opened, waiting);
+    }
   }
 
   /** 지금의 답 묶음 뒤에 사용자 말풍선이 있나 — 있으면 다음 실행의 출력은 그 아래 새 묶음으로 가야 한다. */
@@ -4000,6 +4049,20 @@
       input.classList.remove("vim-normal");
     }
   });
+  /*
+   * 더블클릭의 둘째 클릭은 버린다 (49차 BUG-079). 중지 단추는 누르면 사라져 그 자리에 온 첨부 단추가 둘째 클릭을 받아
+   * 파일 선택 창이 열렸고, 내보내기는 저장 창이 둘 떴다.
+   */
+  let singleShotClicked = false;
+  document.addEventListener("click", (event) => {
+    if (event.detail > 1 && singleShotClicked) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    const button = event.target && event.target.closest ? event.target.closest("button") : null;
+    singleShotClicked = Boolean(button && (button.id === "stopButton" || button.id === "exportButton"));
+  }, true);
   sendButton.addEventListener("click", send);
   stopButton.addEventListener("click", () => {
     ConnectMessaging.post("stopGeneration");
@@ -4145,7 +4208,8 @@
       case "optionalUi":
         configureOptionalUi(msg.value);
         break;
-      case "restoreMessages":
+      case "restoreMessages": {
+        const unsent = unsentBubbles();
         resetOutputSequence();
         resetAssistantPanel();
         resetCardCounters();
@@ -4159,8 +4223,12 @@
           chat.innerHTML = welcomeHtml();
         }
         scrollToBottomForUser(); // 대화를 새로 그렸다 — 자동 스크롤이 꺼져 있어도 끝에서 시작한다.
+        if (msg.notice) appendHostNotice(msg.notice);
+        restoreUnsentBubbles(unsent);
         break;
-      case "clearChat":
+      }
+      case "clearChat": {
+        const unsent = unsentBubbles();
         resetOutputSequence();
         resetAssistantPanel();
         resetCardCounters();
@@ -4168,7 +4236,9 @@
         document.body.classList.add("is-empty");
         chat.innerHTML = welcomeHtml();
         setAutoScrollPaused(false);
+        restoreUnsentBubbles(unsent);
         break;
+      }
       case "sessionTitle":
         renderChatTitle(msg.title);
         break;
@@ -4188,6 +4258,12 @@
         renderSessionList(Array.isArray(msg.sessions) ? msg.sessions : []);
         break;
       case "focusInput":
+        // 대기하던 지시가 돌아올 때는 첨부도 함께 온다 — 지금 붙여 둔 것 앞에, 대기한 순서대로 놓는다 (49차 BUG-033).
+        if (Array.isArray(msg.restoreFiles) && msg.restoreFiles.length) {
+          pendingFiles = [...msg.restoreFiles, ...pendingFiles];
+          renderAttachments();
+          if (!msg.restoreText && !msg.notice) break;
+        }
         // 보내지 못한 글을 입력칸으로 되돌린다 — 그 사이 친 글이 있으면 그 앞에 놓는다. 사용자가 부른 것이 아니라 포커스는 옮기지 않는다 (2026-11-04 QA BUG-013 · BUG-017).
         if (msg.restoreText) {
           dropReturnedBubbles(msg.restoreText, msg.restoredPromptIds);
@@ -4277,7 +4353,7 @@
       case "configNotice":
         renderConfigNotice(msg.changes || []);
         break;
-      case "sessionRestored":
+      case "sessionRestored": {
         /*
          * chat 을 비우는 다른 두 자리(restoreMessages · clearChat)처럼 실행 상태도 비운다 (검토 L-5). 비우지 않으면
          * `streamEl` 이 떨어진 article 을 가리킨 채 남아, 다음 `streamStart` 가 새 article 을 만들지 않고 그 답이
@@ -4287,6 +4363,7 @@
         if (msg.rewind && applySessionRewind(msg.rewind)) break;
         // 다른 대화로 바뀌었다 — 그 대화의 이름(빈 글이면 앱 이름). `title` 필드가 없는 옛 호스트면 머리글을 그대로 둔다(재검토 L-k).
         if (msg.title !== undefined) renderChatTitle(msg.title);
+        const unsent = unsentBubbles();
         resetOutputSequence();
         resetAssistantPanel();
         resetCardCounters();
@@ -4300,7 +4377,9 @@
           chat.innerHTML = welcomeHtml();
         }
         scrollToBottomForUser();
+        restoreUnsentBubbles(unsent);
         break;
+      }
       case "runtimeEvent":
         renderLegacyRuntimeEvent(msg.event);
         break;

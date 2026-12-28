@@ -15,6 +15,11 @@
 use connect_engine::{agent, args, config, doctor, i18n, provider, session, startup_prof, webview};
 
 fn main() {
+    connect_engine::control::note_engine_start();
+    #[cfg(windows)]
+    if let Some(code) = connect_engine::desktop::windows::apps::run_open_helper() {
+        std::process::exit(code);
+    }
     startup_prof::begin();
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
@@ -85,20 +90,38 @@ fn exit_code_of(finished_ok: bool) -> i32 {
     }
 }
 
+/// 설정 파일의 언어, `auto` 면 호스트가 알려 준 언어를 쓴다. 둘 다 없으면 그대로 둔다.
+fn use_ui_language(config: &Option<std::path::PathBuf>, host: Option<&str>) {
+    if let Some(language) = config::peek_language(config).or(host.map(|_| config::Language::Auto)) {
+        i18n::set_ui_language(language, host.unwrap_or(""));
+    }
+}
+
 async fn run(argv: Vec<String>) -> anyhow::Result<()> {
     let mut args = match args::CliArgs::parse(&argv) {
         Ok(a) => a,
         Err(e) => {
+            let given = |name: &str| {
+                let at = argv.iter().position(|a| a == name || a.strip_prefix(name).is_some_and(|rest| rest.starts_with('=')))?;
+                argv[at].split_once('=').map(|(_, value)| value.to_string()).or_else(|| argv.get(at + 1).cloned())
+            };
+            use_ui_language(&given("--config").map(Into::into), given("--host-language").as_deref());
             // 원본: 파싱 실패는 stderr 에 내고 exit 2.
-            eprint!("{}\n", i18n::localize(&e.0));
+            eprintln!("{}", e.message());
             std::process::exit(2);
         }
     };
+    // 설정을 읽다가 나오는 안내 · 오류도 사용자가 고른 언어로 — 파일의 언어 값만 먼저 읽는다.
+    use_ui_language(&args.config, args.host_language.as_deref());
     // 사람이 터미널에서 직접 실행하면 JSON 이벤트 대신 읽을 수 있는 출력을 낸다(35차 BUG-035).
     // 파이프·리다이렉트(호스트·스크립트)나 `--output-format` 지정은 그대로 JSON 이다.
     {
         use std::io::IsTerminal;
         let explicit = argv.iter().any(|a| a == "--output-format" || a.starts_with("--output-format="));
+        // `sessions list` 의 기본은 탭으로 나눈 표다 — JSON 은 달라고 할 때만.
+        if !explicit && args.command == "sessions" {
+            args.output_format = "tty".into();
+        }
         if !explicit
             && matches!(args.command.as_str(), "run" | "doctor" | "models")
             && std::io::stdout().is_terminal()
@@ -117,6 +140,18 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
     if args.version || matches!(c, "--version" | "-v" | "-V" | "version") {
         println!("connect-code-cli {}", args::VERSION);
         return Ok(());
+    }
+    // 모르는 명령은 모르는 옵션처럼 한 줄과 exit 2 — `help 오타` · `오타 --help` 도 같다.
+    let named = if c == "help" { args.help_target.as_deref() } else { Some(c) };
+    if let Some(name) = named.filter(|name| !name.is_empty() && !args::is_command(name)) {
+        eprintln!(
+            "{}",
+            i18n::tr(
+                &format!("알 수 없는 명령입니다: {name}. `connect-code-cli help` 로 명령 목록을 보세요."),
+                &format!("Unknown command: {name}. Run `connect-code-cli help` to see the commands."),
+            )
+        );
+        std::process::exit(2);
     }
     let help_target = if c == "help" {
         args.help_target.clone()
@@ -166,6 +201,17 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
             // 먼저** 둔다 (원본 주석 실측: 하지 않을 실행에 먼저 겁을 주는 것이 이상하다).
             // help 가 이미 광고한 규칙("Empty input is refused (exit 2)") 이 여기다 — 종전 것은
             // agent.rs 의 bail (exit 1) 만 잡고 있었고 경고가 먼저 나왔다 (A-1 차분 실측).
+            // 둘 다 주면 하나가 말없이 버려진다 — 보내기 전에 거절한다.
+            if args.prompt_file.is_some() && !args.prompt.as_deref().unwrap_or("").trim().is_empty() {
+                eprintln!(
+                    "{}",
+                    i18n::tr(
+                        "--prompt-file 과 지시 글(또는 -)은 함께 줄 수 없습니다. 하나만 주세요. 아무것도 보내지 않았습니다.",
+                        "--prompt-file cannot be combined with a prompt text or `-`. Give one of them. Nothing was sent.",
+                    )
+                );
+                std::process::exit(2);
+            }
             if args.prompt_file.is_none()
                 && args.prompt.as_deref().unwrap_or("").trim().is_empty()
             {
@@ -184,7 +230,7 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
             }
             // RC-6 · RC-11(실행 QA 4차): 답할 수 없는 조종 채널 · 폴더인 세션 경로는 보내기 전에 exit 2.
             if let Err(e) = args.validate_run_options() {
-                eprintln!("{}", i18n::localize(&e.0));
+                eprintln!("{}", e.message());
                 std::process::exit(2);
             }
             // QA-36 BUG-001: 명시된 `--cwd` 가 존재하지 않으면 AUTO 경고를 내기 전에 즉시 실패한다.
@@ -248,13 +294,8 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
         "ui-agent-manager" => ui_agent_manager(&args).await,
         "agents" => agents_cli(&args).await,
         "sessions" => sessions(&args),
-        other => {
-            // 원본 `main.ts:504` — 오타에 **사용법을 함께** 낸다 (stderr 한 줄 + printHelp), exit 1.
-            // 종전 것은 bail! 만 냈다 (exit 코드는 같지만 사용법이 없다).
-            eprintln!("{}\n", i18n::localize(&format!("Unknown command: {other}")));
-            print!("{}", args::print_help());
-            std::process::exit(1);
-        }
+        // 위에서 걸렀다 — `args::COMMANDS` 에만 있고 여기 없는 이름이 생기면 알린다.
+        other => anyhow::bail!("Unknown command: {other}"),
     }
 }
 
@@ -264,9 +305,15 @@ async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
     i18n::set_ui_language(settings.language, args.host_language.as_deref().unwrap_or(""));
     settings.select_profile(args)?;
     settings.apply_cli(args);
+    if let Some(why) = settings.mode_problem() {
+        eprintln!("connect-engine: {why}");
+    }
     let provider = provider::Provider::connect(&settings);
     // 엔드포인트 도달 판정 — 원본 `probeProvider()`.
-    let probe = provider.probe().await;
+    let mut probe = provider.probe().await;
+    if let Some(raw) = probe.error.as_deref().filter(|raw| raw.contains("builder error")) {
+        probe.error = agent::unsent_text(raw, &settings.base_url);
+    }
     if settings.model.trim().is_empty() && !probe.models.is_empty() {
         let active_prof = settings
             .raw
@@ -303,6 +350,12 @@ async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
             "toolAvailability".into(),
             connect_engine::tools::tool_availability(&settings.raw, &session::effective_cwd(&args.cwd)),
         );
+        // 공유 `.env` 에 적었지만 쓰이지 않는 값 — 도움말과 같은 말을 한다.
+        let mut ignored = connect_engine::env_vars::shared_env_warnings(&connect_engine::env_vars::load_shared_env_file());
+        ignored.extend(settings.mode_problem().map(str::to_string));
+        if !ignored.is_empty() {
+            obj.insert("envWarnings".into(), serde_json::json!(ignored));
+        }
     }
     // 26차 QA(2026-12-06, UX-01): `--output-format tty` 를 줘도 doctor 는 그동안 그 값을
     // 무시하고 늘 raw JSON만 냈다 — `--help`가 이미 약속하는 "첫 줄 doctor: ok/attention" 은
@@ -310,6 +363,7 @@ async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
     // JSON뿐). 스크립트/CI가 기대하는 기존 JSON 출력(기본값 `json`)은 그대로 둔다 — `tty`를
     // 명시한 사람에게만 사람이 읽을 요약을 낸다.
     if args.output_format == "tty" {
+        // `.env` 경고는 설정을 읽을 때 stderr 로 이미 알렸다.
         print!("{}", doctor::doctor_text_summary(&out));
     } else {
         println!("{}", out);
@@ -328,7 +382,8 @@ async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
 /// `set-api-key [--profile <id>]` — 표준입력 한 줄을 공용 시크릿 저장소에 저장한다. 키는 인자·화면에 나오지 않는다.
 fn set_api_key(args: &args::CliArgs) -> anyhow::Result<()> {
     use std::io::{BufRead, IsTerminal};
-    if let Ok(s) = config::Settings::load_silent(&args.config) {
+    let settings = config::Settings::load_silent(&args.config).ok();
+    if let Some(s) = &settings {
         i18n::set_ui_language(s.language, args.host_language.as_deref().unwrap_or(""));
     }
     if std::io::stdin().is_terminal() {
@@ -342,23 +397,81 @@ fn set_api_key(args: &args::CliArgs) -> anyhow::Result<()> {
         eprintln!("{}", i18n::localize("no key was received on standard input"));
         std::process::exit(2);
     }
-    let mut store = config::SecretStore::load_shared();
     let name = config::profile_api_key_name(args.profile.as_deref().unwrap_or(""));
-    store.set(&name, key);
-    store.save_shared()?;
-    println!("API key saved{} (not displayed).", args.profile.as_deref().map(|p| format!(" for profile {p}")).unwrap_or_default());
+    // 어느 서버에 넣은 키인지 적어 다른 서버로 가지 않게 한다: `--base-url` > `--profile` 의 주소 > 설정의 서버.
+    let flagged = args.base_url.clone().or_else(|| args.server.clone()).filter(|u| !u.trim().is_empty());
+    let server = flagged.or_else(|| {
+        let s = settings.as_ref()?;
+        match args.profile.as_deref() {
+            Some(wanted) => s.raw.get("profiles")?.as_array()?.iter()
+                .find(|p| ["id", "name", "label"].iter().any(|k| p[*k].as_str() == Some(wanted)))?["baseUrl"]
+                .as_str()
+                .map(str::to_string),
+            None => s.file_server.clone(),
+        }
+    });
+    config::KeyPlace::Shared.update(|store| {
+        store.set(&name, key);
+        if let Some(server) = &server {
+            store.bind_key(&name, server);
+        }
+        true
+    })?;
+    // 지운 적이 있는 키를 다시 넣었으면 설정 폴더의 지운 목록에서도 뺀다.
+    if let Some(dir) = args.config.as_deref().and_then(std::path::Path::parent).filter(|d| !d.as_os_str().is_empty()) {
+        config::KeyPlace::Folder(dir.to_path_buf()).update(|beside| beside.forget_removed(key))?;
+    }
+    let profile = args.profile.as_deref().unwrap_or("");
+    println!(
+        "{}",
+        if profile.is_empty() {
+            i18n::tr("API 키를 저장했습니다(값은 보이지 않습니다).", "API key saved (not displayed).")
+        } else {
+            i18n::tr(
+                &format!("프로필 {profile} 의 API 키를 저장했습니다(값은 보이지 않습니다)."),
+                &format!("API key saved for profile {profile} (not displayed)."),
+            )
+        }
+    );
+    if server.is_none() {
+        println!(
+            "{}",
+            i18n::tr(
+                "서버 주소를 적지 않고 저장했습니다. 이 키는 서버 주소를 정하고 처음 실행할 때 그 서버용으로 기록합니다. 지금 정하려면 `--base-url` 을 함께 주어 저장해 주세요.",
+                "Saved without a server address. The key is recorded for the server of the first run after you choose one; pass `--base-url` to choose it now.",
+            )
+        );
+    }
+    if let Some(server) = &server {
+        println!(
+            "{}",
+            i18n::tr(
+                &format!("이 키는 {} 에만 보냅니다. 다른 서버의 키는 `--base-url` 을 함께 주어 저장해 주세요.", config::server_origin(server)),
+                &format!("It is sent only to {}. Pass `--base-url` to save a key for another server.", config::server_origin(server)),
+            )
+        );
+    }
     Ok(())
 }
 
 async fn models(args: &args::CliArgs) -> anyhow::Result<()> {
     let mut settings = config::Settings::load(&args.config)?;
+    i18n::set_ui_language(settings.language, args.host_language.as_deref().unwrap_or(""));
     settings.select_profile(args)?;
     settings.apply_cli(args);
     let provider = provider::Provider::connect(&settings);
     let models = provider
         .list_models()
         .await
-        .map_err(|e| anyhow::anyhow!("모델 목록을 가져오지 못했습니다: {e}"))?;
+        .map_err(|e| {
+            let raw = e.to_string();
+            let why = match agent::unsent_text(&raw, &settings.base_url) {
+                Some(text) if raw.contains("builder error") => text,
+                Some(text) => format!("{text} ({raw})"),
+                None => raw,
+            };
+            anyhow::anyhow!("{}: {why}", i18n::tr("모델 목록을 가져오지 못했습니다", "Could not get the model list"))
+        })?;
     // U-4: `--output-format tty` 는 한 줄에 모델 하나(사람이 읽기용). 기본 JSON 은 스크립트 호환을 위해 그대로.
     if args.output_format == "tty" {
         for m in &models {
@@ -473,6 +586,10 @@ fn sessions(args: &args::CliArgs) -> anyhow::Result<()> {
                     .map(|c| session::normalized_workspace_path(&c.to_string_lossy()))
             };
             let rows = session::list_conversations(&file);
+            // 까닭은 읽으면서 stderr 에 알렸다 — "No sessions." 는 사실이 아니다.
+            if rows.is_empty() && !session::is_readable(&file) {
+                std::process::exit(1);
+            }
             let kept: Vec<&serde_json::Value> = match &args.cwd {
                 Some(cwd) => {
                     let want = session::normalized_workspace_path(&cwd.to_string_lossy());
@@ -495,6 +612,21 @@ fn sessions(args: &args::CliArgs) -> anyhow::Result<()> {
                     rows.len()
                 );
             }
+            if args.output_format == "json" {
+                let list: Vec<serde_json::Value> = kept
+                    .iter()
+                    .map(|r| {
+                        let mut row = (*r).clone();
+                        row["file"] = serde_json::json!(file.display().to_string());
+                        if row.get("workspaceRoot").and_then(|v| v.as_str()).is_none() {
+                            row["workspaceRoot"] = serde_json::json!(store_workspace);
+                        }
+                        row
+                    })
+                    .collect();
+                println!("{}", serde_json::json!(list));
+                return Ok(());
+            }
             for r in &kept {
                 println!(
                     "{}\t{}\t{}\t{}",
@@ -508,13 +640,15 @@ fn sessions(args: &args::CliArgs) -> anyhow::Result<()> {
                 );
             }
             if kept.is_empty() {
-                println!("No sessions.");
+                println!("{}", i18n::tr("대화가 없습니다.", "No sessions."));
             }
+            tell_damaged_chat_file(&file);
             Ok(())
         }
         Some("new") => {
-            let id = session::start_new_conversation(&file)?;
-            println!("새 대화를 시작했습니다: {id}");
+            let id = session::start_new_conversation(&file).map_err(|e| why_not_changed(&file, e))?;
+            println!("{}", i18n::tr(&format!("새 대화를 시작했습니다: {id}"), &format!("Started a new conversation: {id}")));
+            tell_damaged_chat_file(&file);
             Ok(())
         }
         Some("export") => {
@@ -532,16 +666,21 @@ fn sessions(args: &args::CliArgs) -> anyhow::Result<()> {
                     }
                 };
                 let first = if detail.starts_with("ENOENT") {
-                    "대화 파일이 없습니다"
+                    i18n::tr("대화 파일이 없습니다", "There is no conversation file")
+                } else if session::is_held_now(&file) {
+                    i18n::tr("다른 프로그램이 대화 파일을 잡고 있어 읽을 수 없습니다", "Another program is holding the conversation file, so it cannot be read")
                 } else {
-                    "대화 파일을 읽을 수 없습니다(형식이 깨졌을 수 있습니다)"
+                    i18n::tr("대화 파일을 읽을 수 없습니다(형식이 깨졌을 수 있습니다)", "The conversation file cannot be read (it may be damaged)")
                 };
                 let shown_path = file.display().to_string();
                 eprintln!("{}: {}", first, shown_path);
-                eprintln!("내보낼 대화를 --session 으로 지정하거나, sessions list 로 있는 대화를 확인하세요.");
+                eprintln!("{}", i18n::tr(
+                    "내보낼 대화를 --session 으로 지정하거나, sessions list 로 있는 대화를 확인하세요.",
+                    "Name the conversation to export with --session, or see which ones exist with `sessions list`.",
+                ));
                 eprintln!("({detail})");
                 std::process::exit(1);
- };
+            };
             let mut rec = session::export_clean_record(&rec);
             // BUG-001(47차 QA): 영어를 고른 경우에만 내보내는 사본의 중단 표식을 바꾼다. `auto` 는 저장된 안내 글의
             // 언어를 알 수 없어 `--host-language` 가 영어일 때만 바꾼다.
@@ -557,9 +696,21 @@ fn sessions(args: &args::CliArgs) -> anyhow::Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("Unknown sessions command.");
+            eprintln!("{}", i18n::tr("없는 sessions 명령입니다. 쓸 수 있는 것: list, new, export", "Unknown sessions command. Use one of: list, new, export"));
             std::process::exit(1);
         }
+    }
+}
+
+/// 대화를 바꾸지 못한 까닭 — 다른 프로그램이 파일을 잡고 있으면 Windows 의 오류 글 대신 그렇게 말한다.
+fn why_not_changed(file: &std::path::Path, error: std::io::Error) -> anyhow::Error {
+    session::held_reason(file, &error).map_or_else(|| error.into(), anyhow::Error::msg)
+}
+
+/// 비었거나 손상된 대화 파일을 읽었으면 터미널에도 알린다 — 말없이 빈 목록이 되면 안 된다.
+fn tell_damaged_chat_file(file: &std::path::Path) {
+    if let Some(message) = session::take_corrupt_notice(file) {
+        eprintln!("[session] {message}");
     }
 }
 
@@ -570,6 +721,7 @@ fn ui_sessions(args: &args::CliArgs) -> anyhow::Result<()> {
         .unwrap_or_else(|| session::default_session_file(&args.cwd));
     // 원본 `ui-sessions` 는 `SessionView.listSessions` 가 그린 한 줄이다.
     connect_engine::session_view::SessionView::new(&file).list_sessions();
+    tell_damaged_chat_file(&file);
     Ok(())
 }
 
@@ -584,7 +736,7 @@ fn ui_session(args: &args::CliArgs) -> anyhow::Result<()> {
     // (`clearChat` → `restoreMessages`).
     match action {
         "new" => {
-            session::start_new_conversation(&file)?;
+            session::start_new_conversation(&file).map_err(|e| why_not_changed(&file, e))?;
         }
         "restore" => {}
         "load" => {
@@ -593,7 +745,7 @@ fn ui_session(args: &args::CliArgs) -> anyhow::Result<()> {
                 eprintln!("ui-session load requires a session id");
                 std::process::exit(2);
             }
-            if !session::activate_conversation(&file, id)? {
+            if !session::activate_conversation(&file, id).map_err(|e| why_not_changed(&file, e))? {
                 anyhow::bail!("unknown session id: {id}");
             }
         }
@@ -611,34 +763,27 @@ fn ui_session(args: &args::CliArgs) -> anyhow::Result<()> {
                 std::process::exit(2);
             }
             let title = decoded_title.unwrap();
-            match session::rename_conversation(&file, id, &title) {
-                Ok(true) => {}
-                Ok(false) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "type": "sessionRenameFailed",
-                            "message": "대화를 찾지 못해 이름을 바꾸지 못했습니다.",
-                        })
-                    );
+            let failed = match session::rename_conversation(&file, id, &title) {
+                Ok(true) => None,
+                Ok(false) => Some(i18n::tr("대화를 찾지 못해 이름을 바꾸지 못했습니다.", "The conversation was not found, so it was not renamed.")),
+                Err(e) => Some(session::held_reason(&file, &e).unwrap_or_else(|| {
+                    i18n::tr("대화 파일에 쓰지 못해 이름을 바꾸지 못했습니다.", "The conversation file could not be written, so the conversation was not renamed.")
+                })),
+            };
+            // 읽지도 못하면 목록과 제목이 비어 보인다 — 화면에 있는 것을 그대로 둔다.
+            if failed.is_none() || session::is_readable(&file) {
+                connect_engine::session_view::SessionView::new(&file).list_sessions();
+                let active_title = session::active_conversation_title(&file);
+                let mut title_msg = serde_json::json!({ "type": "sessionTitle" });
+                if let Some(t) = active_title {
+                    title_msg["title"] = serde_json::json!(t);
                 }
-                Err(_) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "type": "sessionRenameFailed",
-                            "message": "대화 파일에 쓰지 못해 이름을 바꾸지 못했습니다.",
-                        })
-                    );
-                }
+                println!("{}", title_msg);
             }
-            connect_engine::session_view::SessionView::new(&file).list_sessions();
-            let active_title = session::active_conversation_title(&file);
-            let mut title_msg = serde_json::json!({ "type": "sessionTitle" });
-            if let Some(t) = active_title {
-                title_msg["title"] = serde_json::json!(t);
+            // 새 목록을 그리면 앞의 안내가 지워진다 — 까닭은 맨 뒤에 보낸다.
+            if let Some(message) = failed {
+                println!("{}", serde_json::json!({ "type": "sessionRenameFailed", "message": message }));
             }
-            println!("{}", title_msg);
             return Ok(());
         }
         "delete" => {
@@ -647,7 +792,7 @@ fn ui_session(args: &args::CliArgs) -> anyhow::Result<()> {
                 eprintln!("ui-session delete requires a session id");
                 std::process::exit(2);
             }
-            if !session::delete_conversation(&file, id)? {
+            if !session::delete_conversation(&file, id).map_err(|e| why_not_changed(&file, e))? {
                 anyhow::bail!("unknown session id: {id}");
             }
             connect_engine::session_view::SessionView::new(&file).list_sessions();
@@ -662,7 +807,7 @@ fn ui_session(args: &args::CliArgs) -> anyhow::Result<()> {
                 eprintln!("ui-session pin requires a session id");
                 std::process::exit(2);
             }
-            if session::toggle_pin_conversation(&file, id)?.is_none() {
+            if session::toggle_pin_conversation(&file, id).map_err(|e| why_not_changed(&file, e))?.is_none() {
                 anyhow::bail!("unknown session id: {id}");
             }
             connect_engine::session_view::SessionView::new(&file).list_sessions();
@@ -677,6 +822,7 @@ fn ui_session(args: &args::CliArgs) -> anyhow::Result<()> {
     for line in connect_engine::session_view::SessionView::new(&file).switch_messages(action) {
         println!("{line}");
     }
+    tell_damaged_chat_file(&file);
     Ok(())
 }
 fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
@@ -847,7 +993,14 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
 /// 사람이 쓰는 CLI — `agents [list|test <id>|validate]` (계획서 Phase 3). 호스트용 JSON 브리지는 `ui-agent-manager`.
 async fn agents_cli(args: &args::CliArgs) -> anyhow::Result<()> {
     use connect_engine::agent_manager;
-    let mut settings = config::Settings::load(&args.config).ok();
+    let loaded = config::Settings::load(&args.config);
+    // 설정을 읽지 못한 채 기본 서버를 점검하면 엉뚱한 서버에 "정상" 이라고 한다.
+    if args.agent_manager_action.as_deref().is_some_and(|action| action.trim().eq_ignore_ascii_case("test")) {
+        if let Err(why) = loaded {
+            return Err(why);
+        }
+    }
+    let mut settings = loaded.ok();
     i18n::set_ui_language(
         settings.as_ref().map(|s| s.language).unwrap_or(config::Language::Auto),
         args.host_language.as_deref().unwrap_or(""),
@@ -905,7 +1058,13 @@ async fn agents_cli(args: &args::CliArgs) -> anyhow::Result<()> {
             if ok { Ok(()) } else { std::process::exit(1) }
         }
         other => {
-            eprintln!("Unknown agents action: {other} (expected list|test <id>|validate)");
+            eprintln!(
+                "{}",
+                i18n::tr(
+                    &format!("모르는 agents 동작: {other} (list | test <id> | validate 가운데 하나)"),
+                    &format!("Unknown agents action: {other} (expected list|test <id>|validate)"),
+                )
+            );
             std::process::exit(2);
         }
     }

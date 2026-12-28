@@ -25,10 +25,32 @@ pub const STOP: &str = "stop";
 pub const SESSION_END: &str = "sessionEnd";
 /// 이 앱이 실행하는 이벤트 전부 — 그 밖의 이벤트는 사용자 훅 파일이면 안내만 하고, 플러그인이면 담지 않는다.
 const RUNNABLE_EVENTS: [&str; 6] = [USER_PROMPT_SUBMIT, PRE_TOOL_USE, POST_TOOL_USE, SESSION_START, STOP, SESSION_END];
+/// Claude Code 에는 있지만 이 앱이 실행하지 않는 이벤트 — 엔진을 켤 때 한 번만 알린다(그 밖의 이름은 오타로 보고 실행마다 알린다).
+const UNRUN_CLAUDE_EVENTS: [&str; 8] = [
+    "Notification", "PermissionRequest", "PostCompact", "PostToolUseFailure", "PreCompact", "Setup", "SubagentStart", "SubagentStop",
+];
 
 /// 훅 하나의 기본 제한 시간과, 훅 정의로 늘릴 수 있는 상한(초).
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const MAX_TIMEOUT_SECS: u64 = 600;
+
+/// 49차 BUG-021: 읽지 못한 부분을 알리는 말.
+fn no_command(event: Option<&str>, index: usize) -> String {
+    let at = event.map(|e| format!("\"{e}\" ")).unwrap_or_default();
+    let n = index + 1;
+    crate::i18n::tr(
+        &format!("{at}{n}번째 항목에 실행할 \"command\"(글자) 가 없습니다"),
+        &format!("{at}entry {n} has no \"command\" string to run"),
+    )
+}
+
+fn not_a_list(name: &str) -> String {
+    crate::i18n::tr(&format!("\"{name}\" 은 목록 [ ... ] 이어야 합니다"), &format!("\"{name}\" must be a list [ ... ]"))
+}
+
+fn unknown_key(key: &str) -> String {
+    crate::i18n::tr(&format!("알 수 없는 항목 \"{key}\""), &format!("unknown key \"{key}\""))
+}
 
 /// 훅 정의가 어디에서 왔는가.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -155,6 +177,8 @@ pub struct HookExecutor {
     /// 실패한 파일 경로를 모아 두고, 호출부(`agent.rs`)가 `corrupt_session_notice`와
     /// 같은 방식으로 경고 카드를 띄운다.
     parse_errors: Vec<String>,
+    /// 이 앱이 돌리지 않는 종류(`type`)의 훅 — `이벤트(종류)`. 틀린 설정이 아니라 한 번만 알린다.
+    skipped_types: Vec<String>,
 }
 
 impl HookExecutor {
@@ -163,10 +187,97 @@ impl HookExecutor {
         &self.parse_errors
     }
 
+    /// 49차 BUG-021: 실행마다 알릴 것 — 읽지 못한 훅 파일과 알 수 없는 이벤트 이름.
+    /// 말없이 넘기면 도구를 막는 훅이 꺼진 줄 모른다.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .parse_errors
+            .iter()
+            .map(|err| {
+                let err = crate::exec_log::redact_command_line(err);
+                crate::i18n::tr(
+                    &format!("훅 설정에 읽지 못한 부분이 있습니다. 그 부분의 훅은 실행되지 않습니다: {err}\n파일을 고친 뒤 `/hooks` 로 확인하세요."),
+                    &format!("Part of the hook settings could not be read, so those hooks do not run: {err}\nFix the file, then check with `/hooks`."),
+                )
+            })
+            .collect();
+        if !out.is_empty() && !self.hooks.iter().any(|h| RUNNABLE_EVENTS.contains(&h.event.as_str())) {
+            out.push(crate::i18n::tr("지금 켜져 있는 훅이 하나도 없습니다.", "No hook is active now."));
+        }
+        let unknown: Vec<&str> = self.unsupported_events().into_iter().filter(|e| !UNRUN_CLAUDE_EVENTS.contains(e)).collect();
+        if !unknown.is_empty() {
+            let events = unknown.iter().map(|e| if e.is_empty() { "\"\"" } else { e }).collect::<Vec<_>>().join(", ");
+            let known = RUNNABLE_EVENTS.join(" · ");
+            out.push(crate::i18n::tr(
+                &format!("알 수 없는 훅 이벤트라 실행되지 않습니다: {events}. 이름을 확인하세요(쓸 수 있는 이름: {known})."),
+                &format!("Unknown hook event, so these hooks never run: {events}. Check the name (supported: {known})."),
+            ));
+        }
+        out
+    }
+
+    /// 사용자 · 작업 폴더 설정에 있지만 지원하지 않는 종류의 훅(`prompt` · `agent` · `http` 등).
+    pub fn unsupported_types(&self) -> &[String] {
+        &self.skipped_types
+    }
+
+    /// Claude Code 의 이벤트지만 이 앱이 실행하지 않는 것 — 엔진을 켤 때 한 번 알린다.
+    pub fn unrun_claude_events(&self) -> Vec<&str> {
+        self.unsupported_events().into_iter().filter(|e| UNRUN_CLAUDE_EVENTS.contains(e)).collect()
+    }
+
+    /// `/hooks` 의 "내 훅" 부분 — 읽은 훅마다 이벤트 · matcher · 명령 · 상태, 읽지 못한 파일(49차 BUG-021).
+    pub fn describe(workspace: &Path, settings: &crate::config::Settings) -> String {
+        use crate::i18n::tr;
+        if !settings.raw_bool("hooks.enabled", true) {
+            return tr("내 훅: 설정 `hooks.enabled` 가 꺼져 있어 훅을 읽지 않습니다.", "Your hooks: the setting `hooks.enabled` is off, so no hook is loaded.");
+        }
+        let ex = Self::load_with_settings(workspace, settings);
+        let trust = crate::exec_trust::ExecTrust::load();
+        let read_only = settings.permission_mode == crate::config::PermissionMode::ReadOnly;
+        let mut lines = vec![if ex.hooks.is_empty() {
+            tr("내 훅: 켜져 있는 훅이 없습니다.", "Your hooks: none are active.")
+        } else {
+            tr(&format!("내 훅 ({}개):", ex.hooks.len()), &format!("Your hooks ({}):", ex.hooks.len()))
+        }];
+        for hook in &ex.hooks {
+            let state = if !RUNNABLE_EVENTS.contains(&hook.event.as_str()) {
+                tr("실행 안 함: 지원하지 않는 이벤트", "never runs: unsupported event")
+            } else if Self::exec_item(hook).is_some_and(|item| !trust.is_trusted(workspace, &item)) {
+                tr("승인 대기", "waiting for approval")
+            } else if read_only {
+                tr("읽기 전용 모드에서는 실행 안 함", "not run in read-only mode")
+            } else {
+                tr("켜짐", "active")
+            };
+            let matcher = if hook.matcher.trim().is_empty() { "*" } else { hook.matcher.trim() };
+            let args = if hook.args.is_empty() { String::new() } else { format!(" {}", hook.args.join(" ")) };
+            // 명령줄에 적힌 키는 가린다 — 이 목록은 화면과 로그에 남는다.
+            let command = crate::exec_log::redact_command_line(&format!("{}{args}", hook.command));
+            lines.push(format!("- [{state}] {} · matcher {matcher} · {command}\n    {}", hook.event, hook.source));
+        }
+        for err in &ex.parse_errors {
+            let err = crate::exec_log::redact_command_line(err);
+            lines.push(tr(&format!("- [깨짐] {err}"), &format!("- [broken] {err}")));
+        }
+        lines.join("\n")
+    }
+
     /// 작업 폴더가 가져온 훅을 읽는다 — 훅 파일, `.connect-code/plugins/*`, 그리고 작업
     /// 폴더의 등록 목록(`/plugin install`)에 있는 플러그인 (`BUG-014`). 전부 승인 대상이다.
     pub fn load(workspace: &Path) -> Self {
-        let mut ex = HookExecutor { hooks: Vec::new(), parse_errors: Vec::new() };
+        Self::load_with_plugins(workspace, false.into())
+    }
+
+    /// 플러그인 폴더의 훅 정의에서 읽지 못한 것 — `/plugin` 이 "오류" 로 보인다.
+    pub fn plugin_problems(dir: &Path) -> Vec<String> {
+        let mut ex = HookExecutor { hooks: Vec::new(), parse_errors: Vec::new(), skipped_types: Vec::new() };
+        ex.collect_plugin_dir(dir, HookOrigin::User);
+        ex.parse_errors
+    }
+
+    fn load_with_plugins(workspace: &Path, scope: crate::claude_compat::Scope) -> Self {
+        let mut ex = HookExecutor { hooks: Vec::new(), parse_errors: Vec::new(), skipped_types: Vec::new() };
         let ws = HookOrigin::Workspace;
         // 프로그램 공용 훅 — 사용자가 직접 둔 파일이라 사용자 출처(승인 대상 아님). 모델은 이 경로에 쓸 수 없다(`USER_STATE_FILES`).
         // 먼저 담는다: 작업 폴더 파일에 같은 훅이 있어도 사용자 것이 남는다(`adopt` 는 첫 항목을 둔다).
@@ -177,17 +288,24 @@ impl HookExecutor {
         ex.collect_hooks_file(&workspace.join(".claude").join("hooks.json"), ws, None);
         ex.collect_settings_hooks(&workspace.join(".claude").join("settings.json"), ws, None);
         ex.collect_settings_hooks(&workspace.join(".claude").join("settings.local.json"), ws, None);
+        // 49차 BUG-022: 플러그인 통합을 끄거나 `/plugin disable` 한 플러그인의 훅은 읽지 않는다.
+        if !scope.plugins {
+            return ex;
+        }
         if let Ok(entries) = std::fs::read_dir(crate::storage::settings_root(&workspace).join("plugins")) {
             let mut dirs: Vec<PathBuf> =
                 entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             dirs.sort();
-            for dir in dirs {
-                ex.collect_plugin_dir(&dir, ws);
+            for dir in dirs.iter().filter(|d| !crate::claude_compat::plugin_dir_disabled(workspace, d, scope.global_home)) {
+                ex.collect_plugin_dir(dir, ws);
             }
         }
         let registry = crate::claude_compat::load_registry(workspace);
         for entry in registry.entries.iter().filter(|e| e.enabled && e.kind == "addon") {
-            ex.collect_plugin_dir(&crate::tools::resolve(workspace, &entry.path), ws);
+            let dir = crate::tools::resolve(workspace, &entry.path);
+            if !crate::claude_compat::plugin_dir_disabled(workspace, &dir, scope.global_home) {
+                ex.collect_plugin_dir(&dir, ws);
+            }
         }
         ex
     }
@@ -196,27 +314,17 @@ impl HookExecutor {
     /// `hooks.enabled=false` 이면 아무것도 읽지 않는다.
     pub fn load_with_settings(workspace: &Path, settings: &crate::config::Settings) -> Self {
         if !settings.raw_bool("hooks.enabled", true) {
-            return HookExecutor { hooks: Vec::new(), parse_errors: Vec::new() };
+            return HookExecutor { hooks: Vec::new(), parse_errors: Vec::new(), skipped_types: Vec::new() };
         }
-        let mut ex = Self::load(workspace);
-        // `integrations.plugins.enabled: false` 는 스킬·MCP 와 같이 설정 경로의 플러그인 훅도 끈다(plan/43 R-14).
-        let plugins_off = settings.raw.pointer("/integrations/plugins/enabled").and_then(|v| v.as_bool()) == Some(false);
-        if let Some(paths) = settings
-            .raw
-            .pointer("/integrations/plugins/paths")
-            .and_then(|v| v.as_array())
-            .filter(|_| !plugins_off)
-        {
-            for p in paths.iter().filter_map(|v| v.as_str()) {
-                let base = crate::tools::resolve(workspace, p);
-                // 설정이 가리켜도 작업 폴더 안의 내용은 저장소가 바꿀 수 있으므로 승인 대상이다.
-                let origin = if crate::exec_trust::is_inside(workspace, &base) {
-                    HookOrigin::Workspace
-                } else {
-                    HookOrigin::User
-                };
-                ex.collect_plugin_dir(&base, origin);
-            }
+        let mut ex = Self::load_with_plugins(workspace, crate::claude_compat::Scope::of(&settings.raw));
+        for base in crate::claude_compat::active_plugin_paths(workspace, &settings.raw) {
+            // 설정이 가리켜도 작업 폴더 안의 내용은 저장소가 바꿀 수 있으므로 승인 대상이다.
+            let origin = if crate::exec_trust::is_inside(workspace, &base) {
+                HookOrigin::Workspace
+            } else {
+                HookOrigin::User
+            };
+            ex.collect_plugin_dir(&base, origin);
         }
         // QA14-07: 설정 `hooks.timeoutMs` 를 개별 timeout 이 0 인 훅에 기본 제한 시간(초)으로 주입한다.
         if let Some(ms) = settings.raw_get("hooks.timeoutMs").and_then(|v| v.as_u64()) {
@@ -237,36 +345,85 @@ impl HookExecutor {
         self.collect_settings_hooks(&dir.join(".claude-plugin").join("plugin.json"), origin, Some(dir));
     }
 
+    fn problem(&mut self, path: &Path, detail: impl std::fmt::Display) {
+        let text = format!("{}: {detail}", path.to_string_lossy().replace('\\', "/"));
+        if !self.parse_errors.contains(&text) {
+            self.parse_errors.push(text);
+        }
+    }
+
+    /// 파일 내용 — 없으면 `None`, 있는데 못 읽으면(UTF-16 등) 경고 대상에 담는다.
+    fn read_hook_source(&mut self, path: &Path) -> Option<String> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => Some(raw.trim_start_matches('\u{feff}').to_string()),
+            Err(e) => {
+                if path.is_file() {
+                    self.problem(path, e);
+                }
+                None
+            }
+        }
+    }
+
     fn collect_hooks_file(&mut self, path: &Path, origin: HookOrigin, plugin_root: Option<&Path>) {
-        let Ok(raw) = std::fs::read_to_string(path) else {
+        let Some(raw) = self.read_hook_source(path) else {
             return;
         };
-        let raw = raw.trim_start_matches('\u{feff}');
         if raw.trim().is_empty() {
             return;
         }
         let mut found = Vec::new();
-        if let Ok(list) = serde_json::from_str::<Vec<HookDef>>(raw) {
-            found = list;
-        } else {
-            match serde_json::from_str::<Value>(raw) {
-                Ok(v) => Self::parse_claude_hook_map(&v, &mut found),
-                // 27차 QA UX-05: JSON 문법 자체가 깨졌다 — 조용히 넘기지 않고 경고 대상에 담는다.
-                Err(e) => self
-                    .parse_errors
-                    .push(format!("{}: {e}", path.to_string_lossy().replace('\\', "/"))),
+        let mut types = Vec::new();
+        match serde_json::from_str::<Vec<HookDef>>(&raw) {
+            Ok(list) => {
+                if plugin_root.is_none() {
+                    for (n, _) in list.iter().enumerate().filter(|(_, h)| h.command.trim().is_empty()) {
+                        self.problem(path, no_command(None, n));
+                    }
+                }
+                found = list;
             }
+            Err(list_error) => match serde_json::from_str::<Value>(&raw) {
+                // 플러그인은 다른 도구용 목록 형식도 함께 싣는다.
+                Ok(v) if v.is_array() => {
+                    if plugin_root.is_none() {
+                        self.problem(path, list_error);
+                    }
+                }
+                Ok(v) => {
+                    for shape in Self::parse_claude_hook_map(&v, &mut found, &mut types) {
+                        // 플러그인은 다른 도구용 훅 파일을 함께 싣는다 — 사용자가 둔 파일만 모양을 따진다.
+                        if plugin_root.is_none() {
+                            self.problem(path, shape);
+                        }
+                    }
+                }
+                // 27차 QA UX-05: JSON 문법 자체가 깨졌다 — 조용히 넘기지 않고 경고 대상에 담는다.
+                Err(e) => self.problem(path, e),
+            },
         }
+        self.note_types(types, plugin_root);
         self.adopt(found, path, origin, plugin_root);
     }
 
+    /// 플러그인 파일은 사용자가 고칠 수 없어 알리지 않는다.
+    fn note_types(&mut self, types: Vec<String>, plugin_root: Option<&Path>) {
+        for kind in types.into_iter().filter(|_| plugin_root.is_none()) {
+            if !self.skipped_types.contains(&kind) {
+                self.skipped_types.push(kind);
+            }
+        }
+    }
+
     fn collect_settings_hooks(&mut self, path: &Path, origin: HookOrigin, plugin_root: Option<&Path>) {
-        let Ok(raw) = std::fs::read_to_string(path) else {
+        let Some(raw) = self.read_hook_source(path) else {
             return;
         };
+        let raw = raw.as_str();
         let mut found = Vec::new();
         let mut files: Vec<String> = Vec::new();
-        let raw = raw.trim_start_matches('\u{feff}');
+        let mut shapes: Vec<String> = Vec::new();
+        let mut types = Vec::new();
         match serde_json::from_str::<Value>(raw) {
             Ok(v) => match (v.get("hooks"), plugin_root) {
                 // 플러그인 매니페스트의 `hooks` 는 파일 경로 · 이벤트 객체 · 둘을 섞은 배열이다(Claude Code 규칙).
@@ -275,16 +432,29 @@ impl HookExecutor {
                     for item in h.as_array().map(|a| a.iter().collect()).unwrap_or_else(|| vec![h]) {
                         match item {
                             Value::String(file) => files.push(file.clone()),
-                            other => Self::parse_claude_hook_map(other, &mut found),
+                            other => shapes.extend(Self::parse_claude_hook_map(other, &mut found, &mut types)),
                         }
                     }
                 }
-                (Some(h), None) => Self::parse_claude_hook_map(h, &mut found),
-                (None, _) => {}
+                (Some(h), None) => shapes.extend(Self::parse_claude_hook_map(h, &mut found, &mut types)),
+                // 설정 파일의 다른 항목은 훅과 무관하다 — 대소문자를 틀린 `hooks` 만 알린다.
+                (None, _) => shapes.extend(
+                    v.as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter(|(key, val)| key.eq_ignore_ascii_case("hooks") && (val.is_object() || val.is_array()))
+                        .map(|(key, _)| unknown_key(key)),
+                ),
             },
             Err(_) if raw.trim().is_empty() => {}
-            Err(e) => self.parse_errors.push(format!("{}: {e}", path.to_string_lossy().replace('\\', "/"))),
+            Err(e) => self.problem(path, e),
         }
+        if plugin_root.is_none() {
+            for shape in shapes {
+                self.problem(path, shape);
+            }
+        }
+        self.note_types(types, plugin_root);
         self.adopt(found, path, origin, plugin_root);
         let Some(root) = plugin_root else { return };
         // 기본 `hooks/hooks.json` 을 대체하지 않고 함께 읽는다 — 같은 훅은 `adopt` 가 한 번만 담는다.
@@ -339,41 +509,71 @@ impl HookExecutor {
         }
     }
 
-    fn parse_claude_hook_map(v: &Value, out: &mut Vec<HookDef>) {
+    /// 돌려주는 것은 모양이 틀려 읽지 못한 부분. `types` 에는 명령이 아닌 종류의 훅이 담긴다.
+    fn parse_claude_hook_map(v: &Value, out: &mut Vec<HookDef>, types: &mut Vec<String>) -> Vec<String> {
+        let mut shapes = Vec::new();
+        // `hooks` 옆의 객체 · 목록은 읽지 않는다. 설명 · 버전 같은 값은 괜찮다.
+        if v.get("hooks").is_some() {
+            let beside = v.as_object().into_iter().flatten();
+            shapes.extend(beside.filter(|(key, val)| *key != "hooks" && (val.is_object() || val.is_array())).map(|(key, _)| unknown_key(key)));
+        }
         let target = v.get("hooks").unwrap_or(v);
         let Some(obj) = target.as_object() else {
-            return;
+            shapes.push(crate::i18n::tr(
+                "{\"preToolUse\": [ ... ]} 같은 객체여야 합니다",
+                "expected an object such as {\"preToolUse\": [ ... ]}",
+            ));
+            return shapes;
         };
         for (event, val) in obj {
             let Some(items) = val.as_array() else {
+                let name = canonical_event(event);
+                if RUNNABLE_EVENTS.contains(&name) || UNRUN_CLAUDE_EVENTS.contains(&name) {
+                    shapes.push(not_a_list(event));
+                } else if val.is_object() {
+                    shapes.push(unknown_key(event));
+                }
                 continue;
             };
-            for item in items {
+            for (n, item) in items.iter().enumerate() {
                 let matcher = item["matcher"].as_str().unwrap_or("").to_string();
-                let nested = item["hooks"].as_array().cloned().unwrap_or_default();
-                for h in std::iter::once(item.clone()).chain(nested) {
-                    if let Some(command) = h["command"].as_str() {
-                        out.push(HookDef {
-                            event: event.clone(),
-                            command: command.to_string(),
-                            matcher: matcher.clone(),
-                            timeout: h["timeout"].as_u64().unwrap_or(0),
-                            args: h["args"]
-                                .as_array()
-                                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                                .unwrap_or_default(),
-                            run_async: h["async"].as_bool().unwrap_or(false),
-                            shell: h["shell"].as_str().unwrap_or("").to_string(),
-                            ..Default::default()
-                        });
-                    }
+                let group = item.get("hooks");
+                if group.is_some_and(|hooks| !hooks.is_array()) {
+                    shapes.push(not_a_list(&format!("{event}[{}].hooks", n + 1)));
+                }
+                let nested = group.and_then(Value::as_array).cloned().unwrap_or_default();
+                for (at, h) in std::iter::once(item.clone()).chain(nested).enumerate() {
+                    let Some(command) = h["command"].as_str().filter(|c| !c.trim().is_empty()) else {
+                        // 묶음(`hooks` 를 가진 항목) 자체에는 명령이 없는 것이 맞다.
+                        if at > 0 || group.is_none() {
+                            match h["type"].as_str().filter(|kind| *kind != "command") {
+                                Some(kind) => types.push(format!("{event}({kind})")),
+                                None => shapes.push(no_command(Some(event), n)),
+                            }
+                        }
+                        continue;
+                    };
+                    out.push(HookDef {
+                        event: event.clone(),
+                        command: command.to_string(),
+                        matcher: matcher.clone(),
+                        timeout: h["timeout"].as_u64().unwrap_or(0),
+                        args: h["args"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default(),
+                        run_async: h["async"].as_bool().unwrap_or(false),
+                        shell: h["shell"].as_str().unwrap_or("").to_string(),
+                        ..Default::default()
+                    });
                 }
             }
         }
+        shapes
     }
 
     pub fn new(hooks: Vec<HookDef>) -> Self {
-        HookExecutor { hooks, parse_errors: Vec::new() }
+        HookExecutor { hooks, parse_errors: Vec::new(), skipped_types: Vec::new() }
     }
 
     /// 사용자 · 작업 폴더 훅 파일에는 있지만 이 앱이 실행하지 않는 이벤트(`PreCompact`·`Notification` 등) — 경고 표시용.
@@ -1488,7 +1688,7 @@ pub fn todo_continuation(todos: &[Value]) -> Option<String> {
     let remaining: Vec<&Value> = todos
         .iter()
         .filter(|t| {
-            matches!(t["status"].as_str(), Some("in_progress") | Some("pending"))
+            matches!(t["status"].as_str(), Some("in_progress") | Some("in-progress") | Some("pending"))
         })
         .collect();
     if remaining.is_empty() {
@@ -1499,7 +1699,7 @@ pub fn todo_continuation(todos: &[Value]) -> Option<String> {
             remaining.len(),
             remaining
                 .iter()
-                .map(|t| t["title"].as_str().unwrap_or("?"))
+                .map(|t| crate::tools::todo_text(t))
                 .collect::<Vec<_>>()
                 .join(", ")
         ))
@@ -1764,6 +1964,108 @@ mod tests {
         std::fs::write(crate::storage::root(&dir).join("hooks.json"), "").unwrap();
         let ex = HookExecutor::load(&dir);
         assert!(ex.parse_errors().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-021: 깨진 파일 · 못 읽는 파일 · 틀린 모양 · 모르는 이벤트는 경고 문구로 나오고 `/hooks` 에 보인다.
+    #[test]
+    fn broken_hook_files_and_unknown_events_are_warned_and_listed() {
+        let dir = std::env::temp_dir().join(format!("connect-hooks-warn-{}", uuid::Uuid::new_v4()));
+        let _g = crate::session::TestRootGuard::set(&dir.join("data"));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join(".claude")).unwrap();
+        std::fs::create_dir_all(crate::storage::root(&ws)).unwrap();
+        // 닫는 괄호가 빠진 파일 · UTF-16 · 목록이 아닌 이벤트.
+        std::fs::write(crate::storage::root(&ws).join("hooks.json"), "{\"preToolUse\": [\n  {\"command\": \"exit 2\"}\n]").unwrap();
+        std::fs::write(ws.join(".claude").join("hooks.json"), [0xff_u8, 0xfe, b'{', 0, b'}', 0]).unwrap();
+        std::fs::write(ws.join(".claude").join("settings.json"), r#"{"hooks":{"PreToolUse":{"command":"x"}}}"#).unwrap();
+        let settings = crate::config::Settings::default();
+        let warnings = HookExecutor::load_with_settings(&ws, &settings).warnings();
+        let all = warnings.join("\n");
+        assert_eq!(warnings.len(), 4, "{all}");
+        assert!(all.contains("hooks.json") && all.contains("line 3"), "file and line: {all}");
+        assert!(all.contains(".claude/hooks.json") && all.contains("settings.json") && all.contains("PreToolUse"), "{all}");
+        assert!(warnings[3].contains("No hook is active") || warnings[3].contains("켜져 있는 훅이 하나도"), "{all}");
+
+        std::fs::write(
+            crate::storage::root(&ws).join("hooks.json"),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"command":"echo guard"}]}],"PreToolUses":[{"command":"typo"}],"Notification":[{"command":"n"}]}}"#,
+        )
+        .unwrap();
+        std::fs::remove_file(ws.join(".claude").join("hooks.json")).unwrap();
+        std::fs::remove_file(ws.join(".claude").join("settings.json")).unwrap();
+        let ex = HookExecutor::load_with_settings(&ws, &settings);
+        let warnings = ex.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("PreToolUses") && !warnings[0].contains("Notification"), "{warnings:?}");
+        assert_eq!(ex.unrun_claude_events(), ["Notification"]);
+        let text = HookExecutor::describe(&ws, &settings);
+        let line = text.lines().find(|l| l.contains("echo guard")).unwrap_or_default();
+        assert!(line.contains("preToolUse") && line.contains("matcher Bash"), "{text}");
+        assert!(line.starts_with("- [active]") || line.starts_with("- [켜짐]"), "{text}");
+        let slash = crate::omc::slash_hooks(&ws, "workspaceWrite", &settings, "list");
+        assert!(slash["text"].as_str().unwrap().contains("echo guard"), "{slash}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-021: 문법은 맞고 모양이 틀린 훅은 하나하나 알린다 — 좋은 항목은 계속 실행한다.
+    #[test]
+    fn a_wrongly_shaped_hook_entry_is_named() {
+        let dir = std::env::temp_dir().join(format!("connect-hooks-shape-{}", uuid::Uuid::new_v4()));
+        let _g = crate::session::TestRootGuard::set(&dir.join("data"));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join(".claude")).unwrap();
+        let file = ws.join(".claude").join("hooks.json");
+        let settings = crate::config::Settings::default();
+        let good = r#"{"matcher":"Bash","hooks":[{"type":"command","command":"exit 2"}]}"#;
+        for (text, named) in [
+            (r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","cmd":"exit 2"}]}]}}"#.to_string(), "PreToolUse"),
+            (r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":{"command":"exit 2"}}]}}"#.to_string(), "PreToolUse[1].hooks"),
+            (format!(r#"{{"Hooks":{{"PreToolUse":[{good}]}}}}"#), "\"Hooks\""),
+            (r#"{"hooks":{"PreToolUse":[{"hooks":[{"command":["cmd","/c"]}]}]}}"#.to_string(), "PreToolUse"),
+            (r#"[{"event":"preToolUse","cmd":"exit 2"}]"#.to_string(), "command"),
+            (format!(r#"{{"hooks":{{"PreToolUse":[{good},"exit 2"]}}}}"#), "PreToolUse"),
+        ] {
+            std::fs::write(&file, &text).unwrap();
+            let warnings = HookExecutor::load_with_settings(&ws, &settings).warnings().join("\n");
+            assert!(warnings.contains(named), "{text}: {warnings}");
+        }
+        // 설정 파일의 다른 항목은 훅과 무관하다. 설명 · 버전도 괜찮다.
+        std::fs::write(&file, format!(r#"{{"description":"d","version":1,"hooks":{{"PreToolUse":[{good}]}}}}"#)).unwrap();
+        std::fs::write(ws.join(".claude").join("settings.json"), r#"{"permissions":{"allow":[]}}"#).unwrap();
+        let ex = HookExecutor::load_with_settings(&ws, &settings);
+        assert!(ex.warnings().is_empty(), "{:?}", ex.warnings());
+        std::fs::write(ws.join(".claude").join("settings.json"), format!(r#"{{"Hooks":{{"PreToolUse":[{good}]}}}}"#)).unwrap();
+        assert_eq!(HookExecutor::load_with_settings(&ws, &settings).warnings().len(), 1);
+        // 플러그인이 함께 싣는 다른 도구용 파일은 문제가 아니다.
+        let plugin = dir.join("plugin");
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        for text in [r#"[{"name":"x","command":["a"]}]"#, r#"[{"name":"x"}]"#, r#"{"version":1,"other":{},"hooks":{}}"#] {
+            std::fs::write(plugin.join("hooks").join("hooks.json"), text).unwrap();
+            assert!(HookExecutor::plugin_problems(&plugin).is_empty(), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Claude Code 의 다른 종류(`prompt` · `agent` · `http`)는 틀린 설정이 아니다 — 실행마다 경고하지 않는다.
+    #[test]
+    fn other_hook_types_are_not_reported_as_broken() {
+        let dir = std::env::temp_dir().join(format!("connect-hooks-type-{}", uuid::Uuid::new_v4()));
+        let _g = crate::session::TestRootGuard::set(&dir.join("data"));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join(".claude")).unwrap();
+        let settings = json!({ "hooks": {
+            "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "prompt", "prompt": "safe?" }, { "type": "command", "command": "echo ok" }] }],
+            "Stop": [{ "hooks": [{ "type": "agent", "prompt": "check" }] }],
+            "PostToolUse": [{ "hooks": [{ "type": "http", "url": "https://example.invalid/hook" }] }],
+        } });
+        std::fs::write(ws.join(".claude").join("settings.json"), settings.to_string()).unwrap();
+        let ex = HookExecutor::load_with_settings(&ws, &crate::config::Settings::default());
+        assert!(ex.warnings().is_empty(), "{:?}", ex.warnings());
+        let mut types = ex.unsupported_types().to_vec();
+        types.sort();
+        assert_eq!(types, ["PostToolUse(http)", "PreToolUse(prompt)", "Stop(agent)"]);
+        assert!(ex.has_event("preToolUse"), "the command hook beside it still runs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2292,6 +2594,7 @@ mod tests {
                 { "command": "lint", "args": ["--fix", "src"] },
             ] }] }),
             &mut found,
+            &mut Vec::new(),
         );
         assert_eq!(found.len(), 2);
         assert!(found[0].run_async && found[0].args.is_empty());

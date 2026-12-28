@@ -328,3 +328,23 @@ fn a_repeated_slash_command_shows_its_result_each_time() {
     let _ = child.wait();
     assert!(first && second, "first={first} second={second}");
 }
+
+/// 49차 BUG-021: 깨진 훅 파일 경고는 실행에 한 번 — `/goal` 이 스스로 이어 가는 차례마다 되풀이하지 않는다.
+#[test]
+fn a_broken_hook_file_is_warned_once_in_a_goal_run() {
+    let sandbox = Sandbox::new("hookwarn");
+    let data = sandbox.root.join("home").join("Connect Code");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("hooks.json"), "{ not json").unwrap();
+    let config = sandbox.config("stub://goal");
+    let mut cmd = sandbox.engine();
+    cmd.args(["run", "/goal finish it", "--output-format", "json", "--cwd"])
+        .arg(sandbox.ws())
+        .arg("--config")
+        .arg(config)
+        .env("CONNECT_STUB_GOAL", r#"{"text":"still working"}"#);
+    let (out, _) = run_with_limit(cmd, Duration::from_secs(120));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.matches("still working").count() >= 2, "the goal goes on by itself: {text}");
+    assert_eq!(text.lines().filter(|l| l.contains("userMessage") && l.contains("hooks.json")).count(), 1, "{text}");
+}

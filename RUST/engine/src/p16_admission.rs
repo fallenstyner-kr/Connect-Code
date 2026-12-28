@@ -254,6 +254,8 @@ pub const MAX_PROMPT_QUEUE_SIZE: usize = 1000;
 pub struct PromptQueue {
     items: Vec<QueuedPrompt>,
     sequence: u64,
+    /// 중지에 딸려 온 새 지시의 id — 빈 중지와 가른다.
+    redirects: Vec<String>,
 }
 
 impl PromptQueue {
@@ -261,6 +263,7 @@ impl PromptQueue {
         PromptQueue {
             items: Vec::new(),
             sequence: 0,
+            redirects: Vec::new(),
         }
     }
 
@@ -299,6 +302,17 @@ impl PromptQueue {
             self.items.remove(0);
         }
         item
+    }
+
+    /// 중지에 딸려 온 새 지시를 맨 앞에 넣는다.
+    pub fn enqueue_redirect(&mut self, text: &str, model: Option<String>, skip_keyword_gate: bool, client_ids: Vec<String>) {
+        let item = self.enqueue_front_ids(text, QueuedPromptMode::Queue, model, skip_keyword_gate, client_ids);
+        self.redirects.push(item.id);
+    }
+
+    /// 중지에 딸려 온 새 지시가 아직 남아 있는가.
+    pub fn has_redirect(&self) -> bool {
+        self.items.iter().any(|item| self.redirects.contains(&item.id))
     }
 
     /// 전체 비우기 — 원본 `drain`.

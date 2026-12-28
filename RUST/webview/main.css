@@ -193,10 +193,14 @@ select {
   background: var(--surface-hover);
 }
 
-.icon-button:hover,
-.send-button:hover {
+.icon-button:hover {
   border-color: var(--accent);
   background: var(--surface-hover);
+}
+
+/* 배경을 바꾸면 어두운 테마에서 화살표가 묻힌다. */
+.send-button:hover {
+  filter: brightness(1.12);
 }
 
 .icon-button:active,
@@ -316,6 +320,33 @@ select {
 }
 
 /* 앞부분만 그린 도구 출력의 "전체 보기" 손잡이 — 출력 상자 바로 아래, 같은 들여쓰기. */
+/* 49차 BUG-051: "상태 메시지 표시" 끔 — 진행·재시도 같은 내부 상태 줄만 가린다(실패·경고는 남는다). */
+body.hide-status .output-sequence > [data-aux]:not(.failed):not(.warning) {
+  display: none;
+}
+
+/* "도구 원문 출력 표시" 끔 — 끝난 도구의 원문은 접고 단추로 연다(실행 중·실패는 펼친 채). */
+.tool-output-fold {
+  display: none;
+}
+body.fold-tool-output .tool-output-fold:has(+ .tool-output.completed) {
+  display: block;
+  justify-self: start;
+  align-self: flex-start;
+  background: none;
+  border: 0;
+  padding: 0 0 0 2px;
+  cursor: pointer;
+  color: var(--vscode-textLink-foreground);
+  font-size: 0.85em;
+}
+body.fold-tool-output .tool-output.completed:not(.is-open),
+body.fold-tool-output .tool-output.completed:not(.is-open) + .tool-output-more,
+body.fold-tool-output .tool-output.completed:not(.is-open) + .tool-output-artifact,
+body.fold-tool-output .tool-output.completed:not(.is-open) + .tool-output-more + .tool-output-artifact {
+  display: none !important;
+}
+
 .tool-output-more {
   display: block;
   margin: 0 0 4px 18px;
@@ -923,6 +954,8 @@ select {
 
 .msg {
   display: grid;
+  /* 긴 코드 한 줄이 대화를 옆으로 넓히지 않고 코드 상자 안에서 밀린다 (49차 BUG-063). */
+  grid-template-columns: minmax(0, 1fr);
   gap: 7px;
   margin: 0 0 16px;
   animation: msgIn 160ms ease-out;
@@ -965,6 +998,8 @@ select {
 }
 
 .msg-user .msg-body {
+  /* 친 줄바꿈을 그대로 보인다 (49차 BUG-081). */
+  white-space: pre-wrap;
   background: var(--surface-user-msg);
   border-color: rgba(40, 182, 166, 0.4);
   max-height: 280px;

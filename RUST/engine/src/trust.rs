@@ -208,13 +208,27 @@ pub fn tool_scope_for_input(name: &str, input: &Value) -> String {
     let canonical = crate::tools::normalize_tool_name(name);
     if canonical == "bash" {
         let cmd = input["command"].as_str().unwrap_or("");
+        // 49차: 프로세스를 끝내는 명령은 그 명령만 기억한다 — `taskkill /PID 1` 의 "항상" 이 모든 종료를 허용하지 않게.
+        if crate::permissions::kills_a_process(cmd) {
+            return format!("{KILL_SCOPE}{}", cmd.trim());
+        }
         if let Some(prefix) = bash_command_prefix(cmd) {
             return format!("tool:bash:cmd:{prefix}");
         }
         return format!("tool:bash:exact:{}", cmd.trim());
     }
+    // 스킬 MCP 호출은 서버(스킬)와 도구까지 기억한다.
+    if canonical == "skill_mcp_call" {
+        let field = |snake: &str, camel: &str| input[snake].as_str().or_else(|| input[camel].as_str()).unwrap_or("");
+        return format!("{SKILL_MCP_SCOPE}{}/{}", field("skill_name", "skillName"), field("tool_name", "toolName"));
+    }
     tool_scope(&canonical, input["path"].as_str())
 }
+
+/// 글자 그대로 같은 규칙만 맞는 범위 — 예전 판이 남긴 넓은 규칙(`tool:bash` · `tool:bash:cmd:taskkill` ·
+/// `tool:skill_mcp_call`)은 읽되 여기에는 적용하지 않는다.
+const KILL_SCOPE: &str = "tool:bash:kill:";
+const SKILL_MCP_SCOPE: &str = "tool:skill_mcp_call:";
 
 fn normalize_path(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_string()
@@ -224,6 +238,9 @@ fn normalize_path(p: &str) -> String {
 fn scope_matches(rule: &str, scope: &str) -> bool {
     if rule == scope {
         return true;
+    }
+    if scope.starts_with(KILL_SCOPE) || scope.starts_with(SKILL_MCP_SCOPE) || rule.starts_with(KILL_SCOPE) {
+        return false;
     }
     if rule.starts_with("tool:bash:exact:") || scope.starts_with("tool:bash:exact:") {
         if rule == "tool:bash" {
@@ -262,6 +279,28 @@ pub fn to_json(store: &TrustStore) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 49차: 종료 명령의 "항상"은 그 명령만, 스킬 MCP 는 서버와 도구까지. 예전 판의 넓은 규칙은 읽되 여기에는 쓰지 않는다.
+    #[test]
+    fn kills_and_skill_mcp_calls_are_remembered_exactly() {
+        let bash = |c: &str| tool_scope_for_input("bash", &json!({ "command": c }));
+        let skill = |s: &str, t: &str| tool_scope_for_input("skill_mcp_call", &json!({ "skillName": s, "toolName": t }));
+        let mut store = TrustStore::new("/tmp/ws");
+        for old in ["tool:bash:cmd:taskkill", "tool:bash", "tool:skill_mcp_call"] {
+            store.trust(old);
+        }
+        assert_eq!(store.scopes().len(), 3, "old entries are kept as they are: {:?}", store.scopes());
+        assert!(store.is_trusted(&bash("cargo test")));
+        assert!(!store.is_trusted(&bash("taskkill /PID 1")), "a broad old rule no longer allows a kill");
+        assert!(!store.is_trusted(&skill("db", "drop")), "a broad old rule no longer allows every skill MCP call");
+        store.trust(&bash("taskkill /PID 1"));
+        store.trust(&skill("db", "query"));
+        assert!(store.is_trusted(&bash("taskkill /PID 1")));
+        assert!(!store.is_trusted(&bash("taskkill /PID 2")));
+        assert!(!store.is_trusted(&bash("taskkill /F /IM node.exe")));
+        assert!(store.is_trusted(&skill("db", "query")));
+        assert!(!store.is_trusted(&skill("db", "drop")) && !store.is_trusted(&skill("mail", "query")));
+    }
 
     #[test]
     fn trust_and_check() {

@@ -181,6 +181,19 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
+    /// 설정에서 만든다. 사용자가 정한 시도 수(`retry.maxAttempts`)는 503·429 에도 그대로 적용한다 — 따로 정한
+    /// `retry.rateLimitMaxAttempts` 가 있으면 그쪽이 이긴다. 정하지 않으면 기본값 (49차 BUG-073).
+    pub fn from_user(max_attempts: Option<u64>, rate_limit_max_attempts: Option<u64>) -> Self {
+        let defaults = RetryPolicy::default();
+        let bounded = |v: u64| v.clamp(1, 99) as u32;
+        let max_attempts = max_attempts.map(bounded);
+        RetryPolicy {
+            max_attempts: max_attempts.unwrap_or(defaults.max_attempts),
+            rate_limit_max_attempts: rate_limit_max_attempts.map(bounded).or(max_attempts).unwrap_or(defaults.rate_limit_max_attempts),
+            ..defaults
+        }
+    }
+
     /// `attempt`(1-based) 의 지연(ms) — 지수 백오프, `max_delay_ms` 상한. 순수 함수로 유지한다
     /// (지터는 [`jittered_delay_ms`](Self::jittered_delay_ms)에서만 적용 — 기존 결정적 단위시험 보존).
     pub fn delay_for(&self, attempt: u32) -> u64 {
@@ -367,6 +380,18 @@ mod tests {
         assert!(p.should_retry(3, FailureKind::RateLimited));
         assert!(p.should_retry(5, FailureKind::RateLimited));
         assert!(!p.should_retry(6, FailureKind::RateLimited));
+    }
+
+    #[test]
+    fn a_retry_count_chosen_by_the_user_also_limits_rate_limit_retries() {
+        let auto = RetryPolicy::from_user(None, None);
+        assert_eq!((auto.max_attempts, auto.rate_limit_max_attempts), (3, 6));
+        let one = RetryPolicy::from_user(Some(1), None);
+        assert!(!one.should_retry(1, FailureKind::RateLimited) && !one.should_retry(1, FailureKind::Transient));
+        let three = RetryPolicy::from_user(Some(3), None);
+        assert_eq!(three.max_attempts_for(FailureKind::RateLimited), 3);
+        let both = RetryPolicy::from_user(Some(2), Some(8));
+        assert_eq!((both.max_attempts, both.rate_limit_max_attempts), (2, 8));
     }
 
     #[test]

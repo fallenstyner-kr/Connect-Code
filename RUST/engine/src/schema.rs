@@ -301,6 +301,22 @@ pub fn canonical_enum(value: &str, allowed: &[&str]) -> String {
     allowed.iter().find(|a| a.eq_ignore_ascii_case(v)).map(|a| (*a).to_string()).unwrap_or_else(|| value.to_string())
 }
 
+/// 검증 오류를 현재 UI 언어로. `validate` 는 영어로 적는다.
+pub fn error_text(error: &str) -> String {
+    let mut ko = error.to_string();
+    for (en, before, after) in [
+        (" must be >= ", " — ", " 이상이어야 합니다"),
+        (" must be <= ", " — ", " 이하여야 합니다"),
+        (" is out of range ", " — 허용 범위 ", " 를 벗어났습니다"),
+        (" is not one of ", " — 다음 중 하나여야 합니다: ", ""),
+    ] {
+        if let Some((head, rest)) = error.split_once(en) {
+            ko = format!("{head}{before}{rest}{after}");
+        }
+    }
+    crate::i18n::tr(&ko, error)
+}
+
 /// 스키마 검증 — 원본 `SchemaValidator` 정밀도(타입·범위·열거).
 pub fn validate(schema: &SettingsSchema) -> ValidationResult {
     let mut errors = Vec::new();
@@ -335,9 +351,10 @@ pub fn validate(schema: &SettingsSchema) -> ValidationResult {
     if r.max_auto_continues > 1000 {
         errors.push(format!("runtime.max_auto_continues: {} must be <= 1000", r.max_auto_continues));
     }
-    if r.iteration_delay_ms > 10_000 {
+    // 설정 화면의 상한 · 엔진이 쓰는 상한(`agent.rs`)과 같다(49차 BUG-104).
+    if r.iteration_delay_ms > 60_000 {
         errors.push(format!(
-            "runtime.iteration_delay_ms: {} must be <= 10000",
+            "runtime.iteration_delay_ms: {} must be <= 60000",
             r.iteration_delay_ms
         ));
     }
@@ -631,5 +648,14 @@ mod tests {
         let s = SettingsSchema::from_value(&v);
         // engine 이 숫자면 파싱 실패 → 기본값.
         assert_eq!(s.engine, "openai-compat");
+    }
+
+    /// 설정 화면이 받는 반복 지연은 점검도 받는다.
+    #[test]
+    fn the_longest_repeat_delay_the_window_offers_is_valid() {
+        let mut s = SettingsSchema::default();
+        s.runtime.iteration_delay_ms = 60_000;
+        let r = validate(&s);
+        assert!(!r.errors.iter().any(|e| e.contains("iteration_delay_ms")), "{:?}", r.errors);
     }
 }

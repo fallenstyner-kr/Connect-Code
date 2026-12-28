@@ -35,6 +35,11 @@ pub fn tr(ko: &str, en: &str) -> String {
     pick(ui_language(), ko, en)
 }
 
+/// 사용자가 멈춘 도구 호출의 결과 문구.
+pub fn stopped_by_user() -> String {
+    tr("사용자가 실행을 중지했습니다.", "You stopped the run.")
+}
+
 /// `tr` 의 순수 형태 — 전역 상태 없이 언어를 직접 받는다.
 pub fn pick(lang: Language, ko: &str, en: &str) -> String {
     if lang == Language::Ko { ko.to_string() } else { en.to_string() }
@@ -88,7 +93,7 @@ pub fn translate(message: &str, lang: Language) -> String {
             "no prompt to send — give one as an argument, or pipe it into `run -`",
             Language::Ko,
         ) => "보낼 내용이 없습니다. 실행할 프롬프트를 적어 주세요: connect-code-cli run \"<질문>\"".into(),
-        ("Allow for this run", Language::Ko) => "이번 실행 동안 허용".into(),
+        ("Allow everything for this run", Language::Ko) => "이번 실행 동안 모두 허용".into(),
         _ => message.to_string(),
     }
 }
@@ -102,8 +107,8 @@ mod tests {
         assert_eq!(translate("fetch failed", Language::Ko), "모델 서버와 통신하지 못해 실행이 멈췄습니다");
         assert_eq!(translate("something else", Language::Ko), "something else");
         assert_eq!(translate("fetch failed", Language::En), "fetch failed");
-        assert_eq!(translate("Allow for this run", Language::Ko), "이번 실행 동안 허용");
-        assert_eq!(translate("Allow for this run", Language::En), "Allow for this run");
+        assert_eq!(translate("Allow everything for this run", Language::Ko), "이번 실행 동안 모두 허용");
+        assert_eq!(translate("Allow everything for this run", Language::En), "Allow everything for this run");
         // 원본 main.ts:163 의 빈 프롬프트 거절 (BUG-040 — help 가 광고한 exit 2 경로).
         assert_eq!(
             translate(

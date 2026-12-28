@@ -212,11 +212,43 @@ pub fn write_question_response(
 
 /// 실행 시작 직전에 낡은 파일을 지운다 — 원본 `ClearStale`.
 pub fn clear_stale(control_file: &Path) {
-    let _ = std::fs::remove_file(control_file);
-    let inbox = inbox_for(control_file);
-    if let Ok(entries) = std::fs::read_dir(&inbox) {
+    clear_written_before(control_file, None);
+}
+
+/// 엔진이 시작할 때 이전 실행의 조종을 지운다. 엔진이 뜨는 동안 사용자가 보낸 것(`지금 반영`)은 남긴다 —
+/// 이 프로세스가 생긴 뒤에 쓰인 것이다.
+pub fn clear_from_earlier_runs(control_file: &Path) {
+    #[cfg(windows)]
+    let started = crate::process_tree::started_at(std::process::id());
+    #[cfg(not(windows))]
+    let started = ENGINE_STARTED.get().copied();
+    clear_written_before(control_file, started);
+}
+
+/// 엔진 `main` 의 첫 줄에서 적은 시각 — 프로세스가 생긴 시각을 바로 알 수 없는 macOS · Linux 에서 쓴다.
+#[cfg(not(windows))]
+static ENGINE_STARTED: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
+
+/// 엔진 `main` 이 맨 먼저 부른다.
+pub fn note_engine_start() {
+    // 파일 시각은 커널의 시계 눈금(몇 ms)만큼 이르게 적힌다.
+    #[cfg(not(windows))]
+    let _ = ENGINE_STARTED.set(std::time::SystemTime::now() - std::time::Duration::from_millis(20));
+}
+
+/// `time` 이 없으면 모두 지운다. 지금보다 뒤의 시각이 적힌 것(시계를 되돌렸다)도 이번 실행의 것이 아니다.
+fn clear_written_before(control_file: &Path, time: Option<std::time::SystemTime>) {
+    let latest = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    let remove = |path: &Path| {
+        let written = std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        if time.is_none_or(|time| written.is_none_or(|written| written < time || written > latest)) {
+            let _ = std::fs::remove_file(path);
+        }
+    };
+    remove(control_file);
+    if let Ok(entries) = std::fs::read_dir(inbox_for(control_file)) {
         for e in entries.flatten() {
-            let _ = std::fs::remove_file(e.path());
+            remove(&e.path());
         }
     }
 }
@@ -456,6 +488,29 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
         assert_eq!(v["prompts"][0]["text"], "hi");
         clear_stale(&ctrl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 엔진이 뜨는 동안 보낸 "지금 반영" 이 이전 실행의 것과 함께 지워지지 않는다.
+    #[cfg(windows)]
+    #[test]
+    fn a_message_sent_while_the_engine_starts_is_kept() {
+        let dir = std::env::temp_dir().join(format!("connect-rust-ctrl-start-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctrl = dir.join("control.json");
+        write_prompt(&ctrl, "이전 실행", "queue").unwrap();
+        std::fs::write(&ctrl, "{}").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+        for path in pending_message_files(&ctrl).into_iter().chain([ctrl.clone()]) {
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(old).unwrap();
+        }
+        write_prompt(&ctrl, "뜨는 동안", "steer").unwrap();
+        clear_from_earlier_runs(&ctrl);
+        let left = pending_message_files(&ctrl);
+        assert_eq!(left.len(), 1);
+        assert!(std::fs::read_to_string(&left[0]).unwrap().contains("뜨는 동안"));
+        clear_stale(&ctrl);
+        assert!(pending_message_files(&ctrl).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

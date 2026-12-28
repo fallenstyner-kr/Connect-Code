@@ -4,7 +4,7 @@
 //! 삼키고, 서식·순서·문자열 표가 깨진다. 여기서는 **요소 구조를 해석**하고, 편집은
 //! `sheetData` 안에서 대상 칸만 바꾼다. 바꾸지 않은 행·부품은 원문 그대로 남긴다.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 시트의 마지막 열(XFD)과 행.
 pub const MAX_COLUMN: usize = 16_384;
@@ -376,6 +376,13 @@ pub struct CellValue {
     pub value: String,
     /// 수식 본문(`=` 없음). 계산값이 저장되지 않은 파일에서도 칸이 사라지지 않게 한다(BUG-020).
     pub formula: Option<String>,
+    /// 서식 번호(`cellXfs`)와 숫자 칸 여부.
+    pub style: usize,
+    pub numeric: bool,
+    /// 저장된 값이 있는가 — 수식만 있고 계산한 적 없는 칸은 `false`.
+    pub stored: bool,
+    /// 다른 칸의 수식을 따라가는 칸 — (기준 칸, 그 수식).
+    pub follows: Option<(String, String)>,
 }
 
 /// 행 요소와 그 안 칸들의 위치 — `r` 이 없으면 앞 칸 다음으로 본다.
@@ -407,10 +414,19 @@ pub fn read_cells(sheet_xml: &str, shared: &[String]) -> Result<Vec<CellValue>, 
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
+    // 공유 수식의 기준 칸(si)과 배열 수식의 범위 — 따라가는 칸에는 수식이 없거나 비어 있다.
+    let mut masters: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut arrays: Vec<(((usize, usize), (usize, usize)), String, String)> = Vec::new();
     for (row, _, cells) in rows_with_positions(sheet_data) {
         for (column, cell) in cells {
             let raw = cell.child("v").map(|v| v.text(sheet_xml));
-            let value = match cell.attr("t").as_deref() {
+            let kind = cell.attr("t");
+            let numeric = matches!(kind.as_deref(), None | Some("n"));
+            let stored = match raw.as_deref() {
+                Some(v) => !v.is_empty() || kind.as_deref() == Some("str"),
+                None => cell.child("is").is_some(),
+            };
+            let value = match kind.as_deref() {
                 Some("s") => raw
                     .and_then(|v| v.trim().parse::<usize>().ok())
                     .and_then(|i| shared.get(i).cloned())
@@ -423,11 +439,467 @@ pub fn read_cells(sheet_xml: &str, shared: &[String]) -> Result<Vec<CellValue>, 
                 },
                 _ => raw.unwrap_or_default(),
             };
-            let formula = cell.child("f").map(|f| f.text(sheet_xml));
-            out.push(CellValue { column, row, value, formula });
+            let element = cell.child("f");
+            let formula = element.map(|f| f.text(sheet_xml));
+            let mut follows = None;
+            if let (Some(f), Some(body)) = (element, formula.as_deref()) {
+                match f.attr("t").as_deref() {
+                    Some("shared") if body.is_empty() => follows = f.attr("si").and_then(|si| masters.get(&si).cloned()),
+                    Some("shared") => {
+                        if let Some(si) = f.attr("si") {
+                            masters.insert(si, (cell_ref(column, row), body.to_string()));
+                        }
+                    }
+                    Some("array") | Some("dataTable") => {
+                        if let Some(area) = f.attr("ref").and_then(|a| parse_area(&a)) {
+                            arrays.push((area, cell_ref(column, row), body.to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some((_, anchor, body)) = arrays.iter().find(|(area, _, _)| contains(*area, (column, row))) {
+                follows = Some((anchor.clone(), body.clone()));
+            }
+            let style = cell.attr("s").and_then(|v| v.parse().ok()).unwrap_or(0);
+            out.push(CellValue { column, row, value, formula, style, numeric, stored, follows });
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------- 표시 형식 (49차 BUG-012)
+
+/// 숫자를 사람이 보는 모양으로 바꿔야 하는 서식. 그 밖의 숫자는 저장된 그대로 읽는다.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NumberFormat {
+    Plain,
+    /// 날짜, `time` 이면 시각까지.
+    Date { time: bool },
+    Time { seconds: bool },
+    /// 동아시아 내장 서식 — 값이 1 보다 작으면 시각, 아니면 날짜.
+    Local,
+    /// `[h]:mm` 처럼 하루를 넘겨 세는 시간. `h` · `m` · `s`.
+    Elapsed { unit: char, seconds: bool },
+    /// `00000` · `000-0000` — `None` 이 숫자 자리.
+    Padded(Vec<Option<char>>),
+}
+
+/// 서식 번호와(사용자 서식이면) 서식 글 → 종류.
+pub fn classify_format(id: u32, code: Option<&str>) -> NumberFormat {
+    if let Some(code) = code {
+        return classify_code(code);
+    }
+    match id {
+        14..=17 => NumberFormat::Date { time: false },
+        22 => NumberFormat::Date { time: true },
+        18 | 20 => NumberFormat::Time { seconds: false },
+        19 | 21 | 45 | 47 => NumberFormat::Time { seconds: true },
+        32 => NumberFormat::Time { seconds: false },
+        33 => NumberFormat::Time { seconds: true },
+        46 => NumberFormat::Elapsed { unit: 'h', seconds: true },
+        27..=31 | 34..=36 | 50..=58 => NumberFormat::Local,
+        _ => NumberFormat::Plain,
+    }
+}
+
+fn classify_code(code: &str) -> NumberFormat {
+    // 첫 구역(양수)만 본다. 따옴표 · 이스케이프 · 대괄호는 글자가 아니다.
+    let mut chars = code.chars().peekable();
+    let mut letters = String::new();
+    let mut pattern: Vec<Option<char>> = Vec::new();
+    let mut padding_only = true;
+    let mut elapsed = None;
+    // 숫자 자리(`0` · `#` · `?`)가 있는 구역은 숫자다 — 초의 소수(`ss.0`)만 시각에 속한다.
+    let (mut digits, mut fraction) = (false, false);
+    while let Some(c) = chars.next() {
+        if c == '.' {
+            fraction = letters.ends_with('s');
+        } else if c != '0' {
+            fraction = false;
+        }
+        if matches!(c, '0' | '#' | '?') {
+            digits |= !fraction;
+        }
+        match c {
+            ';' => break,
+            '"' => pattern.extend(chars.by_ref().take_while(|c| *c != '"').map(Some)),
+            '\\' => pattern.extend(chars.next().map(Some)),
+            '_' | '*' => {
+                chars.next();
+            }
+            '[' => {
+                let inside: String = chars.by_ref().take_while(|c| *c != ']').collect::<String>().to_ascii_lowercase();
+                if let Some(unit) = inside.chars().next().filter(|u| matches!(u, 'h' | 'm' | 's') && inside.chars().all(|c| c == *u)) {
+                    elapsed = Some(unit);
+                    letters.push(unit);
+                }
+            }
+            '0' => pattern.push(None),
+            '-' | ' ' | '(' | ')' => pattern.push(Some(c)),
+            other => {
+                padding_only = false;
+                letters.push(other.to_ascii_lowercase());
+            }
+        }
+    }
+    // `General` 의 다른 이름들 — 글자가 날짜 기호가 아니다.
+    let letters = letters.replace("general", "").replace("standard", "").replace("g/표준", "").replace("am/pm", "h").replace("a/p", "h");
+    // `0 m` · `#,##0 sec` 처럼 따옴표 없이 적은 단위 — 날짜 · 시각이 아니다.
+    if (digits && !padding_only) || letters.contains("e+") || letters.contains("e-") || letters.contains('@') {
+        return NumberFormat::Plain;
+    }
+    let has = |c: char| letters.contains(c);
+    if let Some(unit) = elapsed {
+        return NumberFormat::Elapsed { unit, seconds: has('s') };
+    }
+    let time = has('h') || has('s');
+    let date = has('y') || has('d') || has('e') || has('g') || (has('m') && !time);
+    match (date, time) {
+        (true, time) => NumberFormat::Date { time },
+        (false, true) => NumberFormat::Time { seconds: has('s') },
+        _ if padding_only && pattern.iter().filter(|p| p.is_none()).count() >= 2 => NumberFormat::Padded(pattern),
+        _ => NumberFormat::Plain,
+    }
+}
+
+/// `styles.xml` → 서식 번호(`s`)마다의 종류.
+pub fn cell_formats(styles_xml: &str) -> Vec<NumberFormat> {
+    let Ok(root) = parse_document(styles_xml) else {
+        return Vec::new();
+    };
+    let codes: HashMap<u32, String> = root
+        .child("numFmts")
+        .map(|list| list.children_named("numFmt").filter_map(|f| Some((f.attr("numFmtId")?.parse().ok()?, f.attr("formatCode")?))).collect())
+        .unwrap_or_default();
+    let Some(xfs) = root.child("cellXfs") else {
+        return Vec::new();
+    };
+    xfs.children_named("xf")
+        .map(|xf| {
+            let id = xf.attr("numFmtId").and_then(|v| v.parse().ok()).unwrap_or(0);
+            classify_format(id, codes.get(&id).map(String::as_str))
+        })
+        .collect()
+}
+
+/// 1970-01-01 부터의 날수 (그레고리력).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+fn date_text(serial_day: i64, date1904: bool) -> String {
+    let days = if date1904 {
+        days_from_civil(1904, 1, 1) + serial_day
+    } else {
+        match serial_day {
+            // Excel 은 1900 년을 윤년으로 센다 — 60 은 실제로 없는 날이다.
+            60 => return "1900-02-29".to_string(),
+            0 => return "1900-01-00".to_string(),
+            1..=59 => days_from_civil(1899, 12, 31) + serial_day,
+            _ => days_from_civil(1899, 12, 30) + serial_day,
+        }
+    };
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// 저장된 숫자 → 화면에 보이는 뜻. 바꿀 것이 없거나 범위를 벗어나면 `None`.
+pub fn formatted_number(raw: &str, format: &NumberFormat, date1904: bool) -> Option<(String, &'static str)> {
+    let number: f64 = raw.trim().parse().ok().filter(|n: &f64| n.is_finite())?;
+    if let NumberFormat::Padded(pattern) = format {
+        if number.fract() != 0.0 || number.abs() >= 1e15 {
+            return None;
+        }
+        let mut digits: Vec<char> = format!("{}", number.abs() as u64).chars().collect();
+        let mut out = Vec::new();
+        for slot in pattern.iter().rev() {
+            match slot {
+                None => out.push(digits.pop().unwrap_or('0')),
+                Some(literal) => out.push(*literal),
+            }
+        }
+        // 자리보다 긴 수는 앞에 모두 남긴다.
+        let first_slot_left: String = digits.into_iter().collect();
+        let body: String = out.into_iter().rev().collect();
+        let sign = if number < 0.0 { "-" } else { "" };
+        return Some((format!("{sign}{first_slot_left}{body}"), "code"));
+    }
+    if matches!(format, NumberFormat::Plain) {
+        return None;
+    }
+    let elapsed = matches!(format, NumberFormat::Elapsed { .. });
+    if number.abs() >= 2_958_466.0 || (number < 0.0 && !elapsed) {
+        return None;
+    }
+    let total = (number.abs() * 86_400_000.0).round() as i64;
+    let (day, rest) = (total / 86_400_000, total % 86_400_000);
+    let clock = |hours: i64, seconds: bool| {
+        let (m, s, ms) = (rest / 60_000 % 60, rest / 1000 % 60, rest % 1000);
+        let mut text = format!("{hours:02}:{m:02}");
+        if seconds || s != 0 || ms != 0 {
+            text.push_str(&format!(":{s:02}"));
+        }
+        if ms != 0 {
+            text.push_str(&format!(".{ms:03}"));
+        }
+        text
+    };
+    let time = |seconds: bool| clock(rest / 3_600_000, seconds);
+    let date = || date_text(day, date1904);
+    // 1900 방식에서 0 은 날짜가 아니다(빈 칸을 참조한 수식 따위).
+    let no_date = day == 0 && !date1904;
+    Some(match format {
+        NumberFormat::Date { time: with_time } => {
+            if no_date {
+                return None;
+            }
+            match *with_time || rest != 0 {
+                true => (format!("{} {}", date(), time(false)), "datetime"),
+                false => (date(), "date"),
+            }
+        }
+        // 1904 방식의 통합 문서에서도 하루가 안 되는 값은 시각이다.
+        NumberFormat::Time { seconds } if day == 0 => (time(*seconds), "time"),
+        NumberFormat::Time { seconds } => (format!("{} {}", date(), time(*seconds)), "datetime"),
+        NumberFormat::Local if day == 0 && rest != 0 => (time(false), "time"),
+        NumberFormat::Local if no_date => return None,
+        NumberFormat::Local if rest == 0 => (date(), "date"),
+        NumberFormat::Local => (format!("{} {}", date(), time(false)), "datetime"),
+        NumberFormat::Elapsed { unit, seconds } => {
+            let sign = if number < 0.0 { "-" } else { "" };
+            // `[mm]:ss.0` · `[s].00` 의 초 아래 자리.
+            let fraction = if total % 1000 != 0 { format!(".{:03}", total % 1000) } else { String::new() };
+            let text = match unit {
+                'h' => clock(total / 3_600_000, *seconds),
+                'm' => format!("{:02}:{:02}{fraction}", total / 60_000, total / 1000 % 60),
+                _ => format!("{}{fraction}", total / 1000),
+            };
+            (format!("{sign}{text}"), "duration")
+        }
+        NumberFormat::Plain | NumberFormat::Padded(_) => return None,
+    })
+}
+
+/// 쓸 날짜·시각.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Temporal {
+    date: Option<(i64, i64, i64)>,
+    seconds: u32,
+}
+
+impl Temporal {
+    /// `kind` 는 `date`(2026-12-27) · `time`(13:45) · `datetime`(2026-12-27 13:45).
+    pub fn parse(kind: &str, text: &str) -> Result<Temporal, String> {
+        let shape = match kind {
+            "date" => "2026-12-27",
+            "time" => "13:45 or 13:45:30",
+            _ => "2026-12-27 13:45",
+        };
+        let bad = || format!("'{text}' is not a valid {kind} — write it like {shape}");
+        let text = text.trim();
+        let (day, clock) = match kind {
+            "date" => (Some(text), None),
+            "time" => (None, Some(text)),
+            _ => {
+                let (day, clock) = text.split_once([' ', 'T']).ok_or_else(bad)?;
+                (Some(day), Some(clock.trim()))
+            }
+        };
+        let number = |part: &str| (!part.is_empty() && part.len() <= 4 && part.bytes().all(|b| b.is_ascii_digit())).then(|| part.parse::<i64>().ok()).flatten();
+        let date = match day {
+            None => None,
+            Some(day) => {
+                let parts: Vec<&str> = day.split(['-', '/', '.']).collect();
+                let [y, m, d] = parts[..] else { return Err(bad()) };
+                let (Some(y), Some(m), Some(d)) = (number(y), number(m), number(d)) else { return Err(bad()) };
+                // 없는 날(2월 30일)은 되돌려 계산하면 달라진다.
+                if !(1900..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 || civil_from_days(days_from_civil(y, m, d)) != (y, m, d) {
+                    return Err(bad());
+                }
+                Some((y, m, d))
+            }
+        };
+        let seconds = match clock {
+            None => 0,
+            Some(clock) => {
+                let parts: Vec<Option<i64>> = clock.split(':').map(number).collect();
+                let (h, m, s) = match parts[..] {
+                    [Some(h), Some(m)] => (h, m, 0),
+                    [Some(h), Some(m), Some(s)] => (h, m, s),
+                    _ => return Err(bad()),
+                };
+                if h > 23 || m > 59 || s > 59 {
+                    return Err(bad());
+                }
+                (h * 3600 + m * 60 + s) as u32
+            }
+        };
+        Ok(Temporal { date, seconds })
+    }
+
+    /// Excel 의 날짜 번호.
+    pub fn serial(&self, date1904: bool) -> Result<String, String> {
+        let day = match self.date {
+            None => 0,
+            Some((y, m, d)) => {
+                let days = days_from_civil(y, m, d);
+                let serial = if date1904 {
+                    days - days_from_civil(1904, 1, 1)
+                } else if days >= days_from_civil(1900, 3, 1) {
+                    days - days_from_civil(1899, 12, 30)
+                } else {
+                    days - days_from_civil(1899, 12, 31)
+                };
+                if serial < 0 {
+                    return Err(format!("this workbook counts dates from 1904-01-01; {y:04}-{m:02}-{d:02} is earlier"));
+                }
+                serial
+            }
+        };
+        Ok(format!("{}", day as f64 + f64::from(self.seconds) / 86_400.0))
+    }
+
+    /// 칸에 줄 표시 형식.
+    pub fn format_code(&self) -> &'static str {
+        let seconds = self.seconds % 60 != 0;
+        match (self.date.is_some(), self.seconds != 0, seconds) {
+            (true, false, _) => "yyyy-mm-dd",
+            (true, true, false) => "yyyy-mm-dd hh:mm",
+            (true, true, true) => "yyyy-mm-dd hh:mm:ss",
+            (false, _, false) => "hh:mm",
+            (false, _, true) => "hh:mm:ss",
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 서식 추가
+
+/// `styles.xml` 에 필요한 칸 서식만 더한다. 있던 서식은 바꾸지 않는다.
+pub struct StyleBook {
+    pub xml: String,
+    pub changed: bool,
+    made: HashMap<(usize, Option<String>, bool), usize>,
+}
+
+fn open_tag(element: &Element, set: &[(&str, String)]) -> String {
+    let mut attrs: Vec<(String, String)> = element.attrs.iter().filter(|(k, _)| !set.iter().any(|(n, _)| n == k)).cloned().collect();
+    attrs.extend(set.iter().map(|(k, v)| (k.to_string(), v.clone())));
+    format!("<{}{}>", element.name, attrs_text(&attrs))
+}
+
+/// 목록 요소 끝에 자식을 붙이고 `count` 를 고친다.
+fn append_to(xml: &str, list: &Element, child: &str) -> String {
+    let count = list.children.len() + 1;
+    let inner = &xml[list.open_end..list.close_start];
+    let head = open_tag(list, &[("count", count.to_string())]);
+    format!("{}{head}{inner}{child}</{}>{}", &xml[..list.start], list.name, &xml[list.end..])
+}
+
+impl StyleBook {
+    pub fn new(xml: String) -> Self {
+        StyleBook { xml, changed: false, made: HashMap::new() }
+    }
+
+    /// `code` 서식의 번호 — 없으면 새로 넣는다.
+    fn number_format_id(&mut self, code: &str) -> Result<u32, String> {
+        let root = parse_document(&self.xml)?;
+        let prefix = root.prefix().to_string();
+        let list = root.child("numFmts");
+        let mut highest = 163;
+        for format in list.into_iter().flat_map(|l| l.children_named("numFmt")) {
+            let id: u32 = format.attr("numFmtId").and_then(|v| v.parse().ok()).unwrap_or(0);
+            if format.attr("formatCode").as_deref() == Some(code) {
+                return Ok(id);
+            }
+            highest = highest.max(id);
+        }
+        let id = highest + 1;
+        let entry = format!("<{prefix}numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", escape_text(code));
+        self.xml = match list {
+            // `numFmts` 는 `styleSheet` 의 첫 자식이어야 한다.
+            None => {
+                let block = format!("<{prefix}numFmts count=\"1\">{entry}</{prefix}numFmts>");
+                format!("{}{block}{}", &self.xml[..root.open_end], &self.xml[root.open_end..])
+            }
+            Some(list) => append_to(&self.xml, list, &entry),
+        };
+        Ok(id)
+    }
+
+    /// `base` 서식에 날짜 형식(`format`)·자동 줄바꿈(`wrap`)을 더한 서식 번호.
+    pub fn style_for(&mut self, base: usize, format: Option<&str>, wrap: bool) -> Result<usize, String> {
+        let key = (base, format.map(str::to_string), wrap);
+        if let Some(index) = self.made.get(&key) {
+            return Ok(*index);
+        }
+        // 이미 그런 종류의 서식이면 그 모양을 그대로 둔다.
+        let fits = format.map_or(true, |code| {
+            let wanted = classify_code(code);
+            cell_formats(&self.xml).get(base).is_some_and(|current| {
+                matches!(
+                    (&wanted, current),
+                    (NumberFormat::Date { time: false }, NumberFormat::Date { .. } | NumberFormat::Local)
+                        | (NumberFormat::Date { time: true }, NumberFormat::Date { time: true })
+                        | (NumberFormat::Time { .. }, NumberFormat::Time { .. } | NumberFormat::Elapsed { .. })
+                )
+            })
+        });
+        let format_id = match format.filter(|_| !fits) {
+            Some(code) => Some(self.number_format_id(code)?),
+            None => None,
+        };
+        let root = parse_document(&self.xml)?;
+        let prefix = root.prefix().to_string();
+        let list = root.child("cellXfs").ok_or("styles.xml 에 cellXfs 가 없습니다")?;
+        let xfs: Vec<&Element> = list.children_named("xf").collect();
+        let source = xfs.get(base).or_else(|| xfs.first()).copied();
+        let alignment = source.and_then(|x| x.child("alignment"));
+        let wrapped = alignment.is_some_and(|a| matches!(a.attr("wrapText").as_deref(), Some("1" | "true")));
+        if format_id.is_none() && (!wrap || wrapped) {
+            return Ok(base);
+        }
+        let mut set: Vec<(&str, String)> = Vec::new();
+        if let Some(id) = format_id {
+            set.push(("numFmtId", id.to_string()));
+            set.push(("applyNumberFormat", "1".into()));
+        }
+        let mut inner: String = source
+            .map(|x| x.children.iter().filter(|c| !(wrap && c.local() == "alignment")).map(|c| c.raw(&self.xml)).collect())
+            .unwrap_or_default();
+        if wrap {
+            set.push(("applyAlignment", "1".into()));
+            let mut attrs: Vec<(String, String)> =
+                alignment.map(|a| a.attrs.iter().filter(|(k, _)| k != "wrapText").cloned().collect()).unwrap_or_default();
+            attrs.push(("wrapText".into(), "1".into()));
+            // `alignment` 는 `protection` 앞에 온다.
+            inner.insert_str(0, &format!("<{prefix}alignment{}/>", attrs_text(&attrs)));
+        }
+        let head = match source {
+            Some(x) => open_tag(x, &set),
+            None => format!("<{prefix}xf{}>", set.iter().map(|(k, v)| format!(" {k}=\"{v}\"")).collect::<String>()),
+        };
+        let index = xfs.len();
+        self.xml = append_to(&self.xml, list, &format!("{head}{inner}</{prefix}xf>"));
+        self.changed = true;
+        self.made.insert(key, index);
+        Ok(index)
+    }
 }
 
 // ---------------------------------------------------------------- 편집
@@ -622,6 +1094,7 @@ fn apply_one(
     sheet_prefix: &str,
     columns: &[(usize, usize, String)],
     edit: &CellEdit,
+    styles: Option<(&mut StyleBook, Option<&str>)>,
     removed_formulas: &mut Vec<String>,
 ) -> Result<(), String> {
     let reference = cell_ref(edit.column, edit.row);
@@ -633,7 +1106,7 @@ fn apply_one(
         cells: BTreeMap::new(),
         extra: String::new(),
     });
-    let kept: Vec<(String, String)> = match state.cells.get(&edit.column) {
+    let mut kept: Vec<(String, String)> = match state.cells.get(&edit.column) {
         Some(existing) => {
             let cell = parse_document(existing)?;
             if cell.child("f").is_some() {
@@ -664,6 +1137,16 @@ fn apply_one(
                 .unwrap_or_default()
         }
     };
+    // 날짜·시각과 여러 줄 글은 그에 맞는 서식이 있어야 그렇게 보인다. 있던 서식은 바탕으로 쓴다.
+    if let Some((book, format)) = styles {
+        let wrap = matches!(&edit.value, NewValue::Text(t) if t.contains('\n'));
+        if format.is_some() || wrap {
+            let base = kept.iter().find(|(k, _)| k == "s").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+            let style = book.style_for(base, format, wrap)?;
+            kept.retain(|(k, _)| k != "s");
+            kept.push(("s".to_string(), style.to_string()));
+        }
+    }
     let xml = cell_xml(&state.prefix, &reference, &kept, &edit.value);
     state.cells.insert(edit.column, xml);
     state.dirty = true;
@@ -716,6 +1199,17 @@ pub fn edit_sheet(
     edits: &[CellEdit],
     table_headers: &[((usize, usize), (usize, usize))],
 ) -> Result<SheetEdit, String> {
+    edit_sheet_styled(xml, edits, table_headers, None, &HashMap::new())
+}
+
+/// `edit_sheet` 에 서식까지 — `formats` 는 날짜·시각 칸의 표시 형식이다.
+pub fn edit_sheet_styled(
+    xml: &str,
+    edits: &[CellEdit],
+    table_headers: &[((usize, usize), (usize, usize))],
+    mut styles: Option<&mut StyleBook>,
+    formats: &HashMap<(usize, usize), String>,
+) -> Result<SheetEdit, String> {
     let root = parse_document(xml)?;
     let sheet_data = root.child("sheetData").ok_or("시트에 sheetData 가 없습니다")?;
     for edit in edits {
@@ -731,7 +1225,9 @@ pub fn edit_sheet(
     let columns = column_styles(&root);
     let mut removed_formulas = Vec::new();
     for edit in edits {
-        apply_one(&mut rows, sheet_data.prefix(), &columns, edit, &mut removed_formulas)?;
+        let format = formats.get(&(edit.column, edit.row)).map(String::as_str);
+        let styled = styles.as_deref_mut().map(|book| (book, format));
+        apply_one(&mut rows, sheet_data.prefix(), &columns, edit, styled, &mut removed_formulas)?;
     }
     // `<sheetData/>` 처럼 비어 있던 경우까지 한 형태로 다시 쓴다.
     let body = format!(
@@ -787,6 +1283,34 @@ pub fn remove_children(xml: &str, drop: impl Fn(&Element) -> bool) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 49차 후속: 따옴표 없이 적은 단위를 날짜 · 시각 기호로 읽지 않는다.
+    #[test]
+    fn number_formats_with_unit_letters_stay_numbers() {
+        for code in ["0 m", "0.0 kg", "#,##0 EUR", "0 USD", "#,##0 sec", "0 days", "BD0", "Standard", "G/표준", "0.0 h", "?? d", "#\"th\""] {
+            assert_eq!(classify_format(164, Some(code)), NumberFormat::Plain, "{code}");
+        }
+        for code in ["mm:ss.0", "h:mm:ss.000", "[ss].00", "[h]:mm:ss.00", "yyyy-mm-dd hh:mm", "d", "mm"] {
+            assert_ne!(classify_format(164, Some(code)), NumberFormat::Plain, "{code}");
+        }
+    }
+
+    #[test]
+    fn times_in_a_1904_workbook_and_fractions_of_elapsed_time_are_kept() {
+        let show = |raw: &str, code: &str, date1904: bool| formatted_number(raw, &classify_format(164, Some(code)), date1904).map(|(text, kind)| format!("{text} {kind}"));
+        // 13:45 — 1904 방식이어도 날짜가 붙지 않는다.
+        for code in ["hh:mm", "h:mm:ss"] {
+            assert!(show("0.5729166666666666", code, true).unwrap().starts_with("13:45"), "{code}");
+            assert!(show("0.5729166666666666", code, true).unwrap().ends_with(" time"), "{code}");
+        }
+        assert_eq!(formatted_number("0.5729166666666666", &NumberFormat::Local, true).unwrap(), ("13:45".to_string(), "time"));
+        assert_eq!(show("0", "yyyy-mm-dd", true).unwrap(), "1904-01-01 date");
+        // 61.5 초.
+        let raw = "0.0007118055555555555";
+        assert_eq!(show(raw, "[mm]:ss.0", false).unwrap(), "01:01.500 duration");
+        assert_eq!(show(raw, "[s].00", false).unwrap(), "61.500 duration");
+        assert_eq!(show("0.5", "[mm]:ss", false).unwrap(), "720:00 duration");
+    }
 
     const SHEET: &str = concat!(
         r#"<?xml version="1.0"?><worksheet><dimension ref="A1:D7"/><cols><col min="5" max="5" style="9"/></cols><sheetData>"#,

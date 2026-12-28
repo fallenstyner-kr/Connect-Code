@@ -179,13 +179,18 @@ fn error_text_of(result: &Value) -> String {
     format!("{}…", &joined[..end])
 }
 
+/// 서버 프로그램이 스스로 끝났을 때의 사유. `detail` 은 stderr 마지막 줄(` — stderr: …`)이거나 빈 글.
+fn process_exited(detail: &str) -> String {
+    crate::i18n::tr(&format!("서버 프로그램이 종료되었습니다{detail}"), &format!("mcp server process exited{detail}"))
+}
+
 impl McpError {
     pub fn msg(&self) -> String {
         match self {
-            McpError::Timeout => "mcp timeout".into(),
-            McpError::Transport(s) => format!("mcp transport: {s}"),
-            McpError::Protocol(s) => format!("mcp protocol: {s}"),
-            McpError::NotReady => "mcp server not ready".into(),
+            McpError::Timeout => crate::i18n::tr("제한 시간 안에 답이 오지 않았습니다", "no answer within the time limit"),
+            McpError::Transport(s) => crate::i18n::tr(&format!("연결 오류: {s}"), &format!("connection error: {s}")),
+            McpError::Protocol(s) => s.clone(),
+            McpError::NotReady => crate::i18n::tr("서버가 아직 준비되지 않았습니다", "the server is not ready"),
             McpError::Aborted => crate::i18n::tr("사용자가 실행을 중지했습니다.", "The user stopped the run."),
         }
     }
@@ -526,7 +531,7 @@ fn write_json_line_raw(stdin: &mut Box<dyn Write + Send>, msg: &Value) -> Result
     let err = |e: std::io::Error| {
         // Windows: ERROR_BROKEN_PIPE(109) · ERROR_NO_DATA(232, "파이프가 닫히는 중입니다").
         if e.kind() == std::io::ErrorKind::BrokenPipe || matches!(e.raw_os_error(), Some(109) | Some(232)) {
-            McpError::Transport("mcp server process exited".into())
+            McpError::Transport(process_exited(""))
         } else {
             McpError::Transport(e.to_string())
         }
@@ -777,7 +782,7 @@ impl McpStdioTransport {
             let detail = format_stderr_tail(&tail_for_exit.lock().unwrap_or_else(|e| e.into_inner()));
             let orphaned: Vec<_> = p2.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
             for (_, tx) in orphaned {
-                let _ = tx.send(Err(McpError::Transport(format!("mcp server process exited{detail}"))));
+                let _ = tx.send(Err(McpError::Transport(process_exited(&detail))));
             }
         });
 
@@ -825,7 +830,10 @@ impl McpStdioTransport {
                     true
                 } else {
                     let fresh = Self::launch(&self.launch).map_err(|e| {
-                        McpError::Transport(format!("mcp server process exited and could not be restarted: {}", e.msg()))
+                        McpError::Transport(crate::i18n::tr(
+                            &format!("서버 프로그램이 종료되었고 다시 시작하지 못했습니다: {}", e.msg()),
+                            &format!("mcp server process exited and could not be restarted: {}", e.msg()),
+                        ))
                     })?;
                     let mut guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
                     // 띄우는 사이 `shutdown()` 이 끝났으면 새 프로세스를 남기지 않는다.
@@ -855,7 +863,10 @@ impl McpStdioTransport {
                         if matches!(e, McpError::Aborted) {
                             return Err(McpError::Aborted);
                         }
-                        return Err(McpError::Transport(format!("mcp server process exited; restarting it failed: {}", e.msg())));
+                        return Err(McpError::Transport(crate::i18n::tr(
+                            &format!("서버 프로그램이 종료되었고 다시 시작하지 못했습니다: {}", e.msg()),
+                            &format!("mcp server process exited; restarting it failed: {}", e.msg()),
+                        )));
                     }
                 }
             }
@@ -867,14 +878,14 @@ impl McpStdioTransport {
     fn write_line(&self, msg: &Value, timeout: Duration) -> Result<(), McpError> {
         let write_tx = match self.process.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             Some(process) => process.write_tx.clone(),
-            None => return Err(McpError::Transport("mcp server process exited".into())),
+            None => return Err(McpError::Transport(process_exited(""))),
         };
         let (done_tx, done_rx) = mpsc::channel();
         write_tx
             .try_send(StdioWriteJob::Notify { msg: msg.clone(), done: done_tx })
             .map_err(|e| match e {
                 mpsc::TrySendError::Full(_) => McpError::Transport("mcp server stdin queue is full".into()),
-                mpsc::TrySendError::Disconnected(_) => McpError::Transport("mcp server process exited".into()),
+                mpsc::TrySendError::Disconnected(_) => McpError::Transport(process_exited("")),
             })?;
         done_rx.recv_timeout(timeout).unwrap_or(Err(McpError::Timeout))
     }
@@ -888,14 +899,14 @@ impl McpStdioTransport {
                 Arc::clone(&process.eof),
                 process.write_tx.clone(),
             ),
-            None => return Err(McpError::Transport("mcp server process exited".into())),
+            None => return Err(McpError::Transport(process_exited(""))),
         };
         let (tx, rx) = mpsc::channel();
         pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
         // 읽기 스레드가 이미 끝났으면 아무도 깨우지 않는다(끝남 표시가 대기열 비우기보다 먼저다).
         if eof.load(std::sync::atomic::Ordering::SeqCst) {
             pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            return Err(McpError::Transport(format!("mcp server process exited{}", self.diagnostics())));
+            return Err(McpError::Transport(process_exited(&self.diagnostics())));
         }
         if let Err(err) = write_tx.try_send(StdioWriteJob::Request {
             msg: msg.clone(),
@@ -905,7 +916,7 @@ impl McpStdioTransport {
             pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(match err {
                 mpsc::TrySendError::Full(_) => McpError::Transport("mcp server stdin queue is full".into()),
-                mpsc::TrySendError::Disconnected(_) => McpError::Transport("mcp server process exited".into()),
+                mpsc::TrySendError::Disconnected(_) => McpError::Transport(process_exited("")),
             });
         }
         match rx.recv_timeout(timeout) {
@@ -1504,7 +1515,7 @@ impl McpLifecycle {
             Err(McpError::Protocol(msg)) => Err(McpError::Protocol(format!("{msg}{}", unresolved_placeholder_hint(cfg)))),
             Err(McpError::Timeout) => {
                 let hint = unresolved_placeholder_hint(cfg);
-                Err(if hint.is_empty() { McpError::Timeout } else { McpError::Transport(format!("mcp timeout{hint}")) })
+                Err(if hint.is_empty() { McpError::Timeout } else { McpError::Transport(format!("{}{hint}", McpError::Timeout.msg())) })
             }
             other => other,
         };
@@ -1565,7 +1576,7 @@ impl McpLifecycle {
             // 서버가 stderr 에 남긴 원인(없는 모듈·키 누락 등)을 사유에 붙인다. 오류 종류는 그대로 둔다.
             Err(McpError::Timeout) => {
                 let detail = client.diagnostics();
-                return Err(if detail.is_empty() { McpError::Timeout } else { McpError::Transport(format!("mcp timeout{detail}")) });
+                return Err(if detail.is_empty() { McpError::Timeout } else { McpError::Transport(format!("{}{detail}", McpError::Timeout.msg())) });
             }
             Err(McpError::Transport(msg)) if !msg.contains(" — stderr: ") => {
                 let detail = client.diagnostics();
@@ -2086,9 +2097,7 @@ impl McpManager {
             return mgr;
         }
         let default_timeout = settings["integrations"]["mcp"]["defaultRequestTimeoutMs"].as_u64();
-        let include_global = crate::claude_compat::auto_load_global_claude_plugins(settings);
-        let claude_entries =
-            crate::claude_compat::discover_claude_mcp_servers_scoped(cwd, None, include_global);
+        let claude_entries = crate::claude_compat::discover_claude_mcp_servers_scoped(cwd, None, crate::claude_compat::Scope::of(settings));
         // (설정, 정의 파일, 작업 폴더에서 왔는가)
         let mut extra: Vec<(McpServerConfig, String, bool)> = claude_entries
             .into_iter()
@@ -2104,20 +2113,9 @@ impl McpManager {
             })
             .collect();
         // integrations.plugins.paths 에 등록된 플러그인/마켓플레이스의 `.mcp.json` / `mcpServers` 도 병합.
-        let plugins_enabled = settings
-            .pointer("/integrations/plugins/enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if plugins_enabled {
-            if let Some(ppaths) = settings
-                .pointer("/integrations/plugins/paths")
-                .and_then(|v| v.as_array())
-            {
-                let resolved_paths: Vec<std::path::PathBuf> = ppaths
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .map(|p| crate::tools::resolve(cwd, p))
-                    .collect();
+        {
+            let resolved_paths = crate::claude_compat::active_plugin_paths(cwd, settings);
+            if !resolved_paths.is_empty() {
                 let mut loader = crate::plugin::PluginLoader::new();
                 for plugin in loader.load(&resolved_paths).loaded {
                     let root = plugin.root_directory.as_deref().map(Path::new);

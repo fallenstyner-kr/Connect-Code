@@ -60,6 +60,83 @@ pub struct ClaudeAddonRecord {
     pub enabled: bool,
     #[serde(default)]
     pub from_workspace_origin: bool,
+    /// 49차 BUG-105: 읽지 못한 정의 파일과 사유 — 있으면 "오류" 로 보이고 설치하지 않는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// "플러그인 통합 활성화"(`integrations.plugins.enabled`) — 적지 않았으면 켜짐.
+/// 49차 BUG-022: 플러그인에서 무엇이든 읽는 곳은 이 판정을 거친다.
+pub fn plugins_enabled(settings: &Value) -> bool {
+    settings.pointer("/integrations/plugins/enabled").and_then(Value::as_bool) != Some(false)
+}
+
+/// 탐색 범위 — 전역 `~/.claude` 를 읽는가, 플러그인을 읽는가.
+#[derive(Debug, Clone, Copy)]
+pub struct Scope {
+    pub global_home: bool,
+    pub plugins: bool,
+}
+
+impl From<bool> for Scope {
+    fn from(global_home: bool) -> Self {
+        Scope { global_home, plugins: true }
+    }
+}
+
+impl Scope {
+    pub fn of(settings: &Value) -> Self {
+        Scope { global_home: auto_load_global_claude_plugins(settings), plugins: plugins_enabled(settings) }
+    }
+}
+
+/// 이 폴더의 플러그인을 `/plugin disable`(또는 `enabledPlugins`)로 껐는가.
+/// `global_home` 이 꺼져 있으면 `~/.claude/settings.json` 은 읽지 않는다.
+pub fn plugin_dir_disabled(cwd: &Path, dir: &Path, global_home: bool) -> bool {
+    let reg = load_registry(cwd);
+    let home = global_home.then(user_home_dir).flatten();
+    let claude_enabled = load_claude_enabled_plugins_map(cwd, home.as_deref());
+    if reg.disabled_plugins.is_empty() && claude_enabled.is_empty() {
+        return false;
+    }
+    let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if reg.disabled_plugins.iter().any(|d| d.eq_ignore_ascii_case(folder)) {
+        return true;
+    }
+    inspect_addon_dir(dir, cwd, "plugin").is_some_and(|rec| is_plugin_disabled(&rec, &reg.disabled_plugins, &claude_enabled))
+}
+
+/// 설정 `integrations.plugins.paths` 중 지금 읽을 폴더 — 스위치가 꺼졌거나 끈 플러그인은 뺀다.
+pub fn active_plugin_paths(cwd: &Path, settings: &Value) -> Vec<PathBuf> {
+    if !plugins_enabled(settings) {
+        return Vec::new();
+    }
+    let global_home = auto_load_global_claude_plugins(settings);
+    configured_plugin_paths(cwd, settings).into_iter().filter(|p| !plugin_dir_disabled(cwd, p, global_home)).collect()
+}
+
+/// 설정 `integrations.plugins.paths` 에 적힌 폴더 전부 — `/plugin` 이 끈 것까지 보인다.
+fn configured_plugin_paths(cwd: &Path, settings: &Value) -> Vec<PathBuf> {
+    settings
+        .pointer("/integrations/plugins/paths")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(|p| crate::tools::resolve(cwd, p)).collect())
+        .unwrap_or_default()
+}
+
+fn folder_name(dir: &Path) -> String {
+    dir.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string()
+}
+
+/// 플러그인 정의 파일(매니페스트 · `.mcp.json`)이 JSON 으로 읽히는가.
+fn json_file_problem(path: &str) -> Option<String> {
+    let shown = path.replace('\\', "/");
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+            .err()
+            .map(|e| format!("{shown}: {e}")),
+        Err(e) => Some(format!("{shown}: {e}")),
+    }
 }
 
 /// Claude Code 플러그인/워크스페이스 에이전트 정의 (`agents/*.md`).
@@ -339,6 +416,12 @@ pub fn register_path(cwd: &Path, raw_path: &str) -> Result<Value, String> {
     } else {
         // 디렉터리: Claude Code 플러그인/애드온 또는 스킬 디렉터리.
         if let Some(addon) = inspect_addon_dir(&resolved, cwd, "registered") {
+            if let Some(reason) = &addon.error {
+                return Err(crate::i18n::tr(
+                    &format!("오류: 플러그인을 설치하지 않았습니다. 파일을 고친 뒤 다시 설치하세요 — {reason}"),
+                    &format!("Error: the plugin was not installed. Fix the file and install it again — {reason}"),
+                ));
+            }
             let summary = format!(
                 "Registered addon '{}' (skills: {}, commands: {}, mcp: {})",
                 addon.name,
@@ -674,9 +757,10 @@ pub fn mcp_extra_watch_paths(cwd: &Path, include_global_home: bool) -> Vec<PathB
 pub fn discover_claude_mcp_servers_scoped(
     cwd: &Path,
     home_dir: Option<&Path>,
-    include_global_home: bool,
+    scope: impl Into<Scope>,
 ) -> Vec<ClaudeMcpEntry> {
-    let effective_home = if include_global_home {
+    let scope: Scope = scope.into();
+    let effective_home = if scope.global_home {
         home_dir.map(PathBuf::from).or_else(user_home_dir)
     } else {
         None
@@ -745,7 +829,7 @@ pub fn discover_claude_mcp_servers_scoped(
     }
 
     // 4. 탐색된 Claude Code 애드온 / 플러그인 내부의 `.mcp.json`, 경로 지정 `mcpServers`, 및 인라인 `mcpServers`.
-    let addons = discover_claude_addons_scoped(cwd, effective_home.as_deref(), include_global_home);
+    let addons = discover_claude_addons_scoped(cwd, effective_home.as_deref(), scope);
     for addon in &addons {
         let root = Path::new(&addon.root_dir);
         let ws_origin = addon.from_workspace_origin;
@@ -1096,6 +1180,19 @@ pub fn inspect_addon_dir(dir: &Path, cwd: &Path, source: &str) -> Option<ClaudeA
         return None;
     }
 
+    let mut problems: Vec<String> = manifest_path
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .chain(mcp_config_paths.iter().cloned())
+        .filter_map(|p| json_file_problem(&p))
+        .collect();
+    for problem in crate::hooks::HookExecutor::plugin_problems(dir) {
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
+    let error = (!problems.is_empty()).then(|| problems.join("; "));
+
     Some(ClaudeAddonRecord {
         id,
         name,
@@ -1115,6 +1212,7 @@ pub fn inspect_addon_dir(dir: &Path, cwd: &Path, source: &str) -> Option<ClaudeA
         scope: None,
         enabled: true,
         from_workspace_origin: source == "registered" || source.starts_with("workspace"),
+        error,
     })
 }
 
@@ -1221,9 +1319,10 @@ pub fn discover_all_claude_addons(cwd: &Path, home_dir: Option<&Path>) -> Vec<Cl
 pub fn discover_all_claude_addons_scoped(
     cwd: &Path,
     home_dir: Option<&Path>,
-    include_global_home: bool,
+    scope: impl Into<Scope>,
 ) -> Vec<ClaudeAddonRecord> {
-    let effective_home = if include_global_home {
+    let scope: Scope = scope.into();
+    let effective_home = if scope.global_home {
         home_dir.map(PathBuf::from).or_else(user_home_dir)
     } else {
         None
@@ -1233,6 +1332,7 @@ pub fn discover_all_claude_addons_scoped(
     let reg = load_registry(cwd);
     let claude_enabled_map = load_claude_enabled_plugins_map(cwd, effective_home.as_deref());
 
+    let plugins_on = scope.plugins;
     let mut try_add = |dir: &Path,
                        source: &str,
                        marketplace: Option<String>,
@@ -1254,7 +1354,7 @@ pub fn discover_all_claude_addons_scoped(
                     rec.version = v;
                 }
             }
-            rec.enabled = entry_enabled && !is_plugin_disabled(&rec, &reg.disabled_plugins, &claude_enabled_map);
+            rec.enabled = plugins_on && entry_enabled && !is_plugin_disabled(&rec, &reg.disabled_plugins, &claude_enabled_map);
             seen_roots.insert(key);
             addons.push(rec);
         }
@@ -1387,13 +1487,13 @@ pub fn discover_claude_addons(cwd: &Path, home_dir: Option<&Path>) -> Vec<Claude
     discover_claude_addons_scoped(cwd, home_dir, true)
 }
 
-/// `include_global_home` 에 따라 사용자 홈 탐색 포함 여부를 제어하며 활성화된 애드온만 반환한다.
+/// [`Scope`] 에 따라 활성화된 애드온만 반환한다.
 pub fn discover_claude_addons_scoped(
     cwd: &Path,
     home_dir: Option<&Path>,
-    include_global_home: bool,
+    scope: impl Into<Scope>,
 ) -> Vec<ClaudeAddonRecord> {
-    discover_all_claude_addons_scoped(cwd, home_dir, include_global_home)
+    discover_all_claude_addons_scoped(cwd, home_dir, scope)
         .into_iter()
         .filter(|a| a.enabled)
         .collect()
@@ -1401,6 +1501,10 @@ pub fn discover_claude_addons_scoped(
 
 /// Claude Code 에이전트 정의(`.claude/agents/*.md`, 플러그인 `agents/*.md`, `~/.claude/agents/*.md`) 수집.
 pub fn discover_claude_agents(cwd: &Path, home_dir: Option<&Path>) -> Vec<ClaudeAgentRecord> {
+    discover_claude_agents_scoped(cwd, home_dir, true)
+}
+
+fn discover_claude_agents_scoped(cwd: &Path, home_dir: Option<&Path>, scope: impl Into<Scope>) -> Vec<ClaudeAgentRecord> {
     let effective_home = home_dir.map(PathBuf::from).or_else(user_home_dir);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -1455,7 +1559,7 @@ pub fn discover_claude_agents(cwd: &Path, home_dir: Option<&Path>) -> Vec<Claude
     };
 
     collect_dir(&cwd.join(".claude").join("agents"), "workspace-.claude/agents", None);
-    for addon in discover_claude_addons(cwd, effective_home.as_deref()) {
+    for addon in discover_claude_addons_scoped(cwd, effective_home.as_deref(), scope) {
         for adir in &addon.agents_dirs {
             collect_dir(
                 Path::new(adir),
@@ -1545,6 +1649,17 @@ pub fn discover_claude_marketplaces(home_dir: Option<&Path>) -> Vec<ClaudeMarket
 
 /// 플러그인 활성화/비활성화 상태를 `.connect-code/claude-addons.json` 에 기록한다.
 pub fn set_plugin_enabled(cwd: &Path, target: &str, enabled: bool) -> Result<Value, String> {
+    set_plugin_enabled_with_home(cwd, target, enabled, None, &[])
+}
+
+/// `home_dir` — 목록을 만든 홈. 목록에 보이는 플러그인은 끄고 켤 수 있어야 한다.
+fn set_plugin_enabled_with_home(
+    cwd: &Path,
+    target: &str,
+    enabled: bool,
+    home_dir: Option<&Path>,
+    configured: &[PathBuf],
+) -> Result<Value, String> {
     let target = target.trim();
     if target.is_empty() {
         return Err("plugin name is required".to_string());
@@ -1553,22 +1668,30 @@ pub fn set_plugin_enabled(cwd: &Path, target: &str, enabled: bool) -> Result<Val
     // RC5-12(실행 QA 5차): 없는 플러그인을 켜도 "Enabled …" 라고 답했다(등록 파일은 그대로).
     // 등록 항목 · 꺼 둔 목록 · 발견된 애드온(작업 폴더 · 사용자 홈) 어디에도 없으면 실패로 알린다 —
     // `/plugin uninstall` 과 같은 규칙.
-    if enabled {
-        let lower = target.to_lowercase();
-        let known = reg.entries.iter().any(|e| e.id.eq_ignore_ascii_case(target))
-            || reg.disabled_plugins.iter().any(|d| d.eq_ignore_ascii_case(target))
-            || discover_all_claude_addons(cwd, None).iter().any(|rec| {
-                rec.id.to_lowercase() == lower
-                    || rec.name.to_lowercase() == lower
-                    || rec
-                        .marketplace
-                        .as_deref()
-                        .map(|m| format!("{}@{}", rec.name, m).to_lowercase() == lower)
-                        .unwrap_or(false)
-            });
-        if !known {
-            return Err(format!("No registered or installed plugin found matching '{target}'."));
-        }
+    // 49차 BUG-105: 끄기도 같다 — "Disabled" 라고 답하면 없는 플러그인을 껐다고 믿는다.
+    let lower = target.to_lowercase();
+    let store = crate::storage::settings_root(cwd);
+    let known = reg.entries.iter().any(|e| e.id.eq_ignore_ascii_case(target))
+        || reg.disabled_plugins.iter().any(|d| d.eq_ignore_ascii_case(target))
+        || ["plugins", "addons"].iter().any(|d| store.join(d).join(target).is_dir())
+        || configured.iter().any(|dir| {
+            folder_name(dir).to_lowercase() == lower
+                || inspect_addon_dir(dir, cwd, "settings").is_some_and(|rec| rec.id.to_lowercase() == lower || rec.name.to_lowercase() == lower)
+        })
+        || discover_all_claude_addons(cwd, None).iter().chain(discover_all_claude_addons(cwd, home_dir).iter()).any(|rec| {
+            rec.id.to_lowercase() == lower
+                || rec.name.to_lowercase() == lower
+                || rec
+                    .marketplace
+                    .as_deref()
+                    .map(|m| format!("{}@{}", rec.name, m).to_lowercase() == lower)
+                    .unwrap_or(false)
+        });
+    if !known {
+        return Err(crate::i18n::tr(
+            &format!("'{target}' 플러그인이 없습니다. `/plugin list` 에서 이름을 확인하세요."),
+            &format!("No registered or installed plugin found matching '{target}'. Check the name with `/plugin list`."),
+        ));
     }
     for entry in &mut reg.entries {
         if entry.id.eq_ignore_ascii_case(target) {
@@ -1646,9 +1769,10 @@ pub fn discover_claude_skills(cwd: &Path, home_dir: Option<&Path>) -> Vec<SkillR
 pub fn discover_claude_skills_scoped(
     cwd: &Path,
     home_dir: Option<&Path>,
-    include_global_home: bool,
+    scope: impl Into<Scope>,
 ) -> Vec<SkillRecord> {
-    let effective_home = if include_global_home {
+    let scope: Scope = scope.into();
+    let effective_home = if scope.global_home {
         home_dir.map(PathBuf::from).or_else(user_home_dir)
     } else {
         None
@@ -1700,7 +1824,7 @@ pub fn discover_claude_skills_scoped(
     }
 
     // 3. 탐색된 애드온/플러그인 내부의 `skills/`.
-    let addons = discover_claude_addons_scoped(cwd, effective_home.as_deref(), include_global_home);
+    let addons = discover_claude_addons_scoped(cwd, effective_home.as_deref(), scope);
     for addon in &addons {
         for sdir in &addon.skills_dirs {
             let mut tmp = Vec::new();
@@ -1760,8 +1884,9 @@ pub fn discover_claude_commands(cwd: &Path, home_dir: Option<&Path>) -> Vec<Clau
     discover_claude_commands_scoped(cwd, home_dir, true)
 }
 
-fn discover_claude_commands_scoped(cwd: &Path, home_dir: Option<&Path>, include_global_home: bool) -> Vec<ClaudeCommandRecord> {
-    let effective_home = include_global_home.then(|| home_dir.map(PathBuf::from).or_else(user_home_dir)).flatten();
+fn discover_claude_commands_scoped(cwd: &Path, home_dir: Option<&Path>, scope: impl Into<Scope>) -> Vec<ClaudeCommandRecord> {
+    let scope: Scope = scope.into();
+    let effective_home = scope.global_home.then(|| home_dir.map(PathBuf::from).or_else(user_home_dir)).flatten();
     let mut commands: Vec<ClaudeCommandRecord> = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
 
@@ -1783,13 +1908,15 @@ fn discover_claude_commands_scoped(cwd: &Path, home_dir: Option<&Path>, include_
     collect_from(&cwd.join(".claude").join("commands"), "workspace-.claude/commands", None);
 
     // 2. 애드온/플러그인 `commands/`.
-    let addons = discover_claude_addons_scoped(cwd, effective_home.as_deref(), include_global_home);
+    let addons = discover_claude_addons_scoped(cwd, effective_home.as_deref(), scope);
     for addon in &addons {
+        // 49차 BUG-105: 명령 이름은 공백에서 끊긴다 — 공백 있는 플러그인 이름은 `-` 로 잇는다.
+        let prefix = addon.name.split_whitespace().collect::<Vec<_>>().join("-");
         for cdir in &addon.commands_dirs {
             collect_from(
                 Path::new(cdir),
                 &format!("addon:{}", addon.name),
-                Some(&addon.name),
+                Some(&prefix),
             );
         }
     }
@@ -1915,8 +2042,8 @@ pub fn expand_claude_command(
         return None;
     }
     // 전역 `~/.claude` 는 스킬·플러그인과 같이 켠 경우에만(홈을 직접 준 호출은 그 홈을 본다).
-    let include_global = home_dir.is_some() || auto_load_global_claude_plugins(settings);
-    let commands = discover_claude_commands_scoped(cwd, home_dir, include_global);
+    let scope = Scope { global_home: home_dir.is_some() || auto_load_global_claude_plugins(settings), plugins: plugins_enabled(settings) };
+    let commands = discover_claude_commands_scoped(cwd, home_dir, scope);
     // 정확 일치 우선; 플러그인 접두 `<plugin>:<cmd>` 의 짧은 이름 `<cmd>` 도 유일하면 허용.
     let matched = commands
         .iter()
@@ -1976,12 +2103,17 @@ pub(crate) fn fill_command_arguments(body: &str, args: &str) -> String {
 
 impl ClaudeCompatSnapshot {
     pub fn load(cwd: &Path, home_dir: Option<&Path>) -> Self {
+        Self::load_scoped(cwd, home_dir, true)
+    }
+
+    fn load_scoped(cwd: &Path, home_dir: Option<&Path>, plugins: bool) -> Self {
+        let scope = Scope { global_home: true, plugins };
         ClaudeCompatSnapshot {
-            addons: discover_claude_addons(cwd, home_dir),
-            mcp_servers: discover_claude_mcp_servers(cwd, home_dir),
-            skills: discover_claude_skills(cwd, home_dir),
-            commands: discover_claude_commands(cwd, home_dir),
-            agents: discover_claude_agents(cwd, home_dir),
+            addons: discover_claude_addons_scoped(cwd, home_dir, scope),
+            mcp_servers: discover_claude_mcp_servers_scoped(cwd, home_dir, scope),
+            skills: discover_claude_skills_scoped(cwd, home_dir, scope),
+            commands: discover_claude_commands_scoped(cwd, home_dir, scope),
+            agents: discover_claude_agents_scoped(cwd, home_dir, scope),
         }
     }
 }
@@ -1993,17 +2125,29 @@ impl ClaudeCompatSnapshot {
 /// 목록은 실제로 읽히는 것만 보인다: 전역 `~/.claude` 는
 /// `integrations.claudeCompat.autoLoadGlobalPlugins` 를 켠 경우에만 (BUG-611).
 /// 설치 · 검색 같은 하위 명령은 전역 저장소를 계속 쓴다.
-pub fn slash_plugin_scoped(cwd: &Path, raw_args: &str, include_global_home: bool) -> Value {
+pub fn slash_plugin_scoped(cwd: &Path, raw_args: &str, scope: impl Into<Scope>) -> Value {
+    slash_plugin_in(cwd, raw_args, scope.into(), &[])
+}
+
+/// 설정을 따르는 `/plugin` — `integrations.plugins.paths` 의 플러그인도 보이고 끄고 켠다(49차 BUG-105).
+pub fn slash_plugin_with_settings(cwd: &Path, raw_args: &str, settings: &Value) -> Value {
+    slash_plugin_in(cwd, raw_args, Scope::of(settings), &configured_plugin_paths(cwd, settings))
+}
+
+fn slash_plugin_in(cwd: &Path, raw_args: &str, scope: Scope, configured: &[PathBuf]) -> Value {
     let sub = raw_args.split_whitespace().next().unwrap_or("list");
-    if include_global_home || !matches!(sub, "list" | "status" | "reload") {
-        return slash_addons_with_home(cwd, raw_args, None);
+    if scope.global_home || !matches!(sub, "list" | "status" | "reload") {
+        return slash_addons_scoped(cwd, raw_args, None, scope.plugins, configured);
     }
     // 없는 폴더를 홈으로 주면 전역 항목이 없는 목록이 된다.
     let no_home = crate::storage::root(&cwd).join("no-global-claude-home");
-    let mut report = slash_addons_with_home(cwd, raw_args, Some(&no_home));
-    let note = "\n\n전역 ~/.claude 항목은 읽지 않으므로 표시하지 않습니다 (설정 integrations.claudeCompat.autoLoadGlobalPlugins 를 켜면 포함됩니다).";
+    let mut report = slash_addons_scoped(cwd, raw_args, Some(&no_home), scope.plugins, configured);
+    let note = crate::i18n::tr(
+        "전역 ~/.claude 항목은 읽지 않으므로 표시하지 않습니다 (설정 integrations.claudeCompat.autoLoadGlobalPlugins 를 켜면 포함됩니다).",
+        "Global ~/.claude items are not read, so they are not listed (turn on the setting integrations.claudeCompat.autoLoadGlobalPlugins to include them).",
+    );
     for key in ["text", "message"] {
-        if let Some(text) = report[key].as_str().map(|t| format!("{t}{note}")) {
+        if let Some(text) = report[key].as_str().map(|t| format!("{t}\n\n{note}")) {
             report[key] = Value::String(text);
         }
     }
@@ -2016,6 +2160,10 @@ pub fn slash_addons(cwd: &Path, raw_args: &str) -> Value {
 }
 
 pub fn slash_addons_with_home(cwd: &Path, raw_args: &str, home_dir: Option<&Path>) -> Value {
+    slash_addons_scoped(cwd, raw_args, home_dir, true, &[])
+}
+
+fn slash_addons_scoped(cwd: &Path, raw_args: &str, home_dir: Option<&Path>, plugins: bool, configured: &[PathBuf]) -> Value {
     let trimmed = raw_args.trim();
     let (sub, rest) = match trimmed.split_once(|c: char| c.is_whitespace()) {
         Some((s, r)) => (s.trim(), r.trim()),
@@ -2033,22 +2181,84 @@ pub fn slash_addons_with_home(cwd: &Path, raw_args: &str, home_dir: Option<&Path
             })
         }
         "list" | "status" | "reload" => {
-            let snap = ClaudeCompatSnapshot::load(cwd, home_dir);
-            let all_addons = discover_all_claude_addons(cwd, home_dir);
+            let snap = ClaudeCompatSnapshot::load_scoped(cwd, home_dir, plugins);
+            let on_off = |on: bool| if on { crate::i18n::tr("켜짐", "enabled") } else { crate::i18n::tr("꺼짐", "disabled") };
+            let mut all_addons = discover_all_claude_addons_scoped(cwd, home_dir, Scope { global_home: true, plugins });
+            // 설정 경로의 플러그인 — 정의 파일이 없는(훅만 있는) 폴더도 폴더 이름으로 보인다.
+            let mut bare: Vec<String> = Vec::new();
+            // 머리 줄의 숫자 — 위 목록의 설정 경로 플러그인도 세고, 읽히는 것이 없는 폴더는 세지 않는다.
+            let (mut bare_total, mut configured_enabled) = (0, 0);
+            for dir in configured {
+                let off = plugin_dir_disabled(cwd, dir, home_dir.is_none());
+                let shown = dir.to_string_lossy().replace('\\', "/");
+                match inspect_addon_dir(dir, cwd, "settings") {
+                    Some(mut rec) if !all_addons.iter().any(|a| a.root_dir == rec.root_dir) => {
+                        rec.enabled = plugins && !off;
+                        // 설정 경로에서는 명령 · 에이전트를 읽지 않고, 묶음 저장소의 하위 훅도 읽지 않는다.
+                        rec.commands_dirs.clear();
+                        rec.agents_dirs.clear();
+                        if rec.manifest_path.as_deref().is_some_and(|m| m.ends_with("marketplace.json")) {
+                            let own = dir.join("hooks").join("hooks.json");
+                            rec.hooks_paths.retain(|h| Path::new(h) == own);
+                        }
+                        configured_enabled += usize::from(rec.enabled && rec.error.is_none());
+                        all_addons.push(rec);
+                    }
+                    Some(_) => {}
+                    None if dir.is_dir() => {
+                        let readable = dir.join("hooks.json").is_file();
+                        let state = if !readable {
+                            crate::i18n::tr("오류: 플러그인 파일이 없습니다", "error: no plugin files in the folder")
+                        } else {
+                            on_off(plugins && !off)
+                        };
+                        bare_total += usize::from(readable);
+                        configured_enabled += usize::from(readable && plugins && !off);
+                        bare.push(format!("- {} [{state}] (settings) — {shown}", folder_name(dir)));
+                    }
+                    None => {
+                        let why = crate::i18n::tr("없음: 폴더를 찾을 수 없습니다", "missing: folder not found");
+                        bare.push(format!("- {} [{why}] (settings) — {shown}", folder_name(dir)));
+                    }
+                }
+            }
             let mut lines: Vec<String> = Vec::new();
-            lines.push(format!(
-                "Claude Code Plugins & Compatibility — {} plugin(s) ({} enabled), {} MCP server(s), {} skill(s), {} command(s), {} agent(s)",
-                all_addons.len(),
-                snap.addons.len(),
-                snap.mcp_servers.len(),
-                snap.skills.len(),
-                snap.commands.len(),
-                snap.agents.len()
+            let (total, on) = (all_addons.len() + bare_total, snap.addons.len() + configured_enabled);
+            let (servers, skills, commands, agents) = (snap.mcp_servers.len(), snap.skills.len(), snap.commands.len(), snap.agents.len());
+            lines.push(crate::i18n::tr(
+                &format!("Claude Code 호환 항목 — 플러그인 {total}개(켜짐 {on}개), MCP 서버 {servers}개, 스킬 {skills}개, 명령 {commands}개, 에이전트 {agents}개"),
+                &format!("Claude Code Plugins & Compatibility — {total} plugin(s) ({on} enabled), {servers} MCP server(s), {skills} skill(s), {commands} command(s), {agents} agent(s)"),
             ));
-            if !all_addons.is_empty() {
-                lines.push("\n[Plugins / Add-ons]".to_string());
+            if !plugins {
+                lines.push(crate::i18n::tr(
+                    "플러그인 통합이 꺼져 있어 설치한 플러그인은 동작하지 않습니다 (설정 integrations.plugins.enabled).",
+                    "Plugin integration is off, so installed plugins do nothing (setting integrations.plugins.enabled).",
+                ));
+            }
+            // 49차 BUG-105: 등록했는데 폴더가 없거나 플러그인이 아니게 된 항목은 빠뜨리지 않고 알린다.
+            let missing: Vec<String> = load_registry(cwd)
+                .entries
+                .iter()
+                .filter(|e| e.kind == "addon")
+                .filter(|e| inspect_addon_dir(Path::new(&e.path), cwd, "registered").is_none())
+                .map(|e| {
+                    let why = if Path::new(&e.path).is_dir() {
+                        crate::i18n::tr("오류: 플러그인 파일이 없습니다", "error: no plugin files in the folder")
+                    } else {
+                        crate::i18n::tr("없음: 폴더를 찾을 수 없습니다", "missing: folder not found")
+                    };
+                    format!("- {} [{why}] — {}", e.id, e.path)
+                })
+                .collect();
+            if !all_addons.is_empty() || !missing.is_empty() || !bare.is_empty() {
+                lines.push(crate::i18n::tr("\n[플러그인]", "\n[Plugins / Add-ons]"));
+                lines.extend(missing);
+                lines.extend(bare);
                 for a in &all_addons {
-                    let st = if a.enabled { "enabled" } else { "disabled" };
+                    let st = match &a.error {
+                        Some(reason) => crate::i18n::tr(&format!("오류: {reason}"), &format!("error: {reason}")),
+                        None => on_off(a.enabled),
+                    };
                     let mkt = a.marketplace.as_deref().map(|m| format!("@{m}")).unwrap_or_default();
                     lines.push(format!(
                         "- {}{} (v{}, {}) [{}] — skills:{}, commands:{}, agents:{}, hooks:{}, mcp:{}",
@@ -2066,9 +2276,9 @@ pub fn slash_addons_with_home(cwd: &Path, raw_args: &str, home_dir: Option<&Path
                 }
             }
             if !snap.mcp_servers.is_empty() {
-                lines.push("\n[MCP Servers]".to_string());
+                lines.push(crate::i18n::tr("\n[MCP 서버]", "\n[MCP Servers]"));
                 for m in &snap.mcp_servers {
-                    let st = if m.config.enabled { "enabled" } else { "disabled" };
+                    let st = on_off(m.config.enabled);
                     lines.push(format!(
                         "- {} ({}, {}) [{}]",
                         m.config.name, m.config.transport, st, m.source
@@ -2076,19 +2286,19 @@ pub fn slash_addons_with_home(cwd: &Path, raw_args: &str, home_dir: Option<&Path
                 }
             }
             if !snap.skills.is_empty() {
-                lines.push("\n[Skills]".to_string());
+                lines.push(crate::i18n::tr("\n[스킬]", "\n[Skills]"));
                 for s in &snap.skills {
                     lines.push(format!("- {} — {}", s.name, s.description));
                 }
             }
             if !snap.commands.is_empty() {
-                lines.push("\n[Slash Commands]".to_string());
+                lines.push(crate::i18n::tr("\n[슬래시 명령]", "\n[Slash Commands]"));
                 for c in &snap.commands {
                     lines.push(format!("- /{} [{}] — {}", c.name, c.source, c.description));
                 }
             }
             if !snap.agents.is_empty() {
-                lines.push("\n[Agents]".to_string());
+                lines.push(crate::i18n::tr("\n[에이전트]", "\n[Agents]"));
                 for ag in &snap.agents {
                     lines.push(format!("- {} [{}] — {}", ag.name, ag.source, ag.description));
                 }
@@ -2099,10 +2309,10 @@ pub fn slash_addons_with_home(cwd: &Path, raw_args: &str, home_dir: Option<&Path
                 && snap.commands.is_empty()
                 && snap.agents.is_empty()
             {
-                lines.push(
-                    "No Claude Code plugins, MCP servers, skills, or commands found. Use `/plugin install <path|name[@marketplace]>` or `/plugin search <query>`."
-                        .to_string(),
-                );
+                lines.push(crate::i18n::tr(
+                    "Claude Code 플러그인 · MCP 서버 · 스킬 · 명령이 없습니다. `/plugin install <경로|이름[@마켓]>` 로 설치하거나 `/plugin search <검색어>` 로 찾아보세요.",
+                    "No Claude Code plugins, MCP servers, skills, or commands found. Use `/plugin install <path|name[@marketplace]>` or `/plugin search <query>`.",
+                ));
             }
             let total = all_addons.len()
                 + snap.mcp_servers.len()
@@ -2138,20 +2348,20 @@ pub fn slash_addons_with_home(cwd: &Path, raw_args: &str, home_dir: Option<&Path
             Ok(true) => json!({
                 "ok": true,
                 "kind": "text",
-                "text": format!("Unregistered '{rest}' from Claude Code plugin registry."),
+                "text": crate::i18n::tr(&format!("'{rest}' 등록을 지웠습니다."), &format!("Unregistered '{rest}' from Claude Code plugin registry.")),
             }),
             Ok(false) => json!({
                 "ok": false,
                 "kind": "error",
-                "message": format!("No registered entry found matching '{rest}'."),
+                "message": crate::i18n::tr(&format!("'{rest}' (으)로 등록한 항목이 없습니다."), &format!("No registered entry found matching '{rest}'.")),
             }),
             Err(e) => json!({ "ok": false, "kind": "error", "message": e }),
         },
-        "enable" => match set_plugin_enabled(cwd, rest, true) {
+        "enable" => match set_plugin_enabled_with_home(cwd, rest, true, home_dir, configured) {
             Ok(v) => v,
             Err(e) => json!({ "ok": false, "kind": "error", "message": e }),
         },
-        "disable" => match set_plugin_enabled(cwd, rest, false) {
+        "disable" => match set_plugin_enabled_with_home(cwd, rest, false, home_dir, configured) {
             Ok(v) => v,
             Err(e) => json!({ "ok": false, "kind": "error", "message": e }),
         },
@@ -2658,10 +2868,116 @@ mod tests {
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["message"].as_str().unwrap_or("").contains("ghost-plugin-rc5-12"), "{r}");
         assert!(!crate::storage::root(&ws).join("claude-addons.json").exists(), "a failed enable must not write the registry");
-        // 꺼 둔 플러그인은 다시 켤 수 있다.
-        assert_eq!(slash_addons_with_home(&ws, "disable ghost-plugin-rc5-12", Some(&home))["ok"], true);
-        assert_eq!(slash_addons_with_home(&ws, "enable ghost-plugin-rc5-12", Some(&home))["ok"], true);
+        // 49차 BUG-105: 없는 플러그인은 끄기도 실패한다. 있는 플러그인은 껐다가 다시 켤 수 있다.
+        assert_eq!(slash_addons_with_home(&ws, "disable ghost-plugin-rc5-12", Some(&home))["ok"], false);
+        let plugin = ws.join("real-plugin");
+        std::fs::create_dir_all(plugin.join("commands")).unwrap();
+        std::fs::write(plugin.join("commands").join("hi.md"), "say hi").unwrap();
+        assert_eq!(slash_addons_with_home(&ws, "install real-plugin", Some(&home))["ok"], true);
+        assert_eq!(slash_addons_with_home(&ws, "disable real-plugin", Some(&home))["ok"], true);
+        assert_eq!(slash_addons_with_home(&ws, "enable real-plugin", Some(&home))["ok"], true);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    fn write_file(path: PathBuf, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// 49차 BUG-022: "플러그인 통합 활성화" 를 끄면 설치한 플러그인의 훅 · MCP 서버 · 도구 · 명령 · 스킬이
+    /// 모두 멈추고, 다시 켜면 재설치 없이 돌아온다. `/plugin disable` 도 훅까지 끈다.
+    #[test]
+    fn the_plugin_switch_stops_everything_a_plugin_brings() {
+        let base = temp_ws("switch");
+        let _g = crate::session::TestRootGuard::set(&base.join("data"));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let shared = crate::storage::settings_root(&ws).join("plugins").join("guard");
+        let registered = base.join("reg-plugin");
+        for (dir, name) in [(&shared, "guard"), (&registered, "regplug")] {
+            write_file(dir.join(".claude-plugin/plugin.json"), &format!(r#"{{"name":"{name}"}}"#));
+            write_file(dir.join("hooks/hooks.json"), &format!(r#"{{"hooks":{{"PreToolUse":[{{"hooks":[{{"command":"echo {name}"}}]}}]}}}}"#));
+            write_file(dir.join("commands/hello.md"), "hello body");
+            write_file(dir.join(format!("skills/{name}-skill/SKILL.md")), &format!("---\nname: {name}-skill\ndescription: d\n---\nbody"));
+            write_file(dir.join(".mcp.json"), &format!(r#"{{"mcpServers":{{"{name}-srv":{{"command":"node"}}}}}}"#));
+        }
+        register_path(&ws, &registered.to_string_lossy()).unwrap();
+
+        let seen = |enabled: bool| {
+            let raw = serde_json::json!({ "integrations": { "plugins": { "enabled": enabled } } });
+            let settings = crate::config::Settings { raw: raw.clone(), ..Default::default() };
+            let mut out: Vec<String> = crate::hooks::HookExecutor::load_with_settings(&ws, &settings)
+                .matching(crate::hooks::PRE_TOOL_USE, Some("bash"))
+                .iter()
+                .map(|h| format!("hook {}", h.command))
+                .collect();
+            out.extend(discover_claude_mcp_servers_scoped(&ws, None, Scope::of(&raw)).iter().map(|e| format!("mcp {}", e.config.name)));
+            out.extend(discover_claude_skills_scoped(&ws, None, Scope::of(&raw)).iter().map(|s| format!("skill {}", s.name)));
+            for command in ["/guard:hello", "/regplug:hello"] {
+                if expand_claude_command(command, &ws, None, &raw).is_some() {
+                    out.push(format!("command {command}"));
+                }
+            }
+            out.extend(
+                crate::tools::build_active_skill_index_cached(&ws, Some(&settings))
+                    .list()
+                    .iter()
+                    .filter(|r| r.name.ends_with("-skill"))
+                    .map(|r| format!("index {}", r.name)),
+            );
+            out.sort();
+            out
+        };
+        let on = seen(true);
+        for name in ["guard", "regplug"] {
+            for item in [format!("hook echo {name}"), format!("mcp {name}-srv"), format!("skill {name}-skill"), format!("command /{name}:hello"), format!("index {name}-skill")] {
+                assert!(on.contains(&item), "{item} is missing while plugins are on: {on:?}");
+            }
+        }
+        assert_eq!(seen(false), Vec::<String>::new());
+        assert_eq!(seen(true), on, "back without installing again");
+        let off = slash_plugin_scoped(&ws, "list", Scope { global_home: false, plugins: false });
+        assert!(off["text"].as_str().unwrap().contains("integrations.plugins.enabled"), "{off}");
+
+        set_plugin_enabled(&ws, "guard", false).unwrap();
+        let after = seen(true);
+        assert!(!after.iter().any(|i| i.contains("guard")), "{after:?}");
+        assert!(after.iter().any(|i| i == "hook echo regplug"), "{after:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-105: 깨진 플러그인은 설치되지 않고 "오류", 사라진 폴더는 "없음", 공백 있는 이름의 명령은 부를 수 있다.
+    #[test]
+    fn broken_and_missing_plugins_are_named_and_spaced_names_can_be_called() {
+        let base = temp_ws("broken");
+        let _g = crate::session::TestRootGuard::set(&base.join("data"));
+        let ws = base.join("ws");
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let bad = base.join("bad-json");
+        write_file(bad.join("plugin.json"), "{\"name\": \"bad-json\",");
+        let r = slash_addons_with_home(&ws, &format!("install {}", bad.display()), Some(&home));
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["message"].as_str().unwrap().contains("plugin.json"), "{r}");
+        assert!(load_registry(&ws).entries.is_empty());
+
+        let spaced = base.join("spaced");
+        write_file(spaced.join(".claude-plugin/plugin.json"), r#"{"name":"한글 플러그인"}"#);
+        write_file(spaced.join("commands/인사.md"), "인사해");
+        register_path(&ws, &spaced.to_string_lossy()).unwrap();
+        let settings = serde_json::json!({});
+        assert!(expand_claude_command("/한글-플러그인:인사 철수", &ws, Some(&home), &settings).is_some());
+
+        // 설치한 뒤에 깨지거나 사라진 것.
+        write_file(spaced.join("hooks/hooks.json"), "{");
+        let text = slash_addons_with_home(&ws, "list", Some(&home))["text"].as_str().unwrap().to_string();
+        let line = text.lines().find(|l| l.contains("한글 플러그인 ")).unwrap_or_default();
+        assert!((line.contains("error: ") || line.contains("오류: ")) && line.contains("hooks.json"), "{text}");
+        std::fs::remove_dir_all(&spaced).unwrap();
+        let text = slash_addons_with_home(&ws, "list", Some(&home))["text"].as_str().unwrap().to_string();
+        assert!(text.contains("[missing") || text.contains("[없음"), "{text}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2706,6 +3022,49 @@ mod tests {
         assert_eq!(names, vec!["alpha", "beta"]);
         assert_eq!(skills[0].description, "workspace alpha");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-105: 설정 `integrations.plugins.paths` 의 플러그인도 `/plugin` 이 보이고 끄고 켠다.
+    #[test]
+    fn a_plugin_from_a_configured_path_is_listed_and_can_be_disabled() {
+        let base = temp_ws("configured");
+        let _g = crate::session::TestRootGuard::set(&base.join("data"));
+        let (ws, kit, hooks_only) = (base.join("ws"), base.join("kit-folder"), base.join("hooks-only"));
+        std::fs::create_dir_all(&ws).unwrap();
+        write_file(kit.join(".claude-plugin/plugin.json"), r#"{"name":"My Kit"}"#);
+        write_file(hooks_only.join("notes.txt"), "no manifest");
+        let raw = serde_json::json!({ "integrations": { "plugins": { "paths": [kit, hooks_only, base.join("gone")] } } });
+        let run = |args: &str| slash_plugin_with_settings(&ws, args, &raw);
+        let listed = run("list")["text"].as_str().unwrap().to_string();
+        for name in ["My Kit", "hooks-only", "gone"] {
+            assert!(listed.contains(name), "{name}: {listed}");
+        }
+        for name in ["My Kit", "hooks-only"] {
+            assert_eq!(run(&format!("disable {name}"))["ok"], true, "{name}");
+        }
+        assert_eq!(active_plugin_paths(&ws, &raw), vec![base.join("gone")]);
+        assert_eq!(run("enable My Kit")["ok"], true);
+        assert_eq!(active_plugin_paths(&ws, &raw).len(), 2);
+        assert_eq!(run("disable nothing-here")["ok"], false);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 머리 줄은 설정 경로의 플러그인도 세고, 그곳에서 읽히지 않는 것은 읽힌 것으로 세지 않는다.
+    #[test]
+    fn configured_plugins_are_counted_with_only_what_is_loaded_from_them() {
+        let base = temp_ws("configured-count");
+        let _g = crate::session::TestRootGuard::set(&base.join("data"));
+        let (ws, market, empty) = (base.join("ws"), base.join("market"), base.join("empty"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        write_file(market.join(".claude-plugin/marketplace.json"), r#"{"name":"mk","plugins":[{"name":"a","source":"./a"}]}"#);
+        write_file(market.join("a/hooks/hooks.json"), r#"{"hooks":{}}"#);
+        write_file(market.join("a/commands/go.md"), "go");
+        let raw = serde_json::json!({ "integrations": { "plugins": { "paths": [market, empty] } } });
+        let listed = slash_plugin_with_settings(&ws, "list", &raw)["text"].as_str().unwrap().to_string();
+        assert!(listed.contains("1 plugin(s) (1 enabled)") || listed.contains("플러그인 1개(켜짐 1개)"), "{listed}");
+        assert!(listed.contains("commands:0") && listed.contains("hooks:0"), "{listed}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

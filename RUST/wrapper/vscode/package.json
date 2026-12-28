@@ -31,7 +31,7 @@
     "openai-compatible",
     "local-first"
   ],
-  "activationEvents": [],
+  "activationEvents": ["onStartupFinished"],
   "main": "./out/extension.js",
   "bin": {
     "connect-code-cli": "./out/cli.js"
@@ -278,7 +278,7 @@
               "ko",
               "en"
             ],
-            "default": "ko",
+            "default": "auto",
             "markdownDescription": "%connectCode.config.language%"
           },
           "connectCode.outputLanguage": {
@@ -288,19 +288,19 @@
               "ko",
               "en"
             ],
-            "default": "ko",
+            "default": "auto",
             "markdownDescription": "%connectCode.config.outputLanguage%"
           },
           "connectCode.requestTimeout": {
             "type": "integer",
-            "default": 900,
+            "default": 120,
             "minimum": 1,
             "maximum": 3600,
             "markdownDescription": "%connectCode.config.requestTimeout%"
           },
           "connectCode.maxContextFiles": {
             "type": "integer",
-            "default": 256,
+            "default": 12,
             "minimum": 1,
             "markdownDescription": "%connectCode.config.maxContextFiles%"
           }
@@ -313,16 +313,7 @@
           "connectCode.profiles": {
             "type": "array",
             "markdownDescription": "%connectCode.config.profiles%",
-            "default": [
-              {
-                "id": "default-openai-compatible",
-                "label": "OpenAI-compatible",
-                "engine": "openai-compat",
-                "baseUrl": "http://127.0.0.1:8000/v1",
-                "model": "qwen_3.8",
-                "apiKeyRef": "connectCode.openai-compat.default-openai-compatible.apiKey"
-              }
-            ],
+            "default": [],
             "items": {
               "type": "object",
               "required": [
@@ -368,32 +359,32 @@
           },
           "connectCode.activeProfileId": {
             "type": "string",
-            "default": "default-openai-compatible",
+            "default": "",
             "markdownDescription": "%connectCode.config.activeProfileId%"
           },
           "connectCode.generation.temperature": {
             "type": "number",
-            "default": 0.65,
+            "default": 0.7,
             "minimum": 0,
             "maximum": 2,
             "markdownDescription": "%connectCode.config.generation.temperature%"
           },
           "connectCode.generation.topP": {
-            "type": "number",
-            "default": 1,
+            "type": ["number", "null"],
+            "default": null,
             "minimum": 0,
             "maximum": 1,
             "markdownDescription": "%connectCode.config.generation.topP%"
           },
           "connectCode.generation.topK": {
-            "type": "integer",
-            "default": 20,
+            "type": ["integer", "null"],
+            "default": null,
             "minimum": 1,
             "markdownDescription": "%connectCode.config.generation.topK%"
           },
           "connectCode.generation.maxOutputTokens": {
-            "type": "integer",
-            "default": 65536,
+            "type": ["integer", "null"],
+            "default": null,
             "minimum": 0,
             "maximum": 1000000,
             "markdownDescription": "%connectCode.config.generation.maxOutputTokens%"
@@ -423,7 +414,7 @@
               "5h",
               "6h"
             ],
-            "default": "1h",
+            "default": "5m",
             "markdownDescription": "%connectCode.config.anthropic.promptCache.ttl%"
           },
           "connectCode.anthropic.promptCache.statsEnabled": {
@@ -588,7 +579,7 @@
         "properties": {
           "connectCode.runtime.maxIterations": {
             "type": "integer",
-            "default": 999,
+            "default": 198,
             "minimum": 1,
             "maximum": 999,
             "markdownDescription": "%connectCode.config.runtime.maxIterations%"
@@ -621,7 +612,7 @@
           },
           "connectCode.runtime.firstTokenTimeoutMs": {
             "type": "integer",
-            "default": 600000,
+            "default": 300000,
             "minimum": 0,
             "maximum": 3600000,
             "markdownDescription": "%connectCode.config.runtime.firstTokenTimeoutMs%"
@@ -698,21 +689,21 @@
           },
           "connectCode.runtime.maxBrainQueryCallsPerRun": {
             "type": "integer",
-            "default": 100,
+            "default": 999,
             "minimum": 1,
             "maximum": 999,
             "markdownDescription": "%connectCode.config.runtime.maxBrainQueryCallsPerRun%"
           },
           "connectCode.runtime.maxBrainReadCallsPerRun": {
             "type": "integer",
-            "default": 100,
+            "default": 999,
             "minimum": 1,
             "maximum": 999,
             "markdownDescription": "%connectCode.config.runtime.maxBrainReadCallsPerRun%"
           },
           "connectCode.runtime.maxBrainWriteCallsPerRun": {
             "type": "integer",
-            "default": 100,
+            "default": 999,
             "minimum": 1,
             "maximum": 999,
             "markdownDescription": "%connectCode.config.runtime.maxBrainWriteCallsPerRun%"
@@ -771,7 +762,7 @@
           },
           "connectCode.completionVerification.maxVerificationRetries": {
             "type": "integer",
-            "default": 30,
+            "default": 2,
             "minimum": 0,
             "maximum": 99,
             "markdownDescription": "%connectCode.config.completionVerification.maxVerificationRetries%"
@@ -835,15 +826,15 @@
             "markdownDescription": "%connectCode.config.ambiguityGate.autonomousMaxRounds%"
           },
           "connectCode.contextWindow.maxTokens": {
-            "type": "integer",
-            "default": 200000,
+            "type": ["integer", "null"],
+            "default": null,
             "minimum": 8000,
             "maximum": 2000000,
             "markdownDescription": "%connectCode.config.contextWindow.maxTokens%"
           },
           "connectCode.contextWindow.warnThresholdRatio": {
             "type": "number",
-            "default": 0.9,
+            "default": 0.78,
             "minimum": 0.1,
             "maximum": 1,
             "markdownDescription": "%connectCode.config.contextWindow.warnThresholdRatio%"
@@ -855,7 +846,7 @@
           },
           "connectCode.contextWindow.compactAtTokens": {
             "type": "integer",
-            "default": 190000,
+            "default": 0,
             "minimum": 0,
             "maximum": 2000000,
             "markdownDescription": "%connectCode.config.contextWindow.compactAtTokens%"
@@ -871,7 +862,7 @@
           },
           "connectCode.contextWindow.compaction.targetRatio": {
             "type": "number",
-            "default": 0.3,
+            "default": 0.55,
             "minimum": 0.1,
             "maximum": 0.9,
             "markdownDescription": "%connectCode.config.contextWindow.compaction.targetRatio%"
@@ -885,7 +876,7 @@
           },
           "connectCode.contextWindow.compaction.timeoutMs": {
             "type": "integer",
-            "default": 60000,
+            "default": 120000,
             "minimum": 5000,
             "maximum": 600000,
             "markdownDescription": "%connectCode.config.contextWindow.compaction.timeoutMs%"
@@ -1124,7 +1115,7 @@
           },
           "connectCode.retry.maxAttempts": {
             "type": "integer",
-            "default": 10,
+            "default": 3,
             "minimum": 1,
             "maximum": 99,
             "markdownDescription": "%connectCode.config.retry.maxAttempts%"
@@ -1148,22 +1139,22 @@
           },
           "connectCode.outputVisibility.showStatus": {
             "type": "boolean",
-            "default": false,
+            "default": true,
             "markdownDescription": "%connectCode.config.outputVisibility.showStatus%"
           },
           "connectCode.outputVisibility.showToolOutput": {
             "type": "boolean",
-            "default": false,
+            "default": true,
             "markdownDescription": "%connectCode.config.outputVisibility.showToolOutput%"
           },
           "connectCode.outputVisibility.hideNonEssentialTasks": {
             "type": "boolean",
-            "default": true,
+            "default": false,
             "markdownDescription": "%connectCode.config.outputVisibility.hideNonEssentialTasks%"
           },
           "connectCode.outputVisibility.hideNonEssentialMessages": {
             "type": "boolean",
-            "default": true,
+            "default": false,
             "markdownDescription": "%connectCode.config.outputVisibility.hideNonEssentialMessages%"
           },
           "connectCode.outputVisibility.showHiddenSummary": {
@@ -1184,21 +1175,21 @@
           },
           "connectCode.goal.maxIterations": {
             "type": "integer",
-            "default": 999,
+            "default": 5,
             "minimum": 1,
             "maximum": 999,
             "markdownDescription": "%connectCode.config.goal.maxIterations%"
           },
           "connectCode.goal.maxAutoContinues": {
             "type": "integer",
-            "default": 999,
+            "default": 5,
             "minimum": 1,
             "maximum": 999,
             "markdownDescription": "%connectCode.config.goal.maxAutoContinues%"
           },
           "connectCode.goal.tokenBudget": {
             "type": "integer",
-            "default": 2000000,
+            "default": 0,
             "minimum": 0,
             "maximum": 2000000,
             "markdownDescription": "%connectCode.config.goal.tokenBudget%"
@@ -1237,7 +1228,7 @@
           },
           "connectCode.goal.maxConsecutiveFailures": {
             "type": "integer",
-            "default": 100,
+            "default": 3,
             "minimum": 1,
             "maximum": 999,
             "markdownDescription": "%connectCode.config.goal.maxConsecutiveFailures%"
@@ -1295,14 +1286,14 @@
           },
           "connectCode.plan.maxPhases": {
             "type": "integer",
-            "default": 50,
+            "default": 8,
             "minimum": 1,
             "maximum": 99,
             "markdownDescription": "%connectCode.config.plan.maxPhases%"
           },
           "connectCode.plan.phaseMaxIterations": {
             "type": "integer",
-            "default": 999,
+            "default": 40,
             "minimum": 1,
             "maximum": 999,
             "markdownDescription": "%connectCode.config.plan.phaseMaxIterations%"
@@ -1484,7 +1475,7 @@
           },
           "connectCode.parallelAgents.allowNonGit": {
             "type": "boolean",
-            "default": true,
+            "default": false,
             "markdownDescription": "%connectCode.config.parallelAgents.allowNonGit%"
           },
           "connectCode.parallelAgents.workerStartTimeoutMs": {
@@ -1736,7 +1727,7 @@
           },
           "connectCode.hooks.timeoutMs": {
             "type": "integer",
-            "default": 50000,
+            "default": 30000,
             "minimum": 100,
             "maximum": 60000,
             "markdownDescription": "%connectCode.config.hooks.timeoutMs%"
@@ -1747,8 +1738,8 @@
             "markdownDescription": "%connectCode.config.hooks.contextInjection.enabled%"
           },
           "connectCode.hooks.contextInjection.maxCharsPerFile": {
-            "type": "integer",
-            "default": 20000,
+            "type": ["integer", "null"],
+            "default": null,
             "minimum": 500,
             "maximum": 20000,
             "markdownDescription": "%connectCode.config.hooks.contextInjection.maxCharsPerFile%"
@@ -1777,7 +1768,7 @@
           },
           "connectCode.hooks.toolOutputTruncator.maxOutputChars": {
             "type": "integer",
-            "default": 131072,
+            "default": 20000,
             "minimum": 1000,
             "maximum": 2000000,
             "markdownDescription": "%connectCode.config.hooks.toolOutputTruncator.maxOutputChars%"
@@ -1836,18 +1827,18 @@
             "markdownDescription": "%connectCode.config.hooks.thinkMode.alwaysBudget%"
           },
           "connectCode.hooks.thinkMode.highBudget": {
-            "type": "integer",
-            "default": 32768,
+            "type": ["integer", "null"],
+            "default": null,
             "markdownDescription": "%connectCode.config.hooks.thinkMode.highBudget%"
           },
           "connectCode.hooks.thinkMode.mediumBudget": {
-            "type": "integer",
-            "default": 16384,
+            "type": ["integer", "null"],
+            "default": null,
             "markdownDescription": "%connectCode.config.hooks.thinkMode.mediumBudget%"
           },
           "connectCode.hooks.thinkMode.minimalBudget": {
-            "type": "integer",
-            "default": 8096,
+            "type": ["integer", "null"],
+            "default": null,
             "markdownDescription": "%connectCode.config.hooks.thinkMode.minimalBudget%"
           }
         }
@@ -1863,95 +1854,7 @@
           },
           "connectCode.integrations.mcp.servers": {
             "type": "array",
-            "default": [
-              {
-                "id": "playwright",
-                "label": "Playwright (browser automation)",
-                "transport": "stdio",
-                "command": "npx",
-                "args": [
-                  "-y",
-                  "@playwright/mcp@latest"
-                ],
-                "enabled": true,
-                "requestTimeoutMs": 30000
-              },
-              {
-                "id": "filesystem",
-                "label": "Filesystem",
-                "transport": "stdio",
-                "command": "npx",
-                "args": [
-                  "-y",
-                  "@modelcontextprotocol/server-filesystem"
-                ],
-                "enabled": true,
-                "requestTimeoutMs": 15000
-              },
-              {
-                "id": "comfyui-image",
-                "label": "ComfyUI Image MCP",
-                "transport": "stdio",
-                "command": "connect-mcp-comfyui-image",
-                "args": [],
-                "enabled": false,
-                "requestTimeoutMs": 60000,
-                "managed": true,
-                "catalogId": "comfyui-image",
-                "executionZone": "confidential-local",
-                "source": "connect-code/local-comfyui-mcp",
-                "version": "1.0.0",
-                "license": "MIT",
-                "policy": {
-                  "network": "local",
-                  "allowUploads": false,
-                  "allowExternalUrls": false,
-                  "telemetryDisabled": true
-                }
-              },
-              {
-                "id": "excel",
-                "label": "Excel MCP (python)",
-                "transport": "stdio",
-                "command": "connect-mcp-excel",
-                "args": [],
-                "enabled": true,
-                "requestTimeoutMs": 60000,
-                "managed": true,
-                "catalogId": "excel",
-                "executionZone": "confidential-local",
-                "source": "connect-code/local-office-mcp",
-                "version": "1.0.0",
-                "license": "MIT",
-                "policy": {
-                  "readOnly": false,
-                  "network": "none",
-                  "allowUploads": false,
-                  "telemetryDisabled": true
-                }
-              },
-              {
-                "id": "ppt",
-                "label": "PowerPoint MCP (python)",
-                "transport": "stdio",
-                "command": "connect-mcp-ppt",
-                "args": [],
-                "enabled": true,
-                "requestTimeoutMs": 60000,
-                "managed": true,
-                "catalogId": "ppt",
-                "executionZone": "confidential-local",
-                "source": "connect-code/local-office-mcp",
-                "version": "1.0.0",
-                "license": "MIT",
-                "policy": {
-                  "readOnly": false,
-                  "network": "none",
-                  "allowUploads": false,
-                  "telemetryDisabled": true
-                }
-              }
-            ],
+            "default": [],
             "items": {
               "type": "object"
             },
@@ -1959,7 +1862,7 @@
           },
           "connectCode.integrations.mcp.defaultRequestTimeoutMs": {
             "type": "integer",
-            "default": 150000,
+            "default": 30000,
             "minimum": 1000,
             "maximum": 600000,
             "markdownDescription": "%connectCode.config.integrations.mcp.defaultRequestTimeoutMs%"
@@ -2000,7 +1903,7 @@
           },
           "connectCode.integrations.webSearch.enabled": {
             "type": "boolean",
-            "default": true,
+            "default": false,
             "markdownDescription": "%connectCode.config.integrations.webSearch.enabled%"
           },
           "connectCode.integrations.github.enabled": {
@@ -2052,7 +1955,7 @@
         "properties": {
           "connectCode.secondBrain.enabled": {
             "type": "boolean",
-            "default": true,
+            "default": false,
             "markdownDescription": "%connectCode.config.secondBrain.enabled%"
           },
           "connectCode.secondBrain.path": {

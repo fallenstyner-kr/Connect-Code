@@ -72,7 +72,8 @@ impl std::str::FromStr for PermissionMode {
         } else if is("dangerFullAccess") {
             Ok(PermissionMode::DangerFullAccess)
         } else {
-            Err(format!("unknown permission mode: {s} (expected one of: readOnly, workspaceWrite, dangerFullAccess)"))
+            const VALUES: &str = "readOnly, workspaceWrite, dangerFullAccess";
+            Err(crate::i18n::tr(&format!("없는 권한 모드: {s} — 가능한 값: {VALUES}"), &format!("unknown permission mode: {s} (expected one of: {VALUES})")))
         }
     }
 }
@@ -120,7 +121,10 @@ impl std::str::FromStr for RunMode {
             "multi-edit" => Ok(RunMode::MultiEdit),
             "run" => Ok(RunMode::Run),
             "auto" => Ok(RunMode::Auto),
-            _ => Err(format!("unknown run mode: {s} (expected one of: plan, edit, multi-edit, run, auto)")),
+            _ => {
+                const VALUES: &str = "plan, edit, multi-edit, run, auto";
+                Err(crate::i18n::tr(&format!("없는 실행 모드: {s} — 가능한 값: {VALUES}"), &format!("unknown run mode: {s} (expected one of: {VALUES})")))
+            }
         }
     }
 }
@@ -247,6 +251,8 @@ pub fn bad_setting_values(json: &serde_json::Value) -> Vec<String> {
         ("maxContextFiles", true, 0.0, 10_000.0),
         ("requestTimeout", true, 1.0, 86_400.0),
         ("requestTimeoutMs", true, 1_000.0, 86_400_000.0),
+        ("contextWindow.maxTokens", true, 0.0, 10_000_000.0),
+        ("retry.maxAttempts", true, 0.0, 99.0),
     ];
     let mut out = Vec::new();
     for &(path, int_only, min, max) in RULES {
@@ -264,13 +270,395 @@ pub fn bad_setting_values(json: &serde_json::Value) -> Vec<String> {
             continue;
         }
         match cur.as_f64() {
-            None => out.push(format!("{path} = {cur} (숫자가 아님)")),
-            Some(n) if int_only && n.fract() != 0.0 => out.push(format!("{path} = {n} (정수여야 함)")),
-            Some(n) if n < min || n > max => out.push(format!("{path} = {n} ({min}~{max} 범위 밖)")),
+            None => out.push(format!("{path} = {cur} ({})", crate::i18n::tr("숫자가 아님", "not a number"))),
+            Some(n) if int_only && n.fract() != 0.0 => {
+                out.push(format!("{path} = {n} ({})", crate::i18n::tr("정수여야 함", "must be a whole number")))
+            }
+            Some(n) if n < min || n > max => out.push(format!(
+                "{path} = {n} ({})",
+                crate::i18n::tr(&format!("{min}~{max} 범위 밖"), &format!("outside {min}-{max}"))
+            )),
             _ => {}
         }
     }
     out
+}
+
+/// 한 설정에 이름이 둘 이상인 것을 맞추는 방식.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AliasKind {
+    /// 파일 해석이 두 이름을 함께 받지 못한다 — 첫 이름 하나로 모은다.
+    Rename,
+    /// 읽는 코드가 어느 이름이든 볼 수 있다 — 모든 이름에 같은 값을 둔다.
+    Mirror,
+    /// 첫 이름을 채우고, 다른 이름은 이미 적혀 있을 때만 맞춘다.
+    Follow,
+    /// 옛 최상위 생성 키 — 읽을 때는 그대로 두고(중첩 값이 앞선다) 저장할 때 첫 이름으로 옮긴다.
+    Legacy,
+}
+
+/// 이름이 둘 이상인 설정의 표. 첫 이름이 설정 화면이 보이고 저장하는 이름이며, 값이 서로 다르면 그것이 이긴다.
+/// 읽기 · 저장 · 가져오기 · 내보내기가 모두 이 표를 쓴다. 묶음(객체) 이름을 낱개 이름보다 앞에 둔다.
+pub const SETTING_NAMES: &[(AliasKind, &[&str])] = &[
+    (AliasKind::Rename, &["baseUrl", "base_url"]),
+    (AliasKind::Rename, &["apiKey", "api_key"]),
+    (AliasKind::Rename, &["permissionMode", "permission_mode"]),
+    (AliasKind::Rename, &["outputLanguage", "output_language"]),
+    (AliasKind::Rename, &["maxIterations", "max_iterations"]),
+    (AliasKind::Rename, &["maxTokens", "max_tokens"]),
+    (AliasKind::Rename, &["maxContextFiles", "max_context_files"]),
+    (AliasKind::Rename, &["stubMode", "stub_mode"]),
+    (AliasKind::Rename, &["topP", "top_p"]),
+    (AliasKind::Rename, &["topK", "top_k"]),
+    (AliasKind::Rename, &["reasoningEffort", "reasoning_effort"]),
+    (AliasKind::Mirror, &["completionVerification", "verification"]),
+    (AliasKind::Mirror, &["smartRouter", "smartRouting"]),
+    (AliasKind::Mirror, &["contextWindow.compaction", "compaction"]),
+    (AliasKind::Mirror, &["integrations.plugins", "plugins"]),
+    (AliasKind::Follow, &["integrations.claudeCompat", "compatibility.claudeCompat"]),
+    (AliasKind::Mirror, &["secondBrain.retrieval.mode", "secondBrain.retrievalMode"]),
+    (AliasKind::Mirror, &["secondBrain.compile.extractEntities", "secondBrain.extractEntities"]),
+    (AliasKind::Mirror, &["hooks.contextInjection.injectReadme", "hooks.contextInjection.includeReadme"]),
+    (AliasKind::Mirror, &["runtime.maxBashCallsPerRun", "runtime.maxShellCallsPerRun"]),
+    (AliasKind::Follow, &["contextWindow.warnThresholdRatio", "contextWindow.warningRatio"]),
+    (AliasKind::Follow, &["contextWindow.compaction.targetRatio", "contextWindow.targetRatio"]),
+    (AliasKind::Follow, &["smartRouter.lightModel", "smartRouter.smallModel"]),
+    (AliasKind::Follow, &["smartRouter.heavyModel", "smartRouter.largeModel"]),
+    (AliasKind::Follow, &["integrations.mcp.enabled", "mcp.enabled"]),
+    (AliasKind::Follow, &["integrations.mcp.defaultRequestTimeoutMs", "mcp.defaultRequestTimeoutMs"]),
+    (AliasKind::Follow, &["integrations.mcp.passImages", "mcp.passImages"]),
+    (AliasKind::Follow, &["permissionMode", "permissions.defaultMode"]),
+    (AliasKind::Follow, &["secondBrain.path", "brainPath"]),
+    (AliasKind::Follow, &["contextWindow.maxTokens", "contextTokens"]),
+    (AliasKind::Legacy, &["generation.temperature", "temperature"]),
+    (AliasKind::Legacy, &["generation.topP", "topP", "top_p"]),
+    (AliasKind::Legacy, &["generation.topK", "topK", "top_k"]),
+    (AliasKind::Legacy, &["generation.maxOutputTokens", "maxTokens", "max_tokens"]),
+    (AliasKind::Legacy, &["runtime.maxIterations", "maxIterations", "max_iterations"]),
+];
+
+/// 옛 MCP 서버 목록 자리. 대시보드 · 설정 화면은 여기의 서버를 `integrations.mcp.servers` 로 옮겨 놓고 고친다.
+pub const LEGACY_MCP_LISTS: [&str; 4] = ["integrations.mcp.mcpServers", "mcp.servers", "mcp.mcpServers", "mcpServers"];
+
+fn setting_at<'a>(v: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    path.split('.').try_fold(v, |node, key| node.get(key))
+}
+
+/// 중간 객체를 만들며 값을 둔다(`null` 은 빈 객체로 본다). 중간에 그 밖의 값이 있으면 건드리지 않고 `false`.
+fn set_setting(v: &mut serde_json::Value, path: &str, value: serde_json::Value) -> bool {
+    let (parents, leaf) = path.rsplit_once('.').map_or((None, path), |(p, l)| (Some(p), l));
+    let mut node = v;
+    for key in parents.iter().flat_map(|p| p.split('.')) {
+        let Some(map) = node.as_object_mut() else { return false };
+        node = map.entry(key).or_insert_with(|| serde_json::json!({}));
+        if node.is_null() {
+            *node = serde_json::json!({});
+        }
+    }
+    node.as_object_mut().map(|map| map.insert(leaf.to_string(), value)).is_some()
+}
+
+pub fn remove_setting(v: &mut serde_json::Value, path: &str) -> bool {
+    let (parents, leaf) = path.rsplit_once('.').map_or((None, path), |(p, l)| (Some(p), l));
+    let mut node = Some(v);
+    for key in parents.iter().flat_map(|p| p.split('.')) {
+        node = node.and_then(|n| n.get_mut(key));
+    }
+    node.and_then(serde_json::Value::as_object_mut).and_then(|map| map.remove(leaf)).is_some()
+}
+
+/// `null` 과 빈 글자는 "적지 않음" 이다.
+fn is_given(value: &serde_json::Value) -> bool {
+    !value.is_null() && value.as_str().is_none_or(|s| !s.trim().is_empty())
+}
+
+/// 그 설정의 값으로 쓸 수 있는가 — 다른 이름의 쓸 수 없는 값을 화면이 저장하는 이름으로 옮기지 않는다.
+fn usable_setting(canonical: &str, value: &serde_json::Value) -> bool {
+    match canonical {
+        "completionVerification" | "smartRouter" | "contextWindow.compaction" | "integrations.plugins"
+        | "integrations.claudeCompat" => value.is_object(),
+        "permissionMode" => value.as_str().is_some_and(|s| s.parse::<PermissionMode>().is_ok()),
+        "contextWindow.maxTokens" => value.as_u64().is_some_and(|n| n >= 2_048),
+        _ => true,
+    }
+}
+
+/// `winner` 에 없는 것만 `other` 에서 채운다.
+fn fill_missing(winner: &mut serde_json::Value, other: &serde_json::Value) {
+    let (Some(winner), Some(other)) = (winner.as_object_mut(), other.as_object()) else { return };
+    for (key, value) in other {
+        match winner.get_mut(key) {
+            Some(mine) if is_given(mine) => fill_missing(mine, value),
+            _ => {
+                winner.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// 표의 이름들 중 값이 있는 것을 합친다. 앞 이름이 이긴다.
+fn chosen_setting(v: &serde_json::Value, names: &[&str]) -> Option<serde_json::Value> {
+    let canonical = names[0];
+    // 첫 이름에 뜻밖의 모양이 적혀 있으면 건드리지 않는다.
+    if setting_at(v, canonical).is_some_and(|x| is_given(x) && canonical != "contextWindow.maxTokens" && !usable_setting(canonical, x))
+    {
+        return None;
+    }
+    let mut chosen: Option<serde_json::Value> = None;
+    for (index, name) in names.iter().enumerate() {
+        let Some(value) = setting_at(v, name).filter(|x| is_given(x) && (index == 0 || usable_setting(canonical, x)))
+        else {
+            continue;
+        };
+        match chosen.as_mut() {
+            Some(winner) => fill_missing(winner, value),
+            None => chosen = Some(value.clone()),
+        }
+    }
+    chosen
+}
+
+/// 파일 내용의 이름들을 표대로 맞춘다.
+pub fn reconcile_setting_names(v: &mut serde_json::Value) {
+    if !v.is_object() {
+        return;
+    }
+    // 두 번 돈다 — 낱개 이름에서 채운 값이 묶음의 다른 이름에도 가야 한다.
+    for _ in 0..2 {
+        for &(kind, names) in SETTING_NAMES {
+            if kind == AliasKind::Legacy {
+                continue;
+            }
+            let chosen = chosen_setting(v, names);
+            if kind == AliasKind::Rename {
+                if let Some(value) = chosen {
+                    set_setting(v, names[0], value);
+                }
+                if v.get(names[0]).is_some() {
+                    for name in &names[1..] {
+                        remove_setting(v, name);
+                    }
+                }
+                continue;
+            }
+            let Some(value) = chosen else { continue };
+            for (index, name) in names.iter().enumerate() {
+                if index == 0 || kind == AliasKind::Mirror || setting_at(v, name).is_some() {
+                    set_setting(v, name, value.clone());
+                }
+            }
+        }
+    }
+    // 요청 타임아웃은 단위가 다른 두 이름이다. 화면이 보이는 것은 초(`requestTimeout`)다.
+    if v.get("requestTimeout").and_then(|x| x.as_u64()).is_some_and(|secs| secs >= 1) {
+        remove_setting(v, "requestTimeoutMs");
+    } else if let Some(ms) = v.get("requestTimeoutMs").and_then(|x| x.as_u64()).filter(|ms| *ms >= 1_000 && ms % 1_000 == 0) {
+        v["requestTimeout"] = serde_json::json!(ms / 1_000);
+        remove_setting(v, "requestTimeoutMs");
+    }
+}
+
+/// 저장 · 가져오기로 들어온 값을 파일에 합치기 전에 부른다. 다른 이름으로 온 값은 첫 이름으로 옮긴다.
+/// 돌려주는 것은 파일에서 지워야 할 다른 이름들이다(비웠거나, 단위가 다른 짝을 새로 정한 경우).
+pub fn unify_setting_names(incoming: &mut serde_json::Value) -> Vec<String> {
+    let mut drop = Vec::new();
+    if !incoming.is_object() {
+        return drop;
+    }
+    for &(kind, names) in SETTING_NAMES {
+        let canonical = names[0];
+        if setting_at(incoming, canonical).is_some_and(|x| !is_given(x)) {
+            drop.extend(names[1..].iter().map(|n| n.to_string()));
+            continue;
+        }
+        // 옛 생성 키는 숫자만 옮긴다 — 숫자가 아닌 것은 저장 쪽이 거절하며 이유를 말한다.
+        let movable = |x: &serde_json::Value| kind != AliasKind::Legacy || x.is_number();
+        let present: Vec<&str> = names
+            .iter()
+            .enumerate()
+            .filter(|(index, name)| {
+                setting_at(incoming, name)
+                    .is_some_and(|x| is_given(x) && movable(x) && (*index == 0 || usable_setting(canonical, x)))
+            })
+            .map(|(_, name)| *name)
+            .collect();
+        if present.is_empty() || present == [canonical] {
+            continue;
+        }
+        let Some(value) = chosen_setting(incoming, &present_first(names, &present)) else { continue };
+        // 새 이름에 적지 못하면 옛 이름을 지우지 않는다.
+        if set_setting(incoming, canonical, value) {
+            for name in present.iter().filter(|name| **name != canonical) {
+                remove_setting(incoming, name);
+            }
+        }
+    }
+    if incoming.get("requestTimeout").is_some() {
+        remove_setting(incoming, "requestTimeoutMs");
+        drop.push("requestTimeoutMs".to_string());
+    } else if incoming.get("requestTimeoutMs").is_some() {
+        drop.push("requestTimeout".to_string());
+    }
+    // 활성 프로필은 두 이름이 서로를 대신한다.
+    for (from, to) in [("activeProfileId", "activeProfile"), ("activeProfile", "activeProfileId")] {
+        let named = incoming.get(from).filter(|x| is_given(x)).cloned();
+        if let Some(named) = named.filter(|_| incoming.get(to).is_none()) {
+            incoming[to] = named;
+        }
+    }
+    drop
+}
+
+/// 첫 이름(canonical)을 지키면서 들어온 이름만 남긴 목록.
+fn present_first<'a>(names: &[&'a str], present: &[&'a str]) -> Vec<&'a str> {
+    let mut list = vec![names[0]];
+    list.extend(present.iter().copied().filter(|name| *name != names[0]));
+    list
+}
+
+/// 함께 맞춰 둔 다른 이름의 경로를 화면이 보이는 이름으로 바꾼다 — 바뀐 설정을 한 번만 말하기 위해서다.
+pub fn shown_setting_path(path: &str) -> String {
+    let mut shown = path.to_string();
+    for &(kind, names) in SETTING_NAMES {
+        if !matches!(kind, AliasKind::Mirror | AliasKind::Follow) {
+            continue;
+        }
+        for alias in &names[1..] {
+            if let Some(rest) = shown.strip_prefix(alias).filter(|rest| rest.is_empty() || rest.starts_with('.')) {
+                shown = format!("{}{rest}", names[0]);
+            }
+        }
+    }
+    shown
+}
+
+/// `path` 와 같은 설정을 가리키는 모든 점 표기 경로(자기 자신 포함) — 지울 때 쓴다.
+pub fn setting_paths(path: &str) -> Vec<String> {
+    let mut all = vec![path.to_string()];
+    let mut next = 0;
+    while next < all.len() {
+        let current = all[next].clone();
+        next += 1;
+        for &(_, names) in SETTING_NAMES {
+            for name in names {
+                let Some(rest) = current.strip_prefix(name).filter(|rest| rest.is_empty() || rest.starts_with('.'))
+                else {
+                    continue;
+                };
+                for other in names {
+                    let candidate = format!("{other}{rest}");
+                    if !all.contains(&candidate) {
+                        all.push(candidate);
+                    }
+                }
+            }
+        }
+    }
+    all
+}
+
+const MCP_LIST: &str = "integrations.mcp.servers";
+
+/// 서버 항목의 이름 — 엔진이 읽지 못하는 항목과 이름 없는 항목은 `None`. `key` 는 맵에서의 이름표.
+fn mcp_entry_name(entry: &serde_json::Value, key: Option<&str>) -> Option<String> {
+    crate::mcp::McpServerConfig::from_flexible_value(entry, key, None)
+        .map(|server| server.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+/// 배열로 옮길 항목 — 파일의 값 그대로 두고, 이름이 맵의 키에만 있으면 `name` 만 더한다. 엔진이 읽지 못하는 항목도 그렇다.
+fn named_entry(mut entry: serde_json::Value, key: Option<&str>) -> serde_json::Value {
+    let written = entry["name"].as_str().or_else(|| entry["id"].as_str()).map(str::trim).filter(|name| !name.is_empty());
+    let name = mcp_entry_name(&entry, key).or_else(|| written.or(key).map(str::to_string));
+    if written != name.as_deref() {
+        if let (Some(name), Some(map)) = (name, entry.as_object_mut()) {
+            map.insert("name".into(), name.into());
+        }
+    }
+    entry
+}
+
+/// 옛 자리의 서버를 `integrations.mcp.servers` 로 옮긴다. 대시보드 · 설정 화면이 목록을 보이고 고칠 때 쓴다 —
+/// 읽을 때마다 옮기면 가져오기가 옛 목록에 적은 값이 가려진다.
+/// 엔진이 읽지 못하는 항목과, 같은 이름이 앞 자리에 있어 쓰이지 않는 정의는 제자리에 둔다.
+pub fn gather_legacy_mcp_servers(v: &mut serde_json::Value) {
+    use serde_json::Value;
+    let (mut list, was_map) = match setting_at(v, MCP_LIST) {
+        None | Some(Value::Null) => (Vec::new(), false),
+        Some(Value::Array(list)) => (list.clone(), false),
+        // 이름을 키로 쓰는 맵은 배열로 바꾼다. 서버가 아닌 칸도 `{키: 값}` 항목으로 남긴다.
+        Some(Value::Object(map)) => (
+            map.iter()
+                .map(|(key, entry)| match entry.is_object() {
+                    true => named_entry(entry.clone(), Some(key)),
+                    false => serde_json::json!({ key.as_str(): entry }),
+                })
+                .collect(),
+            true,
+        ),
+        Some(_) => return,
+    };
+    let lower = |entry: &Value| mcp_entry_name(entry, None).map(|name| name.to_lowercase());
+    let mut known: Vec<String> = list.iter().filter_map(lower).collect();
+    let before = list.len();
+    let mut rests = Vec::new();
+    for path in LEGACY_MCP_LISTS {
+        let Some(source) = setting_at(v, path) else { continue };
+        let mut moves = |entry: &Value, key: Option<&str>| {
+            let Some(name) = mcp_entry_name(entry, key).map(|name| name.to_lowercase()) else { return false };
+            if known.contains(&name) {
+                return false;
+            }
+            known.push(name);
+            list.push(named_entry(entry.clone(), key));
+            true
+        };
+        let mut rest = source.clone();
+        match &mut rest {
+            Value::Array(items) => items.retain(|entry| !moves(entry, None)),
+            Value::Object(map) => map.retain(|key, entry| !(entry.is_object() && moves(entry, Some(key)))),
+            _ => continue,
+        }
+        if rest != *source {
+            rests.push((path, rest));
+        }
+    }
+    // 새 자리에 적지 못하면 옛 목록을 건드리지 않는다.
+    if (list.len() == before && !was_map) || !set_setting(v, MCP_LIST, Value::Array(list)) {
+        return;
+    }
+    for (path, rest) in rests {
+        replace_or_remove_list(v, path, rest);
+    }
+}
+
+fn replace_or_remove_list(v: &mut serde_json::Value, path: &str, rest: serde_json::Value) {
+    let empty = rest.as_array().is_some_and(Vec::is_empty) || rest.as_object().is_some_and(serde_json::Map::is_empty);
+    if empty {
+        remove_setting(v, path);
+    } else {
+        set_setting(v, path, rest);
+    }
+}
+
+/// 서버를 지우거나 고칠 때 부른다 — 옛 자리에 남은 같은 이름의 정의가 되살아나거나 옛 값으로 남지 않게.
+pub fn forget_legacy_mcp_server(v: &mut serde_json::Value, name: &str) {
+    use serde_json::Value;
+    let same = |entry: &Value, key: Option<&str>| {
+        mcp_entry_name(entry, key).is_some_and(|found| found.eq_ignore_ascii_case(name.trim()))
+    };
+    for path in LEGACY_MCP_LISTS {
+        let Some(source) = setting_at(v, path) else { continue };
+        let mut rest = source.clone();
+        match &mut rest {
+            Value::Array(items) => items.retain(|entry| !same(entry, None)),
+            Value::Object(map) => map.retain(|key, entry| !(entry.is_object() && same(entry, Some(key)))),
+            _ => continue,
+        }
+        if rest != *source {
+            replace_or_remove_list(v, path, rest);
+        }
+    }
 }
 
 /// 동일한 기능/설정을 담당하는 별칭 키들을 양방향 동기화해 어느 쪽으로 작성해도 동일하게 동작하게 한다.
@@ -321,156 +709,8 @@ pub fn sync_aliased_setting_keys(v: &mut serde_json::Value) {
         }
     }
 
-    // 2. secondBrain: retrieval.mode <-> retrievalMode, compile.extractEntities <-> extractEntities.
-    if v.get("secondBrain").and_then(|s| s.as_object()).is_some() {
-        let mode = v
-            .pointer("/secondBrain/retrievalMode")
-            .and_then(|x| x.as_str())
-            .or_else(|| v.pointer("/secondBrain/retrieval/mode").and_then(|x| x.as_str()))
-            .map(String::from);
-        if let Some(m) = mode {
-            if v.pointer("/secondBrain/retrievalMode").is_none() {
-                v["secondBrain"]["retrievalMode"] = serde_json::Value::String(m.clone());
-            }
-            if v.pointer("/secondBrain/retrieval/mode").is_none() {
-                if !v["secondBrain"]["retrieval"].is_object() {
-                    v["secondBrain"]["retrieval"] = serde_json::json!({});
-                }
-                v["secondBrain"]["retrieval"]["mode"] = serde_json::Value::String(m);
-            }
-        }
-        let extract = v
-            .pointer("/secondBrain/extractEntities")
-            .and_then(|x| x.as_bool())
-            .or_else(|| v.pointer("/secondBrain/compile/extractEntities").and_then(|x| x.as_bool()));
-        if let Some(ex) = extract {
-            if v.pointer("/secondBrain/extractEntities").is_none() {
-                v["secondBrain"]["extractEntities"] = serde_json::Value::Bool(ex);
-            }
-            if v.pointer("/secondBrain/compile/extractEntities").is_none() {
-                if !v["secondBrain"]["compile"].is_object() {
-                    v["secondBrain"]["compile"] = serde_json::json!({});
-                }
-                v["secondBrain"]["compile"]["extractEntities"] = serde_json::Value::Bool(ex);
-            }
-        }
-    }
-
-    // 3. hooks.contextInjection: injectReadme <-> includeReadme.
-    let readme_inj = v
-        .pointer("/hooks/contextInjection/injectReadme")
-        .and_then(|x| x.as_bool())
-        .or_else(|| v.pointer("/hooks/contextInjection/includeReadme").and_then(|x| x.as_bool()));
-    if let Some(flag) = readme_inj {
-        if v.pointer("/hooks/contextInjection/injectReadme").is_none() {
-            v["hooks"]["contextInjection"]["injectReadme"] = serde_json::Value::Bool(flag);
-        }
-        if v.pointer("/hooks/contextInjection/includeReadme").is_none() {
-            v["hooks"]["contextInjection"]["includeReadme"] = serde_json::Value::Bool(flag);
-        }
-    }
-
-    // 4. runtime: maxBashCallsPerRun <-> maxShellCallsPerRun.
-    let shell_cap = v
-        .pointer("/runtime/maxBashCallsPerRun")
-        .and_then(|x| x.as_u64())
-        .or_else(|| v.pointer("/runtime/maxShellCallsPerRun").and_then(|x| x.as_u64()));
-    if let Some(cap) = shell_cap {
-        if v.pointer("/runtime/maxBashCallsPerRun").is_none() {
-            v["runtime"]["maxBashCallsPerRun"] = serde_json::json!(cap);
-        }
-        if v.pointer("/runtime/maxShellCallsPerRun").is_none() {
-            v["runtime"]["maxShellCallsPerRun"] = serde_json::json!(cap);
-        }
-    }
-
-    // 5. smartRouter <-> smartRouting.
-    mirror_object_pair(v, "smartRouter", "smartRouting");
-
-    // 6. verification <-> completionVerification.
-    mirror_object_pair(v, "verification", "completionVerification");
-
-    // 7. contextWindow.compaction <-> compaction.
-    if let Some(cw_comp) = v.pointer("/contextWindow/compaction").filter(|x| x.is_object()).cloned() {
-        if !v.get("compaction").map(|x| x.is_object()).unwrap_or(false) {
-            v["compaction"] = cw_comp;
-        }
-    } else if let Some(top_comp) = v.get("compaction").filter(|x| x.is_object()).cloned() {
-        if v.pointer("/contextWindow/compaction").is_none() {
-            if !v.get("contextWindow").map(|x| x.is_object()).unwrap_or(false) {
-                v["contextWindow"] = serde_json::json!({});
-            }
-            v["contextWindow"]["compaction"] = top_comp;
-        }
-    }
-
-    // 8. integrations.plugins <-> plugins.
-    if let Some(int_plug) = v.pointer("/integrations/plugins").filter(|x| x.is_object()).cloned() {
-        if !v.get("plugins").map(|x| x.is_object()).unwrap_or(false) {
-            v["plugins"] = int_plug;
-        }
-    } else if let Some(top_plug) = v.get("plugins").filter(|x| x.is_object()).cloned() {
-        if v.pointer("/integrations/plugins").is_none() {
-            if !v.get("integrations").map(|x| x.is_object()).unwrap_or(false) {
-                v["integrations"] = serde_json::json!({});
-            }
-            v["integrations"]["plugins"] = top_plug;
-        }
-    }
-
-    // 8b. contextTokens -> contextWindow.maxTokens.
-    if let Some(ct) = v.get("contextTokens").and_then(|x| x.as_u64()).filter(|&n| n >= 2_048) {
-        if v.pointer("/contextWindow/maxTokens").is_none() {
-            if !v.get("contextWindow").map(|x| x.is_object()).unwrap_or(false) {
-                v["contextWindow"] = serde_json::json!({});
-            }
-            v["contextWindow"]["maxTokens"] = serde_json::json!(ct);
-        }
-    }
-
-    // 9. integrations.mcp <-> mcp & mcpServers 통합.
-    let parsed_mcp = crate::mcp::McpManager::from_settings(v);
-    let has_any_mcp_source = v.get("mcp").is_some()
-        || v.get("mcpServers").is_some()
-        || v.pointer("/integrations/mcp").is_some();
-    if has_any_mcp_source && !parsed_mcp.configs().is_empty() && v.pointer("/integrations/mcp/servers").is_none() {
-        if !v.get("integrations").map(|x| x.is_object()).unwrap_or(false) {
-            v["integrations"] = serde_json::json!({});
-        }
-        if !v["integrations"].get("mcp").map(|x| x.is_object()).unwrap_or(false) {
-            v["integrations"]["mcp"] = serde_json::json!({ "enabled": true });
-        }
-        if let Ok(arr) = serde_json::to_value(parsed_mcp.configs()) {
-            v["integrations"]["mcp"]["servers"] = arr;
-        }
-    }
-
-    // 10. VS Code `compatibility.claudeCompat` -> `integrations.claudeCompat`.
-    if let Some(compat_cc) = v.pointer("/compatibility/claudeCompat").filter(|x| x.is_object()).cloned() {
-        if !v.get("integrations").map(|x| x.is_object()).unwrap_or(false) {
-            v["integrations"] = serde_json::json!({});
-        }
-        if let Some(target_cc) = v["integrations"].get_mut("claudeCompat").and_then(|x| x.as_object_mut()) {
-            if let Some(src_obj) = compat_cc.as_object() {
-                for (k, val) in src_obj {
-                    target_cc.entry(k.clone()).or_insert_with(|| val.clone());
-                }
-            }
-        } else {
-            v["integrations"]["claudeCompat"] = compat_cc;
-        }
-    }
-
-    // 11. 최상위 `brainPath` -> `secondBrain.path`.
-    if let Some(bp) = v.get("brainPath").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string) {
-        let cur_empty = v.pointer("/secondBrain/path").and_then(|x| x.as_str()).map(str::trim).unwrap_or("").is_empty();
-        if cur_empty {
-            if !v.get("secondBrain").map(|x| x.is_object()).unwrap_or(false) {
-                v["secondBrain"] = serde_json::json!({});
-            }
-            v["secondBrain"]["path"] = serde_json::json!(bp);
-        }
-    }
+    // 2. 이름이 둘 이상인 설정 — `SETTING_NAMES` 표를 따른다.
+    reconcile_setting_names(v);
 
     // 12. 탐색기의 "경로로 복사"는 따옴표를 붙인다 — 붙은 채로는 폴더를 찾지 못한다.
     if let Some(path) = v.pointer_mut("/secondBrain/path") {
@@ -484,28 +724,6 @@ fn unquote_path(p: &str) -> &str {
     // `"` 는 Windows 경로에 쓸 수 없어 한쪽만 있어도 벗기고, `'` 는 폴더 이름일 수 있어 짝일 때만 벗긴다.
     let p = p.trim().trim_matches('"').trim();
     p.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')).unwrap_or(p).trim()
-}
-
-fn mirror_object_pair(v: &mut serde_json::Value, a: &str, b: &str) {
-    let a_obj = v.get(a).filter(|x| x.is_object()).cloned();
-    let b_obj = v.get(b).filter(|x| x.is_object()).cloned();
-    match (a_obj, b_obj) {
-        (Some(ao), None) => {
-            v[b] = ao;
-        }
-        (None, Some(bo)) => {
-            v[a] = bo;
-        }
-        (Some(serde_json::Value::Object(ao)), Some(serde_json::Value::Object(bo))) => {
-            let mut merged = bo.clone();
-            for (k, val) in ao {
-                merged.insert(k, val);
-            }
-            v[a] = serde_json::Value::Object(merged.clone());
-            v[b] = serde_json::Value::Object(merged);
-        }
-        _ => {}
-    }
 }
 
 /// 설정 파일의 핵심 필드. `#[serde(default)]` 로 누락된 키는 기본값을 쓴다.
@@ -566,17 +784,139 @@ impl Default for FileSettings {
     }
 }
 
+/// 설정 파일의 핵심 키를 읽는다. 여기서 실패하는 파일은 프로그램이 읽지 못한다.
+fn parse_file_settings(json: &serde_json::Value) -> Result<FileSettings, String> {
+    let fs: FileSettings = serde_json::from_value(json.clone()).map_err(|e| e.to_string())?;
+    if let Some(v) = &fs.engine {
+        v.parse::<EngineId>()?;
+    }
+    if let Some(v) = &fs.permission_mode {
+        v.parse::<PermissionMode>()?;
+    }
+    if let Some(v) = &fs.mode {
+        v.parse::<RunMode>()?;
+    }
+    for v in [&fs.output_language, &fs.language].into_iter().flatten() {
+        v.parse::<Language>()?;
+    }
+    Ok(fs)
+}
+
+/// 읽을 설정 파일 — 지정한 파일, 없으면 공유 `config.json`(시험에서는 격리한 데이터 폴더의 것만).
+fn resolved_config_path(config_file: &Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    if let Some(path) = config_file {
+        return Some(path.clone());
+    }
+    let allow_shared = !cfg!(test) || std::env::var(crate::session::DATA_DIR_VAR).is_ok_and(|v| !v.trim().is_empty());
+    allow_shared.then(crate::session::shared_config_path).filter(|shared| shared.is_file())
+}
+
+/// 설정 파일의 글. UTF-16(메모장 · PowerShell 5 의 기본 저장)도 읽는다(35차 BUG-051).
+fn read_settings_text(path: &std::path::Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let text = crate::tools::decode_file_with_meta(&bytes).map(|d| d.text).map_err(|e| e.to_string())?;
+    Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
+/// 설정 파일에 적힌 화면 언어만 읽는다 — 설정을 읽다 나오는 안내 · 오류도 그 언어로 말하기 위해서다. 파일 하나를
+/// 읽을 뿐 다른 상태는 건드리지 않는다. 형식이 깨진 파일은 글에서 찾는다.
+pub fn peek_language(config_file: &Option<std::path::PathBuf>) -> Option<Language> {
+    let raw = read_settings_text(&resolved_config_path(config_file)?).ok()?;
+    let written = match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(mut json) => {
+            if json["type"].as_str() == Some("connect-code-settings") && json["settings"].is_object() {
+                json = json["settings"].take();
+            }
+            if !json.is_object() {
+                return None;
+            }
+            expand_dotted_keys(&mut json);
+            unwrap_connect_code(&mut json);
+            json["language"].as_str().map(str::to_string)
+        }
+        Err(_) => ["\"language\"", "\"connectCode.language\""].iter().find_map(|key| {
+            let rest = raw[raw.find(key)? + key.len()..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+            rest.split('"').next().map(str::to_string)
+        }),
+    };
+    written?.parse().ok()
+}
+
+const DEFAULT_MODE: &str = "permissions.defaultMode";
+
+/// `permissionMode` 없이 다른 이름으로 적은 권한 모드가 없는 값이면 그 까닭.
+fn wrong_default_mode(json: &serde_json::Value, fs: &FileSettings) -> Option<String> {
+    if fs.permission_mode.is_some() {
+        return None;
+    }
+    if json.get("permissions").is_some_and(|v| v.is_string()) {
+        return Some(crate::i18n::tr(
+            "권한 모드는 permissions 가 아니라 permissionMode 에 적습니다",
+            "write the permission mode in permissionMode, not in permissions",
+        ));
+    }
+    match setting_at(json, DEFAULT_MODE)? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(v) if v.trim().is_empty() => None,
+        serde_json::Value::String(v) => v.parse::<PermissionMode>().err(),
+        other => other.to_string().parse::<PermissionMode>().err(),
+    }
+}
+
+/// `name` 의 값을 쓸 수 없다는 글. `name` 을 모르면 비어 있다.
+fn unusable_setting(json: &serde_json::Value, name: &str, why: &str, file: &str) -> String {
+    let what = if name.is_empty() {
+        crate::i18n::tr("설정 값을 쓸 수 없습니다", "A settings value cannot be used")
+    } else {
+        let value = setting_at(json, name).filter(|_| name != "apiKey").map(|v| format!(" = {v}")).unwrap_or_default();
+        crate::i18n::tr(
+            &format!("설정 '{name}'{value} 의 값을 쓸 수 없습니다"),
+            &format!("The value of the setting '{name}'{value} cannot be used"),
+        )
+    };
+    format!("{what}: {file}\n  ({why})")
+}
+
+/// 이 내용을 설정 파일로 쓰면 읽지 못하거나 지시를 실행하지 못하는가 — `Settings::load` 와 같은 읽기다. 그러면 `(설정 이름, 이유)`.
+pub fn settings_file_problem(json: &serde_json::Value) -> Option<(String, String)> {
+    let mut json = json.clone();
+    if json.get("type").and_then(|v| v.as_str()) == Some("connect-code-settings") {
+        if let Some(inner) = json.get("settings").filter(|v| v.is_object()).cloned() {
+            json = inner;
+        }
+    }
+    let Some(_) = json.as_object() else { return Some((String::new(), "the top level must be a JSON object".to_string())) };
+    expand_dotted_keys(&mut json);
+    unwrap_connect_code(&mut json);
+    reconcile_setting_names(&mut json);
+    let why = match parse_file_settings(&json) {
+        Ok(fs) => return wrong_default_mode(&json, &fs).map(|why| (DEFAULT_MODE.to_string(), why)),
+        Err(why) => why,
+    };
+    let alone = json.as_object()?.iter().find_map(|(key, value)| {
+        let why = parse_file_settings(&serde_json::json!({ key: value })).err()?;
+        Some((key.clone(), why))
+    });
+    Some(alone.unwrap_or_else(|| (String::new(), why)))
+}
+
 /// 해석된 설정 — 플래그 · 파일 · 환경 · 기본값을 합친 최종 값.
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// `--yes` — 위임한 하위 에이전트에게 전달한다(설정 파일 값이 아니라 실행 인자).
     pub assume_yes: bool,
+    /// 이번 요청에서 사용자가 `@` 로 가리킨 파일 — 읽는 것은 묻지 않는다. 저장하지 않는다.
+    pub user_named_files: Vec<std::path::PathBuf>,
     pub engine: EngineId,
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
     pub permission_mode: PermissionMode,
     pub mode: RunMode,
+    /// 환경 변수나 `permissions.defaultMode` 에 없는 모드를 적었으면 그 설명. 읽기는 실패하지 않는다 — 모드를 쓰지 않는
+    /// 명령과 연결 시험은 그대로 돌고, 지시를 실행할 때 막는다(`mode_problem`).
+    pub wrong_mode: Option<String>,
+    pub wrong_permission_mode: Option<String>,
     pub output_language: Language,
     pub language: Language,
     pub max_iterations: u32,
@@ -607,18 +947,41 @@ pub struct Settings {
     pub raw: serde_json::Value,
     /// 설정 파일이 있는 폴더 — 프로필 전용 API 키를 나중에 찾을 때 본다(`profile_api_key`).
     pub secret_config_dir: Option<std::path::PathBuf>,
+    /// `api_key` 가 저장소에서 온 것이면 그 기록 — 서버 주소가 그 뒤에 바뀌면(`--base-url`) 다시 고른다.
+    pub stored_key: Option<StoredKeyUse>,
+    /// 저장 키를 못 쓰게 되면 대신 쓸 환경 변수·`.env` 키.
+    pub env_key: Option<String>,
+    /// 설정 파일이나 환경 변수가 가리키는 서버(`--profile`·`--base-url` 앞) — 주소 기록이 없는 공용 키가 갈 수 있는 곳.
+    /// 아무 데도 적지 않았으면 `None`.
+    pub file_server: Option<String>,
+    /// 파일을 읽은 그대로의 설정 — `--profile` 이 `raw` 의 지금 프로필을 바꾼 뒤에도 예전 키를 묶을 곳을 알기 위해서다.
+    pub file_raw: serde_json::Value,
+    /// 저장 키가 있지만 이 서버용이 아니라 보내지 않았다 — 서버가 401/403 으로 답하면 그렇다고 말한다.
+    pub key_withheld: bool,
+}
+
+/// 저장소에서 고른 키의 기록.
+#[derive(Debug, Clone)]
+pub struct StoredKeyUse {
+    /// 키를 고를 때의 서버 주소.
+    pub server: String,
+    /// 이 키를 넣은 서버가 저장소에 적혀 있는가.
+    pub recorded: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             assume_yes: false,
+            user_named_files: Vec::new(),
             engine: EngineId::OpenaiCompat,
             base_url: "http://127.0.0.1:8000/v1".into(),
             model: String::new(),
             api_key: None,
             permission_mode: PermissionMode::WorkspaceWrite,
             mode: RunMode::Run,
+            wrong_mode: None,
+            wrong_permission_mode: None,
             output_language: Language::Auto,
             language: Language::Auto,
             max_iterations: 198,
@@ -636,6 +999,11 @@ impl Default for Settings {
             stub_mode: String::new(),
             raw: serde_json::Value::Null,
             secret_config_dir: None,
+            stored_key: None,
+            env_key: None,
+            file_server: None,
+            file_raw: serde_json::Value::Null,
+            key_withheld: false,
         }
     }
 }
@@ -664,9 +1032,10 @@ impl FilePinned {
         let has = |k: &str| s.raw.get(k).is_some_and(|v| !v.is_null());
         let has2 = |a: &str, b: &str| has(a) || has(b);
         let hasp = |k: &str| s.raw_get(k).is_some_and(|v| !v.is_null());
+        let default_mode = s.raw_get(DEFAULT_MODE).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|v| !v.trim().is_empty()));
         Self {
             mode: has("mode").then(|| s.mode),
-            permission_mode: (has2("permissionMode", "permission_mode") || hasp("permissions.defaultMode")).then(|| s.permission_mode),
+            permission_mode: (has2("permissionMode", "permission_mode") || default_mode || s.wrong_permission_mode.is_some()).then(|| s.permission_mode),
             engine: has("engine").then(|| s.engine),
             temperature: (has("temperature") || hasp("generation.temperature")).then(|| s.temperature),
             max_iterations: (has2("maxIterations", "max_iterations") || hasp("runtime.maxIterations")).then(|| s.max_iterations),
@@ -692,7 +1061,7 @@ impl FilePinned {
 
 /// 설정 파일의 최상위 키 중 코드가 읽는 것. 여기에 없으면 "알 수 없는 설정 키(무시됨)"라고 알린다 —
 /// 읽는 키를 빠뜨리면 맞는 설정을 지우라고 안내하게 되므로 `every_top_key_the_code_reads_is_known` 이 지킨다.
-const KNOWN_TOP_KEYS: &[&str] = &[
+pub const KNOWN_TOP_KEYS: &[&str] = &[
     "engine", "baseUrl", "base_url", "server", "model", "apiKey", "api_key",
     "permissionMode", "permission_mode", "permissions", "mode",
     "outputLanguage", "output_language", "language",
@@ -781,41 +1150,34 @@ impl Settings {
 
     fn load_inner(config_file: &Option<std::path::PathBuf>, warn_unknown: bool) -> anyhow::Result<Self> {
         let mut s: Settings = Default::default();
+        // 설정 파일(또는 그 활성 프로필)이 서버 주소를 적었는가 — 적지 않은 주소에 저장 키를 묶지 않는다.
+        let mut file_names_server = false;
 
         // 1) 설정 파일 (명시 파일 우선, 미지정 시 실제 운영/격리 데이터 루트의 공유 config.json 폴백)
-        let resolved_config: Option<std::path::PathBuf> = match config_file {
-            Some(p) => Some(p.clone()),
-            None => {
-                let allow_shared = !cfg!(test)
-                    || std::env::var(crate::session::DATA_DIR_VAR)
-                        .ok()
-                        .map(|v| !v.trim().is_empty())
-                        .unwrap_or(false);
-                if allow_shared {
-                    let shared = crate::session::shared_config_path();
-                    if shared.is_file() { Some(shared) } else { None }
-                } else {
-                    None
-                }
-            }
-        };
+        let resolved_config = resolved_config_path(config_file);
         if let Some(ref path) = resolved_config {
+            let shown = path.display();
             if !path.is_file() {
-                anyhow::bail!("설정 파일을 찾을 수 없습니다: {}", path.display());
+                anyhow::bail!("{}: {shown}", crate::i18n::tr("설정 파일을 찾을 수 없습니다", "Settings file not found"));
             }
             {
-                // UTF-16(메모장 · PowerShell 5 의 기본 저장)도 읽는다. 읽지 못하면 파일 이름을 말한다(35차 BUG-051).
-                let bytes = std::fs::read(path)
-                    .map_err(|e| anyhow::anyhow!("설정 파일을 읽을 수 없습니다: {} ({e})", path.display()))?;
-                let raw = crate::tools::decode_file_with_meta(&bytes)
-                    .map(|d| d.text)
-                    .map_err(|e| anyhow::anyhow!("설정 파일을 읽을 수 없습니다: {} ({e})", path.display()))?;
-                let raw = raw.trim_start_matches('\u{feff}');
-                let mut json: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
-                    anyhow::anyhow!("설정 파일을 읽을 수 없습니다(형식이 깨졌을 수 있습니다): {}\n  ({})", path.display(), e)
+                let raw = read_settings_text(path).map_err(|e| {
+                    anyhow::anyhow!("{}: {shown} ({e})", crate::i18n::tr("설정 파일을 읽을 수 없습니다", "The settings file cannot be read"))
+                })?;
+                let mut json: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{}: {shown}\n  ({e})",
+                        crate::i18n::tr(
+                            "설정 파일을 읽을 수 없습니다(형식이 깨졌을 수 있습니다)",
+                            "The settings file cannot be read (its format may be broken)",
+                        )
+                    )
                 })?;
                 if !json.is_object() {
-                    anyhow::bail!("설정 파일 최상위는 JSON 객체여야 합니다: {}", path.display());
+                    anyhow::bail!(
+                        "{}: {shown}",
+                        crate::i18n::tr("설정 파일 최상위는 JSON 객체여야 합니다", "The top level of the settings file must be a JSON object")
+                    );
                 }
                 // VS Code 내보내기 봉투(`type: "connect-code-settings", settings: { ... }`) 자동 언래핑.
                 if json.get("type").and_then(|v| v.as_str()) == Some("connect-code-settings") {
@@ -829,22 +1191,26 @@ impl Settings {
                 // VS Code 는 접두사를 점 표기 키의 일부로 쓴(`"connectCode.maxIterations": 30`)며,
                 // 펼치기 전에는 그 키가 최상위 `connectCode` 객체가 아니어서 get() 이 못 잡는다.
                 unwrap_connect_code(&mut json);
-                let fs: FileSettings = serde_json::from_value(json.clone()).map_err(|e| {
-                    anyhow::anyhow!("설정 파일의 키가 설정 스키마와 맞지 않습니다: {}\n  ({})", path.display(), e)
+                // 같은 설정의 두 이름이 함께 적힌 파일도 읽는다 — 설정 화면이 보이는 이름이 이긴다.
+                reconcile_setting_names(&mut json);
+                let fs = parse_file_settings(&json).map_err(|e| {
+                    let (name, why) = settings_file_problem(&json).unwrap_or((String::new(), e));
+                    anyhow::anyhow!(unusable_setting(&json, &name, &why, &shown.to_string()))
                 })?;
+                s.wrong_permission_mode = wrong_default_mode(&json, &fs).map(|why| unusable_setting(&json, DEFAULT_MODE, &why, &shown.to_string()));
                 // AGG-003: help 명세("Unread top-level keys are reported on stderr") — 오타 등 알 수 없는 최상위 키 경고.
                 if warn_unknown {
                     if let Some(obj) = json.as_object() {
                         for k in obj.keys() {
                             if !KNOWN_TOP_KEYS.contains(&k.as_str()) {
-                                eprintln!("connect-engine: 알 수 없는 설정 키(무시됨): {k}");
+                                eprintln!("connect-engine: {}: {k}", crate::i18n::tr("알 수 없는 설정 키(무시됨)", "unknown settings key (ignored)"));
                             }
                         }
                     }
                 }
                 if warn_unknown {
                     for w in bad_setting_values(&json) {
-                        eprintln!("connect-engine: 설정 값을 확인하세요(잘못된 값): {w}");
+                        eprintln!("connect-engine: {}: {w}", crate::i18n::tr("설정 값을 확인하세요(잘못된 값)", "check this setting (wrong value)"));
                     }
                 }
                 let mut json = json;
@@ -874,6 +1240,7 @@ impl Settings {
                         }
                         if let Some(u) = p["baseUrl"].as_str().filter(|u| !u.trim().is_empty()) {
                             s.base_url = u.to_string();
+                            file_names_server = true;
                         }
                         if let Some(m) = p["model"].as_str() {
                             s.model = m.to_string();
@@ -917,6 +1284,7 @@ impl Settings {
                         .map_err(|e| anyhow::anyhow!(e))?;
                 }
                 if let Some(v) = fs.base_url {
+                    file_names_server |= !v.trim().is_empty();
                     s.base_url = v;
                 }
                 if let Some(v) = fs.model {
@@ -976,25 +1344,60 @@ impl Settings {
             }
         }
 
-        // 2) SecretStore — 설정 파일에 키가 없으면 시크릿 저장소(`.connect-code/secrets.json` · 공유 `secrets.json`)에서 읽는다.
-        // 프로세스의 현재 폴더는 여기서 보지 않는다 — `--cwd` 를 아직 모르는 단계다. `apply_cli` 가 `--cwd` 가 없을 때 본다.
-        s.resolve_secret_api_key_with(&resolved_config, &None, false);
-        // 3) 환경변수 — 원본과 같은 우선순위: **설정 파일·시크릿 저장소가 앞, 환경변수(.env 포함)는 폴백**.
+        // 2) 환경변수 — 원본과 같은 우선순위: **설정 파일·시크릿 저장소가 앞, 환경변수(.env 포함)는 폴백**.
         let default_url = Settings::default().base_url;
-        let from_file = (s.api_key.clone(), s.base_url.clone(), s.model.clone());
+        let file_key = s.api_key.clone();
+        let from_file = (s.base_url.clone(), s.model.clone());
         // M-4: 설정 파일이 **명시한** 값은 `.env`·환경변수보다 앞선다(Flags > config > env > defaults).
         let pinned = FilePinned::capture(&s);
-        crate::env_vars::apply_env_vars(&mut s);
+        let shared_env = crate::env_vars::try_load_shared_env_file();
+        // 읽지 못한 `.env` 에 읽기 전용이 적혀 있을 수 있다 — 다른 곳에 적은 모드가 없으면 틀린 값과 같이 막는다. 그대로 돌면
+        // 파일을 놓은 뒤에도 켜져 있는 엔진이 기본 권한으로 계속 쓴다.
+        let unread = |name: &str| {
+            let why = &shared_env.as_ref().err().filter(|_| crate::env_vars::env_value(name, &Default::default()).is_none())?.why;
+            let stopped = crate::i18n::tr("실행 모드나 권한 모드가 적혀 있을 수 있어 실행하지 않습니다", "a run mode or permission mode may be written there, so nothing is run");
+            Some(format!("{why}\n  ({stopped})"))
+        };
+        let (unread_mode, unread_permission_mode) = (unread("MODE"), unread("PERMISSION_MODE"));
+        let unread_env = shared_env.as_ref().err().map(|unread| unread.why.clone());
+        let shared_env = shared_env.unwrap_or_else(|unread| unread.last);
+        if pinned.mode.is_none() {
+            s.wrong_mode = crate::env_vars::wrong_mode::<RunMode>("MODE", &shared_env).or(unread_mode);
+        }
+        if pinned.permission_mode.is_none() {
+            s.wrong_permission_mode = crate::env_vars::wrong_mode::<PermissionMode>("PERMISSION_MODE", &shared_env).or(unread_permission_mode);
+        }
+        if let Some(why) = unread_env.filter(|_| s.mode_problem().is_none()) {
+            crate::env_vars::tell_unread_env(&why);
+        }
+        crate::env_vars::apply_env_vars_with(&mut s, &shared_env);
         pinned.restore(&mut s);
-        if let Some(k) = from_file.0 {
-            s.api_key = Some(k);
-        }
         // 앱이 첫 실행 때 기본 주소를 config.json 에 스스로 적으므로, 기본 주소와 같은 파일 값은 '지정 안 함'으로 보고 `.env` 를 따른다.
-        if from_file.1 != default_url {
-            s.base_url = from_file.1;
+        if from_file.0 != default_url {
+            s.base_url = from_file.0;
         }
-        if !from_file.2.is_empty() {
-            s.model = from_file.2;
+        if !from_file.1.is_empty() {
+            s.model = from_file.1;
+        }
+
+        // 3) SecretStore — 설정 파일에 키가 없으면 시크릿 저장소(`.connect-code/secrets.json` · 공유 `secrets.json`)에서 읽는다.
+        // 저장 키는 넣은 서버로만 보내므로 **서버 주소가 정해진 뒤에** 고른다(49차 BUG-013).
+        // 프로세스의 현재 폴더는 여기서 보지 않는다 — `--cwd` 를 아직 모르는 단계다. `apply_cli` 가 `--cwd` 가 없을 때 본다.
+        let env_key = if file_key.is_none() { s.api_key.take() } else { None };
+        s.api_key = file_key;
+        // `.env` · 환경 변수로만 적은 서버도 사용자가 정한 서버다.
+        s.file_server = (file_names_server || crate::env_vars::names_server(&shared_env)).then(|| s.base_url.clone());
+        s.file_raw = s.raw.clone();
+        s.env_key = env_key.clone();
+        s.resolve_stored_key(&resolved_config, &None, false);
+        if s.api_key.is_none() {
+            s.api_key = env_key;
+        }
+
+        if warn_unknown {
+            for warning in crate::env_vars::shared_env_warnings(&shared_env) {
+                eprintln!("connect-engine: {warning}");
+            }
         }
 
         // 4) 스키마 검증 (Phase 4-3) — 원본 `SchemaValidator`(타입·범위·열거).
@@ -1007,7 +1410,7 @@ impl Settings {
         let schema = crate::schema::SettingsSchema::from_value(&s.raw);
         let report = crate::schema::validate(&schema);
         for e in &report.errors {
-            eprintln!("connect-engine: 설정 경고 — {e}");
+            eprintln!("connect-engine: {} — {}", crate::i18n::tr("설정 경고", "settings warning"), crate::schema::error_text(e));
         }
 
         // N-05: 훅·MCP 승인 되살리기 스위치(기본 꺼짐).
@@ -1056,8 +1459,16 @@ impl Settings {
                 "engine" => self.engine = v.parse().unwrap_or(self.engine),
                 "base-url" => self.base_url = v.to_string(),
                 "model" => self.model = v.to_string(),
-                "permission-mode" => self.permission_mode = v.parse().unwrap_or(self.permission_mode),
-                "mode" => self.mode = v.parse().unwrap_or(self.mode),
+                "permission-mode" => {
+                    if let Ok(mode) = v.parse() {
+                        (self.permission_mode, self.wrong_permission_mode) = (mode, None);
+                    }
+                }
+                "mode" => {
+                    if let Ok(mode) = v.parse() {
+                        (self.mode, self.wrong_mode) = (mode, None);
+                    }
+                }
                 "output-language" => self.output_language = v.parse().unwrap_or(self.output_language),
                 "language" => self.language = v.parse().unwrap_or(self.language),
                 "think" => self.think = v.to_string(),
@@ -1112,15 +1523,23 @@ impl Settings {
         self.raw["activeProfileId"] = serde_json::Value::String(id);
         // 앞서 고른 키는 다른 프로필의 것일 수 있다 — 이 프로필 기준으로 다시 찾는다.
         let previous = self.api_key.take();
+        self.stored_key = None;
         self.resolve_secret_api_key(&a.config, &a.cwd);
         if self.api_key.is_none() {
             let in_file = self.raw.get("apiKey").and_then(|v| v.as_str()).map(str::to_string);
-            let from_environment = std::env::var(API_KEY_ENV).ok();
+            let from_environment = crate::env_vars::env_value("API_KEY", &crate::env_vars::load_shared_env_file());
             self.api_key = in_file
                 .or(from_environment)
-                .filter(|k| !k.trim().is_empty() && previous.as_deref() == Some(k.trim()));
+                .filter(|k| !k.trim().is_empty() && previous.as_deref() == Some(k.trim()))
+                .or_else(|| self.env_key.clone());
         }
         Ok(())
+    }
+
+    /// 적어 둔 실행 모드나 권한 모드가 없는 값이라 지시를 실행하면 안 되는 까닭. 말없이 기본값으로 돌면 읽기 전용으로 쓰려던
+    /// 사람이 모르는 채 쓰기를 허용한다. 명령줄 값이 앞서므로 `apply_cli` 뒤에 묻는다.
+    pub fn mode_problem(&self) -> Option<&str> {
+        self.wrong_mode.as_deref().or(self.wrong_permission_mode.as_deref())
     }
 
     pub fn apply_cli(&mut self, a: &crate::args::CliArgs) {
@@ -1144,6 +1563,13 @@ impl Settings {
             if let Some(v) = parse_whole_number(v) {
                 self.top_k = Some(v);
             }
+        }
+        // 실행 전체에서 끈다 — 저장소에 쓰는 모든 길이 이 설정을 본다.
+        if a.context_store_disabled {
+            if !self.raw["contextStore"].is_object() {
+                self.raw["contextStore"] = serde_json::json!({});
+            }
+            self.raw["contextStore"]["enabled"] = false.into();
         }
         // help 가 광고하는 플래그 — 값이 오면 기존 소비처로 보낸다 (원본과 같은 자리).
         if let Some(v) = &a.max_iterations {
@@ -1191,9 +1617,12 @@ impl Settings {
                 self.raw["runtime"]["maxAutoContinues"] = serde_json::json!(n);
             }
         }
+        // 환경 변수는 설정 파일이 창 크기를 정하지 않았을 때만 쓴다(명령 옵션 > config.json > 환경 변수 > .env).
         let ctx_raw = a.context_tokens.clone().or_else(|| {
-            std::env::var("CONNECT_CODE_CONTEXT_TOKENS")
-                .ok()
+            if self.raw_u64("contextWindow.maxTokens", 0) > 0 {
+                return None;
+            }
+            crate::env_vars::env_value("CONTEXT_TOKENS", &crate::env_vars::load_shared_env_file())
                 .filter(|v| !v.trim().is_empty())
         });
         if let Some(v) = ctx_raw {
@@ -1208,8 +1637,92 @@ impl Settings {
                 self.raw["contextWindow"]["maxTokens"] = serde_json::json!(clamped);
             }
         }
+        // `--base-url` 로 서버를 바꿨으면 저장 키를 새 주소 기준으로 다시 고른다 — 다른 서버의 키를 보내지 않는다(49차 BUG-013).
+        let mut replaced = false;
+        if let Some(used) = self.stored_key.take() {
+            if server_origin(&used.server) == server_origin(&self.base_url) {
+                self.stored_key = Some(used);
+            } else {
+                self.api_key = None;
+                replaced = true;
+            }
+        }
+        // 주소 기록이 없는 예전 키는 지금 서버에 한 번 묶고, 어느 서버인지 알린다. 정해 둔 서버가 없으면 이번 **실행**의
+        // 서버가 지금 서버다. 점검 · 모델 목록은 설정이 무엇을 적었든 묶지 않는다 — 연결 검사는 다른 서버를 적은 임시
+        // 설정으로 부르므로, 묶으면 원래 서버가 키를 잃는다.
+        let flagged = base_url.as_deref().is_some_and(|u| !u.trim().is_empty());
+        let probing = matches!(a.command.as_str(), "doctor" | "models");
+        if let Some(active) = self.server_to_bind(flagged).filter(|_| !probing && (self.file_server.is_some() || a.command == "run")) {
+            for bound in self.bind_legacy_keys(&active, &a.config, &a.cwd, a.cwd.is_none()) {
+                eprintln!("connect-engine: {}", shared_key_bound_notice(&bound));
+            }
+        }
+        // 뒤에 다른 주소(하위 에이전트 등)로 키를 고를 때도 이번 서버를 지금 서버로 본다.
+        let nothing_named = self.file_server.is_none();
+        if nothing_named {
+            self.file_server = Some(self.base_url.clone());
+        }
         // `--cwd` 또는 `--config` 인자로 시크릿 저장소 위치가 구체화되었을 수 있으므로 다시 확인한다.
-        self.resolve_secret_api_key(&a.config, &a.cwd);
+        let withheld = self.resolve_stored_key(&a.config, &a.cwd, a.cwd.is_none());
+        if probing && flagged && nothing_named && self.stored_key.as_ref().is_some_and(|k| !k.recorded) {
+            eprintln!("connect-engine: {}", unrecorded_key_notice(&server_origin(&self.base_url)));
+        }
+        if self.api_key.is_none() && replaced {
+            self.api_key = self.env_key.clone();
+        }
+        // 시작할 때 말하는 것은 지금 프로필의 키가 설정의 서버에 안 맞을 때뿐이다. 그 밖에는 서버가 401/403 으로 답할 때 말한다.
+        if withheld && self.api_key.is_none() && base_url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+            eprintln!("connect-engine: {}", withheld_key_notice());
+        }
+    }
+
+    /// 저장소를 찾는 폴더들 — 찾는 순서.
+    fn key_dirs(
+        &self,
+        config_file: &Option<std::path::PathBuf>,
+        cwd: &Option<std::path::PathBuf>,
+        include_process_cwd: bool,
+    ) -> Vec<std::path::PathBuf> {
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        dirs.extend(cwd.clone());
+        dirs.extend(self.raw.get("workspace").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(std::path::PathBuf::from));
+        dirs.extend(config_file.as_ref().and_then(|c| c.parent()).filter(|p| !p.as_os_str().is_empty()).map(std::path::Path::to_path_buf));
+        // B-01: `--cwd` 로 작업 폴더를 정했으면 프로세스의 현재 폴더는 그 실행과 무관하다 — 저장소를 읽으면
+        // 그 폴더의 예전 `.connect-code/` 가 사용자 폴더로 복사되고 남의 폴더 키가 쓰일 수 있다.
+        if include_process_cwd {
+            dirs.extend(std::env::current_dir().ok());
+        }
+        dirs
+    }
+
+    /// 주소 기록이 없는 저장 키를 묶을 서버 — 설정 파일이 적은 서버, 없으면 이번 실행의 서버. 플래그 · 환경 변수로도
+    /// 적지 않은 기본 주소(`named_by_flag` 가 아니고 기본값)에는 묶지 않는다.
+    pub fn server_to_bind(&self, named_by_flag: bool) -> Option<String> {
+        let of_this_run = || {
+            (named_by_flag || server_origin(&self.base_url) != server_origin(&Settings::default().base_url))
+                .then(|| self.base_url.clone())
+        };
+        self.file_server.clone().or_else(of_this_run).filter(|u| !u.trim().is_empty() && !u.starts_with("stub://"))
+    }
+
+    /// 주소 기록이 없는 저장 키를 `active` 서버에 묶어 저장한다. 새로 묶은 공용 키의 서버를 돌려준다.
+    fn bind_legacy_keys(
+        &self,
+        active: &str,
+        config_file: &Option<std::path::PathBuf>,
+        cwd: &Option<std::path::PathBuf>,
+        include_process_cwd: bool,
+    ) -> Vec<String> {
+        let dirs = self.key_dirs(config_file, cwd, include_process_cwd);
+        let mut places: Vec<KeyPlace> = dirs.into_iter().map(KeyPlace::Folder).collect();
+        if shared_store_readable() {
+            places.push(KeyPlace::Shared);
+        }
+        let (bound, failures) = bind_keys_at(&places, &self.file_raw, active);
+        for failure in failures {
+            eprintln!("connect-engine: {}: {failure}", crate::i18n::tr("저장해 둔 API 키의 서버를 기록하지 못했습니다", "could not record the server of the saved API key"));
+        }
+        bound
     }
 
     /// `name` 이 지금 쓰는(활성) 서버 프로필을 가리키는가 — `load` 와 같은 규칙(id·이름·라벨, 없으면 첫 항목).
@@ -1241,14 +1754,14 @@ impl Settings {
             .flatten()
             .map(|d| SecretStore::load(d))
             .collect();
-        // 시험은 데이터 루트가 격리돼 있을 때만 공용 저장소를 본다(`resolve_secret_api_key_with` 와 같은 조건).
-        if !cfg!(test)
-            || std::env::var(crate::session::DATA_DIR_VAR).ok().is_some_and(|v| !v.trim().is_empty())
-        {
+        if shared_store_readable() {
             stores.push(SecretStore::load_shared());
         }
-        let key = profile_api_key_name(name);
-        stores.iter().find_map(|s| s.get(&key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
+        let url = profile_entry(&self.raw, name)
+            .and_then(|p| p["baseUrl"].as_str())
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or(self.base_url.as_str());
+        pick_stored_key(&stores, &self.raw, Some(name), url, url, false)
     }
 
     /// 설정 파일에 평문 `apiKey` 가 없을 때 `.connect-code/secrets.json`(`SecretStore`)에서 API 키를 찾는다.
@@ -1262,15 +1775,17 @@ impl Settings {
         config_file: &Option<std::path::PathBuf>,
         cwd: &Option<std::path::PathBuf>,
     ) {
-        self.resolve_secret_api_key_with(config_file, cwd, cwd.is_none());
+        self.resolve_stored_key(config_file, cwd, cwd.is_none());
     }
 
-    fn resolve_secret_api_key_with(
+    /// 다른 서버용으로 **기록된** 지금 프로필의 키가 있어 고르지 않았으면 `true` — 다른 프로필의 키만 있는 것은
+    /// 알릴 일이 아니다.
+    fn resolve_stored_key(
         &mut self,
         config_file: &Option<std::path::PathBuf>,
         cwd: &Option<std::path::PathBuf>,
         include_process_cwd: bool,
-    ) {
+    ) -> bool {
         if let Some(parent) = config_file.as_ref().and_then(|c| c.parent()).filter(|p| !p.as_os_str().is_empty()) {
             self.secret_config_dir = Some(parent.to_path_buf());
         }
@@ -1281,78 +1796,347 @@ impl Settings {
             .filter(|k| !k.is_empty())
             .is_some()
         {
-            return;
+            return false;
         }
-        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-        if let Some(c) = cwd {
-            candidates.push(c.clone());
-        }
-        if let Some(ws) = self
-            .raw
-            .get("workspace")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            candidates.push(std::path::PathBuf::from(ws));
-        }
-        if let Some(cfg) = config_file {
-            if let Some(parent) = cfg.parent() {
-                if !parent.as_os_str().is_empty() {
-                    candidates.push(parent.to_path_buf());
-                }
-            }
-        }
-        // B-01: `--cwd` 로 작업 폴더를 정했으면 프로세스의 현재 폴더는 그 실행과 무관하다 — 저장소를 읽으면
-        // 그 폴더의 예전 `.connect-code/` 가 사용자 폴더로 복사되고 남의 폴더 키가 쓰일 수 있다.
-        if include_process_cwd {
-            if let Ok(cur) = std::env::current_dir() {
-                candidates.push(cur);
-            }
-        }
-        let active_profile: Option<String> = self
-            .raw
-            .get("activeProfile")
-            .or_else(|| self.raw.get("activeProfileId"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let mut stores: Vec<SecretStore> = candidates.iter().map(|d| SecretStore::load(d)).collect();
-        if !cfg!(test)
-            || std::env::var(crate::session::DATA_DIR_VAR)
-                .ok()
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false)
-        {
+        let active_profile = active_profile_name(&self.raw);
+        let mut stores: Vec<SecretStore> =
+            self.key_dirs(config_file, cwd, include_process_cwd).iter().map(|d| SecretStore::load(d)).collect();
+        if shared_store_readable() {
             stores.push(SecretStore::load_shared());
         }
-        // 1차: 활성 프로필 전용 키(`apiKey:<profile>`)를 우선 탐색한다.
-        if let Some(ref prof) = active_profile {
-            let scoped_key = profile_api_key_name(prof);
-            for store in &stores {
-                if let Some(k) = store
-                    .get(&scoped_key)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                {
-                    self.api_key = Some(k);
-                    return;
-                }
+        let file_server = self.file_server.clone().unwrap_or_else(|| self.base_url.clone());
+        match pick_stored_key(&stores, &self.raw, active_profile.as_deref(), &self.base_url, &file_server, true) {
+            Some(key) => {
+                let mut names: Vec<String> = profile_key_names(&self.raw, active_profile.as_deref()).into_iter().map(profile_api_key_name).collect();
+                names.push(SECRET_API_KEY.to_string());
+                let recorded = stores.iter().any(|s| {
+                    names.iter().any(|n| s.trimmed(n).as_deref() == Some(key.as_str()) && !s.key_origins(n).is_empty())
+                });
+                self.api_key = Some(key);
+                self.stored_key = Some(StoredKeyUse { server: self.base_url.clone(), recorded });
+                self.key_withheld = false;
+                false
             }
-        }
-        // 2차: 기존 공용 키(`apiKey`)로 하위 호환 폴백한다.
-        for store in &stores {
-            if let Some(k) = store
-                .api_key()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-            {
-                self.api_key = Some(k);
-                return;
+            None => {
+                // 서버를 적어 둔 적이 없는 키를 두고 "다른 서버용" 이라고 말하지 않는다.
+                let recorded = |s: &SecretStore, secret: &str| s.get(secret).is_some() && !s.key_origins(secret).is_empty();
+                let own = profile_key_names(&self.raw, active_profile.as_deref());
+                let own_held = stores.iter().any(|s| own.iter().any(|n| recorded(s, &profile_api_key_name(n))));
+                self.key_withheld = own_held || stores.iter().any(|s| recorded(s, SECRET_API_KEY));
+                own_held
             }
         }
     }
+}
+
+/// 시험은 데이터 루트가 격리돼 있을 때만 공용 저장소를 본다.
+fn shared_store_readable() -> bool {
+    !cfg!(test) || std::env::var(crate::session::DATA_DIR_VAR).ok().is_some_and(|v| !v.trim().is_empty())
+}
+
+/// 서버를 적어 두지 않은 저장 키를 명령에 적은 주소의 점검에 쓴다는 안내.
+fn unrecorded_key_notice(server: &str) -> String {
+    crate::i18n::tr(
+        &format!("저장해 둔 API 키에 서버 기록이 없어 이 점검에서 {server} 로 보냅니다. 서버를 정해 두려면 `set-api-key --base-url <주소>` 로 다시 저장해 주세요."),
+        &format!("The saved API key has no recorded server, so this check sends it to {server}. To choose its server, save it again with `set-api-key --base-url <address>`."),
+    )
+}
+
+/// 저장 키를 이 서버에 보내지 않았다는 안내.
+pub fn withheld_key_notice() -> String {
+    crate::i18n::tr(
+        "저장해 둔 API 키는 다른 서버용이라 이 서버에는 보내지 않습니다. 이 서버에 키가 필요하면 다시 저장해 주세요.",
+        "The saved API key belongs to another server, so it is not sent to this one. If this server needs a key, save it again.",
+    )
+}
+
+/// 주소 기록이 없던 예전 공용 키를 `server` 에 묶었다는 안내.
+pub fn shared_key_bound_notice(server: &str) -> String {
+    crate::i18n::tr(
+        &format!("예전에 저장한 API 키를 지금 서버({server})용으로 기록했습니다. 다른 서버에는 보내지 않으니, 다른 서버에도 필요하면 그 서버를 고른 뒤 다시 저장해 주세요."),
+        &format!("The API key saved earlier is now recorded for the current server ({server}). It is not sent to any other server; to use it elsewhere, switch to that server and save the key again."),
+    )
+}
+
+/// 주소의 서버 부분(스킴·호스트·포트). `localhost` 는 `127.0.0.1` 로 본다. 주소로 읽히지 않으면 적힌 그대로.
+pub fn server_origin(url: &str) -> String {
+    let raw = url.trim();
+    let parsed = reqwest::Url::parse(raw).ok().and_then(|u| {
+        let host = u.host_str()?.to_ascii_lowercase();
+        let host = if host == "localhost" { "127.0.0.1".to_string() } else { host };
+        let port = u.port_or_known_default().map(|p| format!(":{p}")).unwrap_or_default();
+        Some(format!("{}://{host}{port}", u.scheme()))
+    });
+    parsed.unwrap_or_else(|| raw.to_ascii_lowercase())
+}
+
+/// 서버 주소로 쓸 수 없는 이유. 쓸 수 있으면 `None` (시험용 `stub://` 는 그대로 받는다).
+pub fn server_url_problem(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.starts_with("stub://") {
+        return None;
+    }
+    let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) else {
+        return Some(crate::i18n::tr("http:// 또는 https:// 로 시작해야 합니다", "it must start with http:// or https://"));
+    };
+    if url.chars().any(char::is_whitespace) {
+        return Some(crate::i18n::tr("주소에 빈칸이 있습니다", "the address contains a space"));
+    }
+    if rest.is_empty() || rest.starts_with(['/', ':', '?', '#']) {
+        return Some(crate::i18n::tr("서버 이름(호스트)이 없습니다", "the host name is missing"));
+    }
+    match reqwest::Url::parse(url) {
+        Ok(parsed) if parsed.host_str().is_some_and(|h| !h.is_empty()) => None,
+        _ => Some(crate::i18n::tr(
+            "주소 형식이 아닙니다 — 서버 이름과 포트 번호(1~65535)를 확인해 주세요",
+            "it is not a valid address: check the host name and the port number (1-65535)",
+        )),
+    }
+}
+
+/// 설정에 적힌 프로필 항목 — id·이름·라벨 가운데 하나가 `name` 인 것.
+fn profile_entry<'a>(raw: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    raw.get("profiles")?
+        .as_array()?
+        .iter()
+        .find(|p| ["id", "name", "label"].iter().any(|k| p[*k].as_str() == Some(name)))
+}
+
+/// 지금 쓰는 프로필 이름 — `load` 와 같은 규칙: `activeProfileId`/`activeProfile`, 없거나 목록에 없으면 첫 항목.
+pub fn active_profile_name(raw: &serde_json::Value) -> Option<String> {
+    let chosen = ["activeProfileId", "activeProfile"]
+        .iter()
+        .find_map(|k| raw.get(*k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()));
+    let list = raw.get("profiles").and_then(|v| v.as_array()).filter(|l| !l.is_empty());
+    match (chosen, list) {
+        (Some(name), Some(_)) if profile_entry(raw, name).is_some() => Some(name.to_string()),
+        (_, Some(list)) => ["id", "name", "label"]
+            .iter()
+            .find_map(|k| list[0][*k].as_str().filter(|s| !s.is_empty()))
+            .map(str::to_string),
+        (name, None) => name.map(str::to_string),
+    }
+}
+
+/// 프로필의 전용 키가 적혀 있을 수 있는 이름 — 고른 이름과 그 항목의 id·이름·라벨.
+fn profile_key_names<'a>(raw: &'a serde_json::Value, profile: Option<&'a str>) -> Vec<&'a str> {
+    let profile = profile.map(str::trim).filter(|p| !p.is_empty());
+    let mut names: Vec<&str> = profile.into_iter().collect();
+    if let Some(e) = profile.and_then(|p| profile_entry(raw, p)) {
+        names.extend(["id", "name", "label"].iter().filter_map(|k| e[*k].as_str()).filter(|n| !n.is_empty()));
+    }
+    names
+}
+
+/// 저장해 둔 키 가운데 `base_url` 서버로 보낼 것 — 실행·연결 검사·프로필 창이 같은 규칙을 쓴다(49차 BUG-013).
+/// `profile` 의 전용 키가 먼저이고, 없으면 공용 키(`shared_too`). 키는 그것을 넣은 서버(`apiKeyOrigin`)로만 보낸다.
+/// `configured_url` 은 설정이 가리키는 서버(플래그로 바꾸기 전) — 주소 기록이 없는 예전 전용 키를 보낼 수 있는 곳이다.
+pub fn pick_stored_key(
+    stores: &[SecretStore],
+    raw: &serde_json::Value,
+    profile: Option<&str>,
+    base_url: &str,
+    configured_url: &str,
+    shared_too: bool,
+) -> Option<String> {
+    let want = server_origin(base_url);
+    let profile = profile.map(str::trim).filter(|p| !p.is_empty());
+    let entry = profile.and_then(|p| profile_entry(raw, p));
+    let names = profile_key_names(raw, profile);
+    let entry_url = |p: &serde_json::Value| p["baseUrl"].as_str().filter(|u| !u.trim().is_empty()).map(server_origin);
+    let unrecorded_ok = want == server_origin(configured_url) || entry.and_then(entry_url).is_some_and(|u| u == want);
+    // 지운 키는 다른 작업 폴더의 옛 저장소에 남아 있어도 되살아나지 않는다.
+    let removed = |key: &str| stores.iter().any(|s| s.is_removed(key));
+    for name in &names {
+        let secret = profile_api_key_name(name);
+        for store in stores {
+            let Some(key) = store.trimmed(&secret).filter(|k| !removed(k)) else { continue };
+            let bound = store.key_origins(&secret);
+            if if bound.is_empty() { unrecorded_ok } else { bound.contains(&want) } {
+                return Some(key);
+            }
+        }
+    }
+    if !shared_too {
+        return None;
+    }
+    let has_profiles = raw.get("profiles").and_then(|v| v.as_array()).is_some_and(|l| !l.is_empty());
+    // 예전 버전은 프로필 키를 공용 자리에도 적었다 — 다른 서버 프로필의 키와 같은 공용 키는 보내지 않는다.
+    let copied_from_another_server = |key: &str| {
+        let (mut here, mut elsewhere) = (false, false);
+        for store in stores {
+            for (name, _) in store.profile_keys().into_iter().filter(|(_, v)| v == key) {
+                let bound = store.key_origins(&profile_api_key_name(&name));
+                let at_want = if bound.is_empty() {
+                    profile_entry(raw, &name).and_then(entry_url).is_some_and(|u| u == want)
+                } else {
+                    bound.contains(&want)
+                };
+                if at_want { here = true } else { elsewhere = true }
+            }
+        }
+        elsewhere && !here
+    };
+    for store in stores {
+        let Some(key) = store.trimmed(SECRET_API_KEY).filter(|k| !removed(k)) else { continue };
+        let bound = store.key_origins(SECRET_API_KEY);
+        if !bound.is_empty() {
+            if bound.contains(&want) {
+                return Some(key);
+            }
+            continue;
+        }
+        // 주소 기록이 없는 공용 키는 설정이 가리키는 서버로만 간다 — 다른 프로필이나 `--base-url` 로는 보내지 않는다.
+        if want != server_origin(configured_url) || (has_profiles && copied_from_another_server(&key)) {
+            continue;
+        }
+        return Some(key);
+    }
+    None
+}
+
+/// 주소나 프로필 목록을 바꾸기 **전에** 부른다: 주소 기록이 없는 저장 키(예전 버전이 저장한 것)를 지금 그 키를 쓰는
+/// 서버에 묶는다. `active_url` 은 지금 쓰는 서버 — 주인 없는 공용 키는 그곳에 한 번만 묶인다.
+/// `(저장소마다 바뀌었는가, 새로 묶은 공용 키의 서버)` 를 돌려준다.
+pub fn bind_stored_keys(stores: &mut [SecretStore], raw: &serde_json::Value, active_url: &str) -> (Vec<bool>, Vec<String>) {
+    let active = active_profile_name(raw);
+    let active_entry = active.as_deref().and_then(|a| profile_entry(raw, a));
+    let url_of = |name: &str| -> Option<String> {
+        let entry = profile_entry(raw, name);
+        if active.as_deref() == Some(name) || (entry.is_some() && entry == active_entry) {
+            return Some(active_url.to_string());
+        }
+        entry.and_then(|p| p["baseUrl"].as_str()).filter(|u| !u.trim().is_empty()).map(str::to_string)
+    };
+    // 공용 키를 묶을 서버는 전용 키를 묶기 전에 모두 정한다.
+    let keys: Vec<(String, String)> = stores.iter().flat_map(|s| s.profile_keys()).collect();
+    // 다른 저장소의 같은 값에 적힌 서버가 있으면 그것을 따른다 — 한 키를 두 번 정하지 않는다.
+    let recorded: Vec<(String, String)> = stores
+        .iter()
+        .flat_map(|s| s.trimmed(SECRET_API_KEY).into_iter().flat_map(|k| s.key_origins(SECRET_API_KEY).into_iter().map(move |o| (k.clone(), o))))
+        .collect();
+    let has_profiles = raw.get("profiles").and_then(|v| v.as_array()).is_some_and(|l| !l.is_empty());
+    let removed: Vec<String> = stores.iter().flat_map(|s| s.removed_hashes()).collect();
+    let mut changed = vec![false; stores.len()];
+    let mut newly_bound: Vec<String> = Vec::new();
+    for (i, store) in stores.iter_mut().enumerate() {
+        let unrecorded = store
+            .trimmed(SECRET_API_KEY)
+            .filter(|k| store.key_origins(SECRET_API_KEY).is_empty() && !removed.contains(&key_hash(k)));
+        if let Some(shared) = unrecorded {
+            let mut urls: Vec<String> = recorded.iter().filter(|(k, _)| *k == shared).map(|(_, o)| o.clone()).collect();
+            let copy_of: Vec<&str> = keys.iter().filter(|(_, v)| *v == shared).map(|(n, _)| n.as_str()).collect();
+            urls.extend(copy_of.iter().filter_map(|n| url_of(n)));
+            // 목록에 없는 프로필 키의 사본이면 어디에도 묶지 않는다(그 프로필은 지운 것이다).
+            if urls.is_empty() && (copy_of.is_empty() || !has_profiles) {
+                urls.push(active_url.to_string());
+                let server = server_origin(active_url);
+                if !newly_bound.contains(&server) {
+                    newly_bound.push(server);
+                }
+            }
+            for url in urls {
+                store.bind_key(SECRET_API_KEY, &url);
+                changed[i] = true;
+            }
+        }
+        for (name, _) in store.profile_keys() {
+            let secret = profile_api_key_name(&name);
+            if store.key_origins(&secret).is_empty() {
+                if let Some(url) = url_of(&name) {
+                    store.bind_key(&secret, &url);
+                    changed[i] = true;
+                }
+            }
+        }
+    }
+    (changed, newly_bound)
+}
+
+/// 키 저장소의 자리. **읽고 고쳐 쓰는 일은 `update` 한 곳을 거친다** — 잠금을 걸 자리가 하나여야 한다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyPlace {
+    Shared,
+    Folder(std::path::PathBuf),
+    File(std::path::PathBuf),
+}
+
+impl KeyPlace {
+    pub fn load(&self) -> SecretStore {
+        match self {
+            KeyPlace::Shared => SecretStore::load_shared(),
+            KeyPlace::Folder(dir) => SecretStore::load(dir),
+            KeyPlace::File(file) => SecretStore::load_at_file(file),
+        }
+    }
+
+    /// 지금 내용을 읽어 `change` 를 적용하고, `change` 가 `true` 일 때만 다시 쓴다([`SecretStore::update_at_file`]).
+    pub fn update(&self, change: impl FnOnce(&mut SecretStore) -> bool) -> std::io::Result<()> {
+        let file = match self {
+            KeyPlace::Shared => crate::session::shared_secrets_path(),
+            KeyPlace::Folder(dir) => SecretStore::file_for(dir),
+            KeyPlace::File(file) => file.clone(),
+        };
+        // 파일이 아직 없으면 예전 위치에서 읽은 키를 이어받는다.
+        SecretStore::update_or_start_from(&file, || self.load(), change)
+    }
+}
+
+impl std::fmt::Display for KeyPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeyPlace::Shared => f.write_str("shared"),
+            KeyPlace::Folder(path) | KeyPlace::File(path) => write!(f, "{}", path.display()),
+        }
+    }
+}
+
+/// `bind_stored_keys` 를 저장소 자리들에 적용한다. 새로 묶은 공용 키의 서버와, 쓰지 못한 곳의 사유를 돌려준다.
+pub fn bind_keys_at(places: &[KeyPlace], raw: &serde_json::Value, active_url: &str) -> (Vec<String>, Vec<String>) {
+    let before: Vec<SecretStore> = places.iter().map(KeyPlace::load).collect();
+    let mut after = before.clone();
+    let (changed, bound) = bind_stored_keys(&mut after, raw, active_url);
+    let mut failures = Vec::new();
+    for (i, place) in places.iter().enumerate().filter(|(i, _)| changed[*i]) {
+        let saved = place.update(|store| {
+            let secrets = std::iter::once(SECRET_API_KEY.to_string())
+                .chain(after[i].profile_keys().into_iter().map(|(name, _)| profile_api_key_name(&name)));
+            let mut wrote = false;
+            for secret in secrets {
+                // 그 사이 다른 창이 바꾼 키나 서버 기록은 건드리지 않는다.
+                if store.get(&secret) != before[i].get(&secret) || store.key_origins(&secret) != before[i].key_origins(&secret) {
+                    continue;
+                }
+                for server in after[i].key_origins(&secret) {
+                    if !before[i].key_origins(&secret).contains(&server) {
+                        store.bind_key(&secret, &server);
+                        wrote = true;
+                    }
+                }
+            }
+            wrote
+        });
+        if let Err(e) = saved {
+            failures.push(format!("{place}: {e}"));
+        }
+    }
+    (bound, failures)
+}
+
+/// 지운 키를 적어 두는 이름 — 값이 아니라 지문만 둔다.
+const REMOVED_KEYS: &str = "removedKeys";
+
+fn key_hash(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(value.trim().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 저장 키를 어느 서버에 넣었는지 적는 이름 — 공용 키는 `apiKeyOrigin`, 프로필 키는 `apiKeyOrigin:<이름>`.
+fn key_origin_name(secret: &str) -> Option<String> {
+    if secret == SECRET_API_KEY {
+        return Some("apiKeyOrigin".to_string());
+    }
+    secret.strip_prefix("apiKey:").map(|p| format!("apiKeyOrigin:{p}"))
 }
 
 
@@ -1383,6 +2167,8 @@ pub fn profile_api_key_name(profile: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct SecretStore {
     secrets: std::collections::BTreeMap<String, String>,
+    /// 파일이 있는데 읽지 못했다 — 이 상태로 저장하면 저장해 둔 키가 모두 사라지므로 저장을 거절한다.
+    unreadable: bool,
 }
 
 impl SecretStore {
@@ -1394,12 +2180,22 @@ impl SecretStore {
     /// API 키를 덮어써 영구 삭제했다. 있는데 못 읽는 경우는 백업을 남기고 빈 맵으로
     /// "새로 만드는" 것과 구분되게 알린다(세션 스토어의 `read_store`와 같은 규칙).
     pub fn load_at_file(path: &std::path::Path) -> Self {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return SecretStore { secrets: Default::default() };
+        let raw = match crate::storage::read_state_file(path) {
+            Ok(Some(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+            Ok(None) => return SecretStore { secrets: Default::default(), unreadable: false },
+            Err(e) => {
+                crate::storage::report_unreadable_state(path, &e);
+                return SecretStore { secrets: Default::default(), unreadable: true };
+            }
         };
+        if crate::storage::is_blank_state(raw.as_bytes()) {
+            // 지우지 않고 빈 목록으로 둔다 — 파일이 없으면 작업 폴더의 옛 키를 다시 읽는다.
+            crate::storage::report_blank_state_file(path, Some(b"{}"));
+            return SecretStore { secrets: Default::default(), unreadable: false };
+        }
         let trimmed = raw.trim_start_matches('\u{feff}');
         if let Ok(secrets) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(trimmed) {
-            return SecretStore { secrets };
+            return SecretStore { secrets, unreadable: false };
         }
         // 파일은 있는데 파싱이 안 된다 — 빈 맵으로 조용히 "새로 만들지" 않고 백업을 남긴다.
         if !raw.trim().is_empty() {
@@ -1428,11 +2224,17 @@ impl SecretStore {
                 bak.display()
             );
         }
-        SecretStore { secrets: Default::default() }
+        SecretStore { secrets: Default::default(), unreadable: false }
     }
 
     /// 임의 파일 경로에 시크릿 저장소를 저장한다.
     pub fn save_at_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if self.unreadable {
+            return Err(std::io::Error::other(crate::i18n::tr(
+                "API 키 파일을 읽지 못한 상태라 저장하지 않았습니다(저장해 둔 키가 지워질 수 있습니다). 그 파일을 잡고 있는 프로그램을 닫고 다시 저장하세요.",
+                "The API key file could not be read, so nothing was saved (the stored keys could be lost). Close the program holding the file and save again.",
+            )));
+        }
         let raw = serde_json::to_string_pretty(&self.secrets)?;
         crate::storage::atomic_write_secret(path, raw.as_bytes())
     }
@@ -1458,6 +2260,66 @@ impl SecretStore {
         self.save_at_file(&target)
     }
 
+    /// 공용 시크릿 파일을 [`Self::update_at_file`] 로 고친다 — 경로를 몰라도 되고 실패 사유를 글로 돌려준다.
+    pub fn update_shared(change: impl FnOnce(&mut SecretStore) -> bool) -> Result<(), String> {
+        Self::update_at_file(&crate::session::shared_secrets_path(), change).map_err(|e| e.to_string())
+    }
+
+    /// 시크릿 파일을 고친다 — 다른 프로세스와 겹치지 않게 잠그고, 읽고, `change` 가 `true` 를 돌려주면 저장한다.
+    /// 파일이 있는데 읽거나 해석할 수 없으면 오류다. 빈 저장소 위에 저장하면 다른 키가 모두 사라진다(49차 BUG-047).
+    pub fn update_at_file(path: &std::path::Path, change: impl FnOnce(&mut SecretStore) -> bool) -> std::io::Result<()> {
+        // 공용 파일이 아직 없으면 예전 위치의 키를 이어받는다.
+        let first = || if path == crate::session::shared_secrets_path() { Self::load_shared() } else { Self::new() };
+        Self::update_or_start_from(path, first, change)
+    }
+
+    fn update_or_start_from(
+        path: &std::path::Path,
+        first: impl FnOnce() -> SecretStore,
+        change: impl FnOnce(&mut SecretStore) -> bool,
+    ) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        if crate::session::is_cargo_test_process() && !crate::session::is_under_temp_dir(path) {
+            return Err(Error::new(ErrorKind::PermissionDenied, "refusing to write real secrets.json during tests"));
+        }
+        let lock = crate::session::SessionFileLock::acquire_blocking(path);
+        if !lock.held() {
+            // 쓸 것이 없으면 잠그지 못한 것(쓸 수 없는 폴더 등)은 문제가 아니다.
+            if !change(&mut if path.exists() { Self::load_at_file(path) } else { first() }) {
+                return Ok(());
+            }
+            return Err(Error::other(crate::i18n::tr(
+                "다른 프로그램이 secrets.json 을 쓰고 있어 저장하지 않았습니다. 잠시 뒤 다시 시도하세요",
+                "another program is writing secrets.json, so nothing was saved; try again in a moment",
+            )));
+        }
+        let unreadable = |e: std::io::Error| {
+            Error::new(e.kind(), crate::i18n::tr(
+                &format!("{} 을 읽을 수 없어 저장하지 않았습니다. 파일을 확인한 뒤 다시 시도하세요: {e}", path.display()),
+                &format!("cannot read {}, so nothing was saved; check the file and try again: {e}", path.display()),
+            ))
+        };
+        let mut store = match crate::storage::read_state_file(path).map_err(unreadable)? {
+            Some(bytes) if crate::storage::is_blank_state(&bytes) => Self::new(),
+            Some(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+                    Ok(secrets) => SecretStore { secrets, unreadable: false },
+                    Err(e) => {
+                        // 손상된 파일은 백업만 남기고 그대로 둔다.
+                        let _ = Self::load_at_file(path);
+                        return Err(unreadable(Error::new(ErrorKind::InvalidData, e.to_string())));
+                    }
+                }
+            }
+            None => first(),
+        };
+        if change(&mut store) {
+            store.save_at_file(path)?;
+        }
+        Ok(())
+    }
+
     /// 이 폴더의 시크릿 파일 경로 — plan/12: **항상 사용자 폴더 안**이다. 설정 폴더가 데이터 루트면 공용
     /// `<데이터 루트>/secrets.json`(`load_shared` 와 같은 파일), 그 밖의 폴더(작업 폴더 등)면
     /// `storage::root(폴더)/secrets.json`. 작업 폴더 안에는 만들지 않는다 — git 에 올라갈 수 있다.
@@ -1467,7 +2329,7 @@ impl SecretStore {
 
     /// 읽기 전용 경로 — `file_for` 와 같은 곳을 가리키되 예전 `.connect-code/` 를 사용자 폴더로 복사하지 않는다.
     /// 후보 폴더를 훑어 키를 찾는 읽기(B-01)가 남의 폴더에 부작용을 내지 않게 한다.
-    fn file_for_read(dir: &std::path::Path) -> std::path::PathBuf {
+    pub(crate) fn file_for_read(dir: &std::path::Path) -> std::path::PathBuf {
         Self::locate(dir, false)
     }
 
@@ -1500,7 +2362,7 @@ impl SecretStore {
     }
 
     pub fn new() -> Self {
-        SecretStore { secrets: std::collections::BTreeMap::new() }
+        SecretStore { secrets: std::collections::BTreeMap::new(), unreadable: false }
     }
 
     /// 저장된 값을 디코딩해 반환 (`dpapi:` 또는 레거시 base64 지원).
@@ -1546,14 +2408,92 @@ impl SecretStore {
         self.set(&key, value);
     }
 
-    /// 키 삭제.
+    /// 키 삭제. API 키면 어느 서버용인지의 기록도 함께 지운다.
     pub fn remove(&mut self, key: &str) -> bool {
+        if let Some(origin) = key_origin_name(key) {
+            self.secrets.remove(&origin);
+        }
         self.secrets.remove(key).is_some()
     }
 
-    /// `key` 에 값을 인코딩(Windows 에서는 DPAPI 암호화)해 기록한다.
+    /// `key` 에 값을 인코딩(Windows 에서는 DPAPI 암호화)해 기록한다. API 키를 새로 적으면 예전 서버 기록은 버린다.
     pub fn set(&mut self, key: &str, value: &str) {
+        if let Some(origin) = key_origin_name(key) {
+            self.secrets.remove(&origin);
+            // 다시 넣은 키는 더 이상 지운 것이 아니다.
+            self.forget_removed(value);
+        }
         self.secrets.insert(key.to_string(), encode_secret_value(value));
+    }
+
+    fn removed_hashes(&self) -> Vec<String> {
+        self.get(REMOVED_KEYS).map(|v| v.split_whitespace().map(str::to_string).collect()).unwrap_or_default()
+    }
+
+    /// 사용자가 지운 키인가.
+    pub fn is_removed(&self, value: &str) -> bool {
+        self.removed_hashes().contains(&key_hash(value))
+    }
+
+    /// 지운 키를 적어 둔다 — 다른 작업 폴더의 옛 저장소에 남은 사본이 되살아나지 않게 한다.
+    pub fn mark_removed(&mut self, value: &str) -> bool {
+        let mut hashes = self.removed_hashes();
+        let hash = key_hash(value);
+        if hashes.contains(&hash) {
+            return false;
+        }
+        hashes.push(hash);
+        self.secrets.insert(REMOVED_KEYS.to_string(), encode_secret_value(&hashes.join(" ")));
+        true
+    }
+
+    /// 다시 넣은 키를 지운 목록에서 뺀다.
+    pub fn forget_removed(&mut self, value: &str) -> bool {
+        let mut hashes = self.removed_hashes();
+        let before = hashes.len();
+        let hash = key_hash(value);
+        hashes.retain(|h| *h != hash);
+        if hashes.len() == before {
+            return false;
+        }
+        if hashes.is_empty() {
+            self.secrets.remove(REMOVED_KEYS);
+        } else {
+            self.secrets.insert(REMOVED_KEYS.to_string(), encode_secret_value(&hashes.join(" ")));
+        }
+        true
+    }
+
+    /// 빈칸을 뗀 값 — 비어 있으면 없는 것으로 본다.
+    fn trimmed(&self, key: &str) -> Option<String> {
+        self.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    }
+
+    /// 프로필 전용 키 목록 `(프로필 이름, 키)`.
+    pub fn profile_keys(&self) -> Vec<(String, String)> {
+        self.secrets
+            .keys()
+            .filter_map(|k| Some((k.strip_prefix("apiKey:")?.to_string(), self.trimmed(k)?)))
+            .collect()
+    }
+
+    /// API 키 `secret` 을 보낼 수 있는 서버들. 비어 있으면 기록이 없는 것.
+    pub fn key_origins(&self, secret: &str) -> Vec<String> {
+        key_origin_name(secret)
+            .and_then(|name| self.get(&name))
+            .map(|v| v.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// API 키 `secret` 을 `url` 서버용으로 기록한다(이미 있는 서버는 남긴다).
+    pub fn bind_key(&mut self, secret: &str, url: &str) {
+        let Some(name) = key_origin_name(secret) else { return };
+        let mut origins = self.key_origins(secret);
+        let origin = server_origin(url);
+        if !origin.is_empty() && !origins.contains(&origin) {
+            origins.push(origin);
+            self.set(&name, &origins.join(" "));
+        }
     }
 
     /// 저장소 내 레거시 base64 항목이 있으면 현재 보호 방식(DPAPI 등)으로 업그레이드한다.
@@ -1582,9 +2522,7 @@ impl SecretStore {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let raw = serde_json::to_string_pretty(&self.secrets)?;
-        // M-6: 비밀 파일은 임시 파일 + 이름 바꾸기로 쓰고 Unix 에서는 0600 으로 만든다(다른 시크릿 저장과 같은 규칙).
-        crate::storage::atomic_write_secret(&path, raw.as_bytes())
+        self.save_at_file(&path)
     }
 }
 
@@ -1924,6 +2862,32 @@ impl PortableSettings {
 
 #[cfg(test)]
 mod tests {
+    /// 49차 BUG-042: 빈 키 파일은 알리고, 잠긴 키 파일 위에는 저장하지 않는다.
+    #[test]
+    fn an_empty_or_locked_key_file_is_reported_and_never_wiped() {
+        let dir = std::env::temp_dir().join(format!("connect-keys-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.json");
+        let told = || crate::storage::damage_notices_seen().iter().filter(|m| m.contains(&dir.display().to_string())).count();
+        std::fs::write(&path, b"").unwrap();
+        let store = SecretStore::load_at_file(&path);
+        assert_eq!(told(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        store.save_at_file(&path).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::write(&path, br#"{"keep":"dummy"}"#).unwrap();
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            let store = SecretStore::load_at_file(&path);
+            assert_eq!(told(), 2);
+            drop(held);
+            assert!(store.save_at_file(&path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), br#"{"keep":"dummy"}"#);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     /// 48차 BUG-003: 손으로 고친 설정(`"AUTO"`, `" run "`)을 거부하지 않고, 틀린 값이면 허용값을 알려 준다.
@@ -1950,7 +2914,7 @@ mod tests {
         let _guard = crate::session::TestRootGuard::set(&root.join("data"));
         let _ = SecretStore::load(&foreign);
         let mut s = Settings::default();
-        s.resolve_secret_api_key_with(&None, &Some(foreign.clone()), false);
+        s.resolve_stored_key(&None, &Some(foreign.clone()), false);
         let state = crate::session::workspace_dir(&foreign.to_string_lossy());
         assert!(!state.join("hooks.json").exists(), "legacy state must not be migrated by a read: {}", state.display());
         let _ = std::fs::remove_dir_all(&root);
@@ -2088,6 +3052,23 @@ mod tests {
         std::fs::write(&path, r#"{ "interactiveControlTimeoutMs": 3000 }"#).expect("write");
         let s = Settings::load(&Some(path)).expect("load");
         assert_eq!(s.interactive_control_timeout_ms, 3000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updating_the_shared_store_keeps_the_other_keys_and_refuses_a_damaged_file() {
+        let dir = std::env::temp_dir().join(format!("connect-shared-secret-{}", uuid::Uuid::new_v4()));
+        let _guard = crate::session::TestRootGuard::set(&dir);
+        let set = |name: &str| SecretStore::update_shared(|s| {
+            s.set(name, "dummy");
+            true
+        });
+        set("agent:one").unwrap();
+        set("apiKey").unwrap();
+        assert!(SecretStore::load_shared().get("agent:one").is_some());
+        std::fs::write(crate::session::shared_secrets_path(), "{broken").unwrap();
+        assert!(set("apiKey").unwrap_err().contains("secrets.json"));
+        assert_eq!(std::fs::read_to_string(crate::session::shared_secrets_path()).unwrap(), "{broken");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2241,6 +3222,31 @@ mod tests {
         std::fs::write(&path, r#"{ "maxIterations": "many" }"#).expect("write");
         let err2 = Settings::load(&Some(path)).unwrap_err().to_string();
         assert!(err2.contains("broken.json"), "경로가 없다: {err2}");
+        // 49차 BUG-106: 어느 설정의 어떤 값인지 말한다.
+        assert!(err2.contains("'maxIterations' = \"many\""), "{err2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 재검증: 설정을 읽다 나는 오류도 사용자가 고른 언어로 말하도록 언어만 먼저 읽는다.
+    #[test]
+    fn the_language_is_read_even_from_a_file_that_cannot_be_loaded() {
+        let dir = std::env::temp_dir().join(format!("connect-cfglang-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let peek = |text: &[u8]| {
+            std::fs::write(&path, text).unwrap();
+            peek_language(&Some(path.clone()))
+        };
+        assert_eq!(peek(br#"{"language":"ko","temperature":"hot"}"#), Some(Language::Ko));
+        assert_eq!(peek(br#"{"connectCode.language":"en"}"#), Some(Language::En));
+        assert_eq!(peek(br#"{"type":"connect-code-settings","settings":{"language":"ko"}}"#), Some(Language::Ko));
+        assert_eq!(peek(b"{ \"language\" : \"ko\", \"model\": "), Some(Language::Ko), "a broken file still names it");
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("{\"language\":\"ko\"}".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(peek(&utf16), Some(Language::Ko));
+        for none in [&b"{}"[..], b"[1]", b"{\"language\":3}", b"{\"language\":\"xx\"}", b"broken"] {
+            assert_eq!(peek(none), None, "{none:?}");
+        }
+        assert_eq!(peek_language(&Some(dir.join("none.json"))), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2256,6 +3262,8 @@ mod tests {
         let w = bad_setting_values(&bad).join("\n");
         assert!(w.contains("runtime.maxIterations") && w.contains("generation.temperature"), "{w}");
         assert!(w.contains("requestTimeout") && w.contains("maxTokens"), "{w}");
+        let window = bad_setting_values(&serde_json::json!({ "contextWindow": { "maxTokens": "90k" }, "retry": { "maxAttempts": 2.5 } })).join("\n");
+        assert!(window.contains("contextWindow.maxTokens = \"90k\"") && window.contains("retry.maxAttempts = 2.5"), "{window}");
         let ok = serde_json::json!({ "runtime": { "maxIterations": 30 }, "temperature": 0.31, "maxTokens": 777 });
         assert!(bad_setting_values(&ok).is_empty());
     }
@@ -2699,6 +3707,147 @@ mod tests {
         assert!(s.raw_bool("runtime.autoContinueUntilComplete", false));
         assert_eq!(s.raw_u64("runtime.maxAutoContinues", 99), 45);
     }
+
+    /// 저장 키 시험의 설정 폴더 — 서버 프로필 a(8001)·b(8002), 지금 쓰는 것은 `active`.
+    fn keyed_config(active: &str, keys: &[(&str, &str)]) -> (std::path::PathBuf, std::path::PathBuf, crate::session::TestRootGuard) {
+        let dir = std::env::temp_dir().join(format!("connect-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("cfg")).unwrap();
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        let guard = crate::session::TestRootGuard::set(&dir.join("data"));
+        let url = if active == "a" { "http://127.0.0.1:8001/v1" } else { "http://127.0.0.1:8002/v1" };
+        let path = dir.join("cfg").join("config.json");
+        std::fs::write(&path, serde_json::json!({
+            "baseUrl": url, "activeProfile": active, "activeProfileId": active,
+            "profiles": [
+                { "name": "a", "baseUrl": "http://127.0.0.1:8001/v1" },
+                { "name": "b", "baseUrl": "http://127.0.0.1:8002/v1" }
+            ]
+        }).to_string()).unwrap();
+        let mut store = SecretStore::load(&dir.join("cfg"));
+        for (name, value) in keys {
+            store.set(name, value);
+        }
+        store.save(&dir.join("cfg")).unwrap();
+        (dir, path, guard)
+    }
+
+    fn load_keyed(path: &std::path::Path, extra: &[&str]) -> Settings {
+        let _env = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut argv: Vec<String> = ["connect-code-cli", "run", "hi"].iter().map(|s| s.to_string()).collect();
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        let mut args = crate::args::CliArgs::parse(&argv).unwrap();
+        args.config = Some(path.to_path_buf());
+        args.cwd = Some(path.parent().unwrap().parent().unwrap().join("ws"));
+        let mut settings = Settings::load_silent(&args.config).unwrap();
+        settings.select_profile(&args).unwrap();
+        settings.apply_cli(&args);
+        settings
+    }
+
+    /// 설정 파일이 서버를 적지 않았으면 이번 실행의 서버가 지금 서버다 — 적지 않은 기본 주소에는 묶지 않는다(REVIEW 2).
+    #[test]
+    fn a_key_saved_without_a_server_goes_to_the_server_of_the_first_run() {
+        const C: &str = "http://127.0.0.1:8003/v1";
+        for config in [None, Some(serde_json::json!({ "model": "m" }))] {
+            let dir = std::env::temp_dir().join(format!("connect-bare-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("cfg")).unwrap();
+            std::fs::create_dir_all(dir.join("ws")).unwrap();
+            let _guard = crate::session::TestRootGuard::set(&dir.join("data"));
+            let path = config.map(|json| {
+                let path = dir.join("cfg").join("config.json");
+                std::fs::write(&path, json.to_string()).unwrap();
+                path
+            });
+            let store = KeyPlace::Folder(dir.join("ws"));
+            store
+                .update(|s| {
+                    s.set(SECRET_API_KEY, "sk-dummy-bare");
+                    true
+                })
+                .unwrap();
+            let load = |command: &str, extra: &[&str]| {
+                let _env = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let argv: Vec<String> =
+                    [command].iter().chain(extra).map(|s| s.to_string()).collect();
+                let mut args = crate::args::CliArgs::parse(&argv).unwrap();
+                args.config = path.clone();
+                args.cwd = Some(dir.join("ws"));
+                let mut settings = Settings::load_silent(&args.config).unwrap();
+                settings.apply_cli(&args);
+                (settings.api_key.clone(), store.load().key_origins(SECRET_API_KEY))
+            };
+            let sent = Some("sk-dummy-bare".to_string());
+            assert_eq!(load("doctor", &["--base-url", C]), (sent.clone(), vec![]), "a probe records nothing");
+            assert_eq!(load("run", &[]), (sent.clone(), vec![]), "the built-in address is not recorded");
+            assert_eq!(load("run", &["--base-url", C]), (sent, vec!["http://127.0.0.1:8003".to_string()]));
+            assert_eq!(load("run", &["--base-url", "http://127.0.0.1:8004/v1"]).0, None);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// 예전 버전이 공용 자리에 복사해 둔 다른 서버의 키는 키가 없는 프로필에 보내지 않는다.
+    #[test]
+    fn a_key_copied_from_another_profile_is_not_sent_to_a_profile_without_one() {
+        let (dir, path, _guard) = keyed_config("b", &[("apiKey", "sk-dummy-a"), ("apiKey:a", "sk-dummy-a")]);
+        assert_eq!(load_keyed(&path, &[]).api_key, None);
+        let a = load_keyed(&path, &["--profile", "a"]);
+        assert_eq!(a.api_key.as_deref(), Some("sk-dummy-a"));
+        // 하위 에이전트가 고른 프로필도 같은 규칙이다.
+        assert_eq!(load_keyed(&path, &[]).profile_api_key("b", &dir.join("ws")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 저장한 키는 그것을 넣은 서버로만 간다 — `--base-url` 로 다른 서버를 가리키면 보내지 않는다.
+    #[test]
+    fn a_saved_key_does_not_follow_a_server_flag_to_another_server() {
+        let (dir, path, _guard) = keyed_config("a", &[("apiKey:a", "sk-dummy-a")]);
+        assert_eq!(load_keyed(&path, &[]).api_key.as_deref(), Some("sk-dummy-a"));
+        assert_eq!(load_keyed(&path, &["--base-url", "http://127.0.0.1:9999/v1"]).api_key, None);
+        assert_eq!(load_keyed(&path, &["--base-url", "http://localhost:8001/v1"]).api_key.as_deref(), Some("sk-dummy-a"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 주소를 바꾸기 전에 묶어 두면, 바뀐 주소의 프로필에도 예전 서버의 키가 가지 않는다.
+    #[test]
+    fn a_key_bound_to_its_server_stays_behind_when_the_address_changes() {
+        let (dir, path, _guard) = keyed_config("a", &[("apiKey:a", "sk-dummy-a"), ("apiKey", "sk-dummy-shared")]);
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut stores = [SecretStore::load(&dir.join("cfg"))];
+        assert_eq!(bind_stored_keys(&mut stores, &raw, "http://127.0.0.1:8001/v1"), (vec![true], vec!["http://127.0.0.1:8001".to_string()]));
+        assert_eq!(stores[0].key_origins("apiKey:a"), ["http://127.0.0.1:8001"]);
+        // 주인 없는 공용 키는 지금 쓰는 서버에 묶는다.
+        assert_eq!(stores[0].key_origins("apiKey"), ["http://127.0.0.1:8001"]);
+        assert_eq!(pick_stored_key(&stores, &raw, Some("a"), "http://127.0.0.1:7000/v1", "http://127.0.0.1:7000/v1", true), None);
+        // 키를 새로 적으면 예전 서버 기록은 버린다.
+        stores[0].set("apiKey:a", "sk-dummy-new");
+        assert!(stores[0].key_origins("apiKey:a").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "다른 서버용이라 보내지 않았다" 는 말은 지금 프로필의 키나 공용 키가 있을 때만 한다.
+    #[test]
+    fn only_a_key_that_could_have_been_meant_for_this_server_is_reported_as_withheld() {
+        for (name, told) in [("apiKey:b", false), ("apiKey:a", true)] {
+            let (dir, path, _guard) = keyed_config("a", &[(name, "sk-dummy")]);
+            let mut settings = load_keyed(&path, &[]);
+            settings.api_key = None;
+            settings.base_url = "http://127.0.0.1:9999/v1".into();
+            settings.file_server = Some("http://127.0.0.1:8001/v1".into());
+            let ws = Some(dir.join("ws"));
+            assert_eq!(settings.resolve_stored_key(&Some(path), &ws, false), told, "{name}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn server_addresses_that_cannot_work_are_named() {
+        for good in ["http://127.0.0.1:8000/v1", "https://api.example.com", "http://[::1]:8000/v1", "http://localhost/v1", "stub://default"] {
+            assert_eq!(server_url_problem(good), None, "{good}");
+        }
+        for bad in ["127.0.0.1:8000", "ftp://host/v1", "http://", "http:///v1", "http://:8000/v1", "http://host:99999/v1", "http://ho st/v1", ""] {
+            assert!(server_url_problem(bad).is_some(), "{bad}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2759,6 +3908,254 @@ mod plan32_tests {
 }
 
 #[cfg(test)]
+mod stored_key_tests {
+    use super::*;
+
+    fn folder(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("connect-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("cfg")).unwrap();
+        dir
+    }
+
+    fn two(active: &str) -> serde_json::Value {
+        serde_json::json!({
+            "baseUrl": if active == "a" { "http://127.0.0.1:8001/v1" } else { "http://127.0.0.1:8002/v1" },
+            "activeProfile": active, "activeProfileId": active,
+            "profiles": [
+                { "name": "a", "baseUrl": "http://127.0.0.1:8001/v1" },
+                { "name": "b", "baseUrl": "http://127.0.0.1:8002/v1" }
+            ]
+        })
+    }
+
+    #[test]
+    fn an_unrecorded_shared_key_is_bound_once_to_the_server_in_use() {
+        let dir = folder("bind-once");
+        let _guard = crate::session::TestRootGuard::set(&dir.join("data"));
+        let cfg = KeyPlace::Folder(dir.join("cfg"));
+        cfg.update(|s| {
+            s.set(SECRET_API_KEY, "sk-dummy-shared");
+            true
+        })
+        .unwrap();
+        let places = [cfg.clone()];
+        let (bound, failures) = bind_keys_at(&places, &two("b"), "http://127.0.0.1:8002/v1");
+        assert_eq!((bound, failures.len()), (vec!["http://127.0.0.1:8002".to_string()], 0));
+        assert_eq!(cfg.load().key_origins(SECRET_API_KEY), ["http://127.0.0.1:8002"]);
+        // 다른 프로필로 바꾼 뒤에도 다시 묶지 않는다.
+        assert_eq!(bind_keys_at(&places, &two("a"), "http://127.0.0.1:8001/v1").0, Vec::<String>::new());
+        assert_eq!(cfg.load().key_origins(SECRET_API_KEY), ["http://127.0.0.1:8002"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_with_no_recorded_server_is_not_said_to_belong_to_another() {
+        let dir = folder("unrecorded");
+        let _guard = crate::session::TestRootGuard::set(&dir.join("data"));
+        KeyPlace::Folder(dir.join("cfg"))
+            .update(|s| {
+                s.set(SECRET_API_KEY, "sk-dummy-shared");
+                true
+            })
+            .unwrap();
+        let mut settings = Settings {
+            raw: two("a"),
+            base_url: "http://127.0.0.1:8009/v1".into(),
+            file_server: Some("http://127.0.0.1:8001/v1".into()),
+            ..Settings::default()
+        };
+        let path = Some(dir.join("cfg").join("config.json"));
+        settings.resolve_stored_key(&path, &Some(dir.join("ws")), false);
+        assert_eq!((settings.api_key.clone(), settings.key_withheld), (None, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 연결 검사는 다른 서버를 적은 임시 설정으로 `doctor` 를 부른다 — 서버 기록이 없는 키를 그 서버용으로 적으면
+    /// 원래 서버가 키를 잃는다. 실행(`run`)은 적는다.
+    #[test]
+    fn checking_a_server_does_not_record_a_saved_key_for_it() {
+        let dir = folder("probe-binds");
+        let _guard = crate::session::TestRootGuard::set(&dir.join("data"));
+        let _env = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let place = KeyPlace::Folder(dir.join("cfg"));
+        place.update(|s| { s.set(SECRET_API_KEY, "sk-dummy-S"); true }).unwrap();
+        let path = dir.join("cfg").join("probe.json");
+        std::fs::write(&path, r#"{"baseUrl":"http://127.0.0.1:8001/v1"}"#).unwrap();
+        for (command, origins) in [("doctor", vec![]), ("models", vec![]), ("run", vec!["http://127.0.0.1:8001"])] {
+            let argv: Vec<String> = [command, "hi"].map(String::from).to_vec();
+            let mut args = crate::args::CliArgs::parse(&argv).unwrap();
+            (args.config, args.cwd) = (Some(path.clone()), Some(dir.join("ws")));
+            let mut settings = Settings::load_silent(&args.config).unwrap();
+            settings.apply_cli(&args);
+            assert_eq!(place.load().key_origins(SECRET_API_KEY), origins, "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 공유 `.env` 로만 적은 서버도 사용자가 정한 서버다 — 첫 명령이 `--base-url` 로 다른 서버를 가리켜도 키는 가지 않는다.
+    #[test]
+    fn a_server_named_in_the_env_file_keeps_the_unrecorded_key() {
+        let default = Settings::default().base_url;
+        for (label, server) in [("env-server", "http://127.0.0.1:8001/v1"), ("env-default", default.as_str())] {
+            let dir = folder(label);
+            let _guard = crate::session::TestRootGuard::set(&dir.join("data"));
+            let _env = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::fs::create_dir_all(dir.join("data")).unwrap();
+            std::fs::write(dir.join("data").join(".env"), format!("CONNECT_CODE_BASE_URL={server}\n")).unwrap();
+            let place = KeyPlace::Folder(dir.join("cfg"));
+            place.update(|s| { s.set(SECRET_API_KEY, "sk-dummy-S"); true }).unwrap();
+            let path = dir.join("cfg").join("config.json");
+            std::fs::write(&path, r#"{"model":"m"}"#).unwrap();
+            let argv: Vec<String> = ["run", "hi", "--base-url", "http://127.0.0.1:9999/v1"].map(String::from).to_vec();
+            let mut args = crate::args::CliArgs::parse(&argv).unwrap();
+            (args.config, args.cwd) = (Some(path), Some(dir.join("ws")));
+            let mut settings = Settings::load_silent(&args.config).unwrap();
+            assert_eq!(settings.file_server.as_deref(), Some(server), "{label}");
+            settings.apply_cli(&args);
+            assert_eq!(settings.api_key, None, "{label}");
+            assert_eq!(place.load().key_origins(SECRET_API_KEY), [server_origin(server)], "{label}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_key_of_another_server_is_withheld_without_a_warning_at_start() {
+        let dir = folder("withheld-quiet");
+        let _guard = crate::session::TestRootGuard::set(&dir.join("data"));
+        KeyPlace::Folder(dir.join("cfg"))
+            .update(|s| {
+                s.set(SECRET_API_KEY, "sk-dummy-shared");
+                s.bind_key(SECRET_API_KEY, "http://127.0.0.1:8002/v1");
+                true
+            })
+            .unwrap();
+        let mut settings = Settings { raw: two("a"), base_url: "http://127.0.0.1:8001/v1".into(), ..Settings::default() };
+        let path = Some(dir.join("cfg").join("config.json"));
+        let warn = settings.resolve_stored_key(&path, &Some(dir.join("ws")), false);
+        assert_eq!((warn, settings.api_key.clone(), settings.key_withheld), (false, None, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_environment_key_stays_when_the_stored_profile_key_is_dropped_for_another_server() {
+        let dir = folder("env-key");
+        let _guard = crate::session::TestRootGuard::set(&dir.join("data"));
+        let path = dir.join("cfg").join("config.json");
+        std::fs::write(&path, two("a").to_string()).unwrap();
+        KeyPlace::Folder(dir.join("cfg"))
+            .update(|s| {
+                s.set("apiKey:b", "sk-dummy-b");
+                s.bind_key("apiKey:b", "http://127.0.0.1:8002/v1");
+                true
+            })
+            .unwrap();
+        let _env = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let argv: Vec<String> = ["connect-code-cli", "run", "hi", "--profile", "b", "--base-url", "http://127.0.0.1:9999/v1"].map(String::from).to_vec();
+        let mut args = crate::args::CliArgs::parse(&argv).unwrap();
+        args.config = Some(path);
+        args.cwd = Some(dir.join("ws"));
+        let mut settings = Settings::load_silent(&args.config).unwrap();
+        // `CONNECT_API_KEY` 가 있는 실행 — 전역 환경 변수는 바꾸지 않는다.
+        settings.env_key = Some("sk-dummy-env".into());
+        settings.api_key = settings.env_key.clone();
+        settings.select_profile(&args).unwrap();
+        settings.apply_cli(&args);
+        assert_eq!(settings.api_key.as_deref(), Some("sk-dummy-env"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 없는 권한 모드 — 읽기는 되고(모델 목록 · 연결 시험 · 설정 저장), 지시를 실행할 때만 막는다. 명령줄 값이 앞선다.
+    #[test]
+    fn an_env_file_that_cannot_be_read_stops_a_run_unless_the_modes_are_written_elsewhere() {
+        let dir = folder("unread-env");
+        let _guard = crate::session::TestRootGuard::set(&dir.join("data"));
+        // 폴더는 파일처럼 읽히지 않는다 — 다른 프로그램이 잡고 있는 파일 대신 쓴다.
+        std::fs::create_dir_all(dir.join("data/.env")).unwrap();
+        let file = dir.join("config.json");
+        let problem = |json: &str, flags: &[&str]| {
+            std::fs::write(&file, json).unwrap();
+            let args = crate::args::CliArgs::parse(&flags.iter().map(|flag| flag.to_string()).collect::<Vec<_>>()).unwrap();
+            let mut settings = Settings::load_silent(&Some(file.clone())).unwrap();
+            settings.apply_cli(&args);
+            settings.mode_problem().map(str::to_string)
+        };
+        assert!(problem("{}", &["run", "hi"]).is_some_and(|why| why.contains(".env")));
+        assert!(problem(r#"{"mode":"run"}"#, &["run", "hi"]).is_some(), "the permission mode may be written in it");
+        assert_eq!(problem(r#"{"mode":"run","permissionMode":"workspaceWrite"}"#, &["run", "hi"]), None);
+        assert_eq!(problem("{}", &["run", "hi", "--mode", "plan", "--permission-mode", "readOnly"]), None);
+        std::fs::remove_dir(dir.join("data/.env")).unwrap();
+        assert_eq!(problem("{}", &["run", "hi"]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wrong_mode_does_not_stop_reading_the_settings_and_a_flag_replaces_it() {
+        let dir = folder("wrong-mode");
+        let _guard = crate::session::TestRootGuard::set(&dir.join("data"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let load = |json: serde_json::Value, flags: &[&str]| {
+            std::fs::write(&file, json.to_string()).unwrap();
+            let args = crate::args::CliArgs::parse(&flags.iter().map(|flag| flag.to_string()).collect::<Vec<_>>()).unwrap();
+            let mut settings = Settings::load_silent(&Some(file.clone())).unwrap();
+            settings.apply_cli(&args);
+            settings
+        };
+        let wrong = serde_json::json!({ "model": "m1", "permissions": { "defaultMode": "alles" } });
+        let settings = load(wrong.clone(), &["run", "hi"]);
+        assert_eq!(settings.model, "m1");
+        assert!(settings.mode_problem().is_some_and(|why| why.contains("permissions.defaultMode") && why.contains("alles")), "{:?}", settings.mode_problem());
+        // 글이 아닌 값도 말없이 넘기지 않는다.
+        for other in [serde_json::json!({ "defaultMode": 7 }), serde_json::json!({ "defaultMode": ["readOnly"] }), serde_json::json!("readOnly")] {
+            assert!(load(serde_json::json!({ "permissions": other }), &["run", "hi"]).mode_problem().is_some(), "{other}");
+        }
+        for empty in [serde_json::json!({ "defaultMode": "" }), serde_json::json!({ "defaultMode": null }), serde_json::json!({}), serde_json::json!(null)] {
+            let settings = load(serde_json::json!({ "permissions": empty }), &["run", "hi"]);
+            assert_eq!(settings.mode_problem(), None, "{empty}");
+            assert!(FilePinned::capture(&settings).permission_mode.is_none(), "{empty}: 환경 변수를 따른다");
+        }
+        let settings = load(wrong, &["run", "hi", "--permission-mode", "readOnly"]);
+        assert_eq!((settings.mode_problem(), settings.permission_mode), (None, PermissionMode::ReadOnly));
+        for right in [
+            serde_json::json!({ "permissions": { "defaultMode": "readOnly" } }),
+            serde_json::json!({ "permissionMode": "readOnly", "permissions": { "defaultMode": "alles" } }),
+        ] {
+            let settings = load(right, &["run", "hi"]);
+            assert_eq!((settings.mode_problem(), settings.permission_mode), (None, PermissionMode::ReadOnly));
+        }
+        // 환경 변수에 적은 모드 — 전역 환경은 바꾸지 않는다.
+        for (flag, value) in [("--mode", "plan"), ("--permission-mode", "readOnly")] {
+            let mut settings = Settings { wrong_mode: (flag == "--mode").then(|| "x".into()), wrong_permission_mode: (flag != "--mode").then(|| "x".into()), ..Settings::default() };
+            assert_eq!(settings.mode_problem(), Some("x"));
+            settings.apply_cli(&crate::args::CliArgs::parse(&["run", "hi", flag, value].map(String::from)).unwrap());
+            assert_eq!(settings.mode_problem(), None, "{flag}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_loaded_names_the_setting() {
+        for (file, setting) in [
+            (serde_json::json!({ "baseUrl": ["a"] }), "baseUrl"),
+            (serde_json::json!({ "temperature": "hot" }), "temperature"),
+            (serde_json::json!({ "model": "m", "permissionMode": "nonsense" }), "permissionMode"),
+            (serde_json::json!({ "permissions": { "defaultMode": "read-only" } }), "permissions.defaultMode"),
+        ] {
+            let found = settings_file_problem(&file).map(|(name, _)| name);
+            assert!(found.as_deref().is_some_and(|n| n.contains(setting)), "{file}: {found:?}");
+        }
+        // `permissionMode` 가 이기는 파일에서는 다른 이름의 값을 쓰지 않는다.
+        assert_eq!(settings_file_problem(&serde_json::json!({ "permissionMode": "readOnly", "permissions": { "defaultMode": "alles" } })), None);
+        // 틀린 값이 둘이면 이름과 까닭이 같은 설정의 것이어야 한다.
+        let two = settings_file_problem(&serde_json::json!({ "mode": "fast", "permissionMode": "alles" })).unwrap();
+        assert!(two.1.contains(if two.0 == "mode" { "fast" } else { "alles" }), "{two:?}");
+        assert_eq!(settings_file_problem(&serde_json::json!({ "temperature": 0.2, "base_url": "b" })), None);
+        // 두 이름을 함께 적은 파일도 읽힌다 — 정본 이름이 이긴다.
+        assert_eq!(settings_file_problem(&serde_json::json!({ "baseUrl": "a", "base_url": "b" })), None);
+    }
+}
+
+#[cfg(test)]
 mod known_keys_tests {
     use super::KNOWN_TOP_KEYS;
 
@@ -2797,5 +4194,157 @@ mod known_keys_tests {
         assert!(seen > 50, "the scan no longer finds the setting reads ({seen})");
         assert!(missing.is_empty(), "read but not listed: {missing:?}");
         assert!(!KNOWN_TOP_KEYS.contains(&"toolSerch"), "a typo stays unknown");
+    }
+}
+
+#[cfg(test)]
+mod setting_name_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    /// 표의 첫 이름에 맞는 서로 다른 두 값.
+    fn samples(canonical: &str) -> (Value, Value) {
+        match canonical {
+            "completionVerification" | "smartRouter" | "contextWindow.compaction" | "integrations.plugins"
+            | "integrations.claudeCompat" => (json!({ "k": "a" }), json!({ "k": "b" })),
+            "permissionMode" => (json!("readOnly"), json!("workspaceWrite")),
+            "contextWindow.maxTokens" => (json!(4096), json!(8192)),
+            _ => (json!("a"), json!("b")),
+        }
+    }
+
+    fn file_with(pairs: &[(&str, &Value)]) -> Value {
+        let mut v = json!({});
+        for (path, value) in pairs {
+            set_setting(&mut v, path, (*value).clone());
+        }
+        v
+    }
+
+    #[test]
+    fn every_name_of_a_setting_follows_the_name_the_editor_saves() {
+        for &(kind, names) in SETTING_NAMES {
+            let canonical = names[0];
+            let (a, b) = samples(canonical);
+            for &other in &names[1..] {
+                let at = format!("{canonical} / {other}");
+                if kind == AliasKind::Legacy {
+                    let mut incoming = file_with(&[(other, &json!(1))]);
+                    unify_setting_names(&mut incoming);
+                    assert_eq!(setting_at(&incoming, canonical), Some(&json!(1)), "{at}");
+                    assert_eq!(setting_at(&incoming, other), None, "{at}");
+                } else {
+                    // 두 값이 다른 파일: 화면이 보이는 이름이 이긴다.
+                    let mut both = file_with(&[(canonical, &b), (other, &a)]);
+                    reconcile_setting_names(&mut both);
+                    assert_eq!(setting_at(&both, canonical), Some(&b), "{at}");
+                    assert!(setting_at(&both, other).is_none_or(|x| x == &b), "{at}: {both}");
+                    // 다른 이름만 적힌 파일: 화면이 그 값을 본다.
+                    let mut only = file_with(&[(other, &a)]);
+                    reconcile_setting_names(&mut only);
+                    assert_eq!(setting_at(&only, canonical), Some(&a), "{at}");
+                    let mut incoming = file_with(&[(other, &a)]);
+                    unify_setting_names(&mut incoming);
+                    assert_eq!(setting_at(&incoming, canonical), Some(&a), "{at}");
+                    assert_eq!(setting_at(&incoming, other), None, "{at}");
+                }
+                assert!(setting_paths(canonical).iter().any(|p| p == other), "지울 때도 함께: {at}");
+                if canonical.starts_with("requestTimeout") {
+                    continue;
+                }
+                let mut cleared = file_with(&[(canonical, &json!(""))]);
+                assert!(unify_setting_names(&mut cleared).iter().any(|p| p == other), "비우면 함께: {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_with_two_names_of_one_setting_loads_with_the_editor_value() {
+        let dir = std::env::temp_dir().join(format!("connect-names-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("config.json");
+        let file = json!({
+            "baseUrl": "http://127.0.0.1:1/v1", "base_url": "http://127.0.0.1:2/v1",
+            "maxContextFiles": 3, "max_context_files": 4,
+            "completionVerification": { "maxVerificationRetries": 5 },
+            "verification": { "maxVerificationRetries": 1, "commands": ["x"] },
+            "secondBrain": { "retrieval": { "mode": "fts" }, "retrievalMode": "vector" },
+            "requestTimeout": 30, "requestTimeoutMs": 9000,
+            "contextWindow": { "compaction": { "targetRatio": 0.4 } }, "compaction": { "targetRatio": 0.7 },
+        });
+        std::fs::write(&path, file.to_string()).expect("write");
+        let loaded = Settings::load_silent(&Some(path.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = loaded.expect("두 이름이 함께 있어도 읽는다");
+        assert_eq!(s.base_url, "http://127.0.0.1:1/v1");
+        assert_eq!(s.max_context_files, 3);
+        assert_eq!(s.request_timeout_ms, 30_000);
+        for name in ["completionVerification", "verification"] {
+            assert_eq!(s.raw[name]["maxVerificationRetries"], json!(5), "{name}");
+            assert_eq!(s.raw[name]["commands"], json!(["x"]), "{name}");
+        }
+        assert_eq!(s.raw["secondBrain"]["retrievalMode"], json!("fts"));
+        assert_eq!(s.raw["compaction"]["targetRatio"], json!(0.4));
+    }
+
+    /// `null` 인 묶음 아래의 새 이름에도 옛 이름의 값이 옮겨지고, 옮기지 못하면 옛 이름은 남는다.
+    #[test]
+    fn an_old_name_under_a_null_parent_is_read_and_is_never_lost() {
+        let mut v = json!({ "contextWindow": null, "contextTokens": 40000, "secondBrain": null, "brainPath": "C:/vault" });
+        normalize_settings_value(&mut v);
+        assert_eq!(v["contextWindow"]["maxTokens"], 40000, "{v}");
+        assert_eq!(v["secondBrain"]["path"], "C:/vault", "{v}");
+
+        let mut legacy = json!({ "generation": null, "temperature": 0.5 });
+        unify_setting_names(&mut legacy);
+        assert_eq!(legacy["generation"]["temperature"], 0.5, "{legacy}");
+
+        let mut blocked = json!({ "generation": 5, "temperature": 0.5 });
+        unify_setting_names(&mut blocked);
+        assert_eq!(blocked["temperature"], 0.5, "적지 못한 값은 옛 이름에 남는다: {blocked}");
+    }
+
+    /// 옛 목록의 서버는 파일에 적힌 값 그대로 옮기고, 읽지 못하는 항목은 제자리에 둔다.
+    #[test]
+    fn old_mcp_lists_are_gathered_without_rebuilding_or_dropping_anything() {
+        let mut v = json!({
+            "integrations": { "mcp": null },
+            "mcpServers": {
+                "kept": { "command": "a", "cwd": "C:/x", "autoApprove": ["read"] },
+                "broken": { "command": "b", "args": "not-a-list" },
+                "note": "text",
+            },
+            "mcp": { "servers": [{ "id": "second", "type": "sse", "url": "http://127.0.0.1:1", "timeout": 5 }, "junk"] },
+        });
+        gather_legacy_mcp_servers(&mut v);
+        let mut map = json!({ "integrations": { "mcp": { "servers": { "bad": { "args": "s.js" }, "m": { "command": "a", "cwd": "C:/y" }, "_c": "x" } } } });
+        gather_legacy_mcp_servers(&mut map);
+        assert_eq!(map["integrations"]["mcp"]["servers"], json!([{ "_c": "x" }, { "name": "bad", "args": "s.js" }, { "name": "m", "command": "a", "cwd": "C:/y" }]));
+        assert_eq!(
+            v["integrations"]["mcp"]["servers"],
+            json!([
+                { "id": "second", "type": "sse", "url": "http://127.0.0.1:1", "timeout": 5 },
+                { "name": "kept", "command": "a", "cwd": "C:/x", "autoApprove": ["read"] },
+            ]),
+            "{v}"
+        );
+        assert_eq!(v["mcpServers"], json!({ "broken": { "command": "b", "args": "not-a-list" }, "note": "text" }));
+        assert_eq!(v["mcp"]["servers"], json!(["junk"]));
+    }
+
+    #[test]
+    fn mcp_servers_written_in_an_old_place_are_listed_with_the_others() {
+        let mut v = json!({
+            "integrations": { "mcp": { "servers": [{ "name": "new", "command": "a" }] } },
+            "mcpServers": { "old": { "command": "b" }, "new": { "command": "stale" } },
+        });
+        gather_legacy_mcp_servers(&mut v);
+        let list = crate::mcp::McpServerConfig::parse_list_or_map(&v["integrations"]["mcp"]["servers"], None);
+        let named: Vec<(&str, &str)> = list.iter().map(|c| (c.name.as_str(), c.command.as_str())).collect();
+        assert_eq!(named, [("new", "a"), ("old", "b")]);
+        // 쓰이지 않던 정의는 그 서버를 고치거나 지울 때 함께 없앤다.
+        assert_eq!(v["mcpServers"], json!({ "new": { "command": "stale" } }));
+        forget_legacy_mcp_server(&mut v, "NEW");
+        assert!(v.get("mcpServers").is_none(), "{v}");
     }
 }

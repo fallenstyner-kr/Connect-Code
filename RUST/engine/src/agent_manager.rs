@@ -1220,13 +1220,9 @@ pub fn save_agents_config_for(cwd: &Path, cfg: &AgentsConfig, settings: Option<&
     let mut normalized = cfg.clone();
     normalize_agents_config(&mut normalized);
     let bundled_on = bundled_skill_agents_on(settings);
-    let previous = if bundled_on {
-        None
-    } else {
-        try_parse_agents_config_file(&primary_agents_config_path(cwd))
-            .ok()
-            .flatten()
-    };
+    let previous = try_parse_agents_config_file(&primary_agents_config_path(cwd))
+        .ok()
+        .flatten();
     crate::skill_agents::record_dismissed_for(&mut normalized, bundled_on, previous.as_ref());
     if let Err(errs) = validate_agents_config(&normalized) {
         return Err(errs.join("; "));
@@ -1249,7 +1245,124 @@ pub fn save_agents_config_for(cwd: &Path, cfg: &AgentsConfig, settings: Option<&
         .map_err(|e| crate::i18n::tr(&format!("JSON 직렬화 실패: {e}"), &format!("JSON serialization failed: {e}")))?;
     // D-7(plan/14): 쓰는 도중 종료돼도 반쪽 파일이 남지 않도록 임시 파일에 쓴 뒤 바꿔 친다(다른 상태 파일과 같다).
     crate::storage::atomic_write(&path, body.as_bytes()).map_err(|e| crate::i18n::tr(&format!("agents_config.json 저장 실패: {e}"), &format!("Failed to save agents_config.json: {e}")))?;
+    sync_agent_keys(cwd, previous.as_ref(), &normalized, bundled_on);
     Ok(path)
+}
+
+/// 설정이 `keychain:` 으로 가리키는 키 이름들.
+fn keychain_ids<'a>(refs: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    refs.into_iter()
+        .filter_map(|r| r.trim().strip_prefix("keychain:"))
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+/// 49차 BUG-047: 저장할 때 키를 맞춘다 — 남는 에이전트의 폴더별 예전 키는 공용으로 옮기고,
+/// 지운 에이전트의 키는(다른 에이전트가 쓰지 않으면) 지운다.
+fn sync_agent_keys(cwd: &Path, previous: Option<&AgentsConfig>, saved: &AgentsConfig, bundled_on: bool) {
+    let used = keychain_ids(
+        [&saved.main_agent.server.api_key_ref, &saved.main_agent.a2a.auth_ref]
+            .into_iter()
+            .chain(saved.sub_agents.iter().flat_map(|s| [&s.server.api_key_ref, &s.a2a.auth_ref])),
+    );
+    for id in &used {
+        resolve_api_key(&format!("keychain:{id}"), cwd);
+    }
+    let Some(previous) = previous else { return };
+    let kept = |id: &str| {
+        used.iter().any(|u| u == id) || saved.sub_agents.iter().any(|s| s.id.eq_ignore_ascii_case(id))
+    };
+    let hidden = if bundled_on { Vec::new() } else { crate::skill_agents::builtin_ids() };
+    let mut gone = Vec::new();
+    for agent in &previous.sub_agents {
+        // 숨겨 둔 기본 에이전트는 지운 것이 아니다.
+        if saved.sub_agents.iter().any(|s| s.id.eq_ignore_ascii_case(&agent.id))
+            || hidden.iter().any(|h| h.eq_ignore_ascii_case(&agent.id))
+        {
+            continue;
+        }
+        let mut ids = keychain_ids([&agent.server.api_key_ref, &agent.a2a.auth_ref]);
+        ids.push(agent.id.clone());
+        gone.extend(ids.into_iter().filter(|id| !kept(id)));
+    }
+    if let Err(e) = forget_agent_keys(&gone) {
+        eprintln!("[secrets] {}: {e}", crate::i18n::tr("지운 에이전트의 키를 지우지 못했습니다", "could not remove the key of a deleted agent"));
+    }
+}
+
+/// 앱 자신의 비밀(공용 · 프로필 API 키, 로컬 A2A 토큰) 이름인가.
+fn reserved_secret_id(sid: &str) -> bool {
+    sid.eq_ignore_ascii_case(crate::config::SECRET_API_KEY)
+        || sid.to_ascii_lowercase().starts_with("apikey:")
+        || sid.eq_ignore_ascii_case("a2a-local-token")
+}
+
+/// "이 키는 지웠다" 표시 — 옮겨지지 않은 폴더(`<작업 폴더>/.connect-code/`)의 예전 키가 되살아나지 않게 한다.
+fn deleted_mark(sid: &str) -> String {
+    format!("agent-deleted:{sid}")
+}
+
+/// 작업 폴더별 시크릿 파일 중 있는 것들.
+fn folder_secret_files() -> Vec<PathBuf> {
+    std::fs::read_dir(crate::session::data_root().join("workspaces"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|folder| folder.path().join("secrets.json"))
+        .filter(|file| file.is_file())
+        .collect()
+}
+
+/// 에이전트 키를 공용 저장소와 작업 폴더별 예전 저장소에서 지운다.
+fn forget_agent_keys(ids: &[String]) -> std::io::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    SecretStore::update_at_file(&crate::session::shared_secrets_path(), |shared| {
+        for sid in ids {
+            shared.remove(&format!("agent:{sid}"));
+            shared.set(&deleted_mark(sid), "1");
+        }
+        true
+    })?;
+    let mut failed = None;
+    for file in folder_secret_files() {
+        let removed = SecretStore::update_at_file(&file, |store| {
+            ids.iter().fold(false, |changed, sid| {
+                let mut removed = store.remove(&format!("agent:{sid}"));
+                if !reserved_secret_id(sid) {
+                    removed |= store.remove(sid);
+                }
+                changed | removed
+            })
+        });
+        if let Err(e) = removed {
+            failed.get_or_insert(e);
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// 1.4.10 이 작업 폴더별로 저장한 키 — 폴더마다 값이 다르면 가장 최근에 저장한 파일의 것을 쓴다.
+fn folder_agent_key(sid: &str, cwd: &Path) -> Option<String> {
+    let name = format!("agent:{sid}");
+    let changed = |file: &Path| std::fs::metadata(file).and_then(|m| m.modified()).ok();
+    let mut found: Vec<(Option<std::time::SystemTime>, String)> = Vec::new();
+    // 지금 폴더. M-4(plan/17): 예전 형식(접두사 없는 이름)으로의 폴백은 앱 자신의 비밀(공용·프로필 API 키, 로컬 A2A 토큰)을
+    // 읽지 못하게 막는다 — 설정 파일 한 줄로 그 값을 외부 서버에 보낼 수 있었다.
+    let here = SecretStore::load(cwd);
+    if let Some(key) = here.get(&name).or_else(|| if reserved_secret_id(sid) { None } else { here.get(sid) }) {
+        let stored = crate::session::workspace_dir(&cwd.to_string_lossy()).join("secrets.json");
+        let file = if stored.is_file() { stored } else { cwd.join(".connect-code").join("secrets.json") };
+        found.push((changed(&file), key));
+    }
+    for file in folder_secret_files() {
+        if let Some(key) = SecretStore::load_at_file(&file).get(&name) {
+            found.push((changed(&file), key));
+        }
+    }
+    found.into_iter().filter(|(_, key)| !key.trim().is_empty()).max_by_key(|(at, _)| *at).map(|(_, key)| key)
 }
 
 /// 내보내기용 JSON — 평문 API 키가 없도록 `api_key_ref`만 유지.
@@ -1277,36 +1390,50 @@ pub fn resolve_api_key(api_key_ref: &str, cwd: &Path) -> Option<String> {
         if sid.is_empty() {
             return None;
         }
-        let store = SecretStore::load(cwd);
-        // M-4(plan/17): 예전 형식(접두사 없는 이름)으로의 폴백은 앱 자신의 비밀(공용·프로필 API 키, 로컬 A2A 토큰)을
-        // 읽지 못하게 막는다 — 설정 파일 한 줄로 그 값을 외부 서버에 보낼 수 있었다.
-        let reserved = sid.eq_ignore_ascii_case(crate::config::SECRET_API_KEY)
-            || sid.to_ascii_lowercase().starts_with("apikey:")
-            || sid.eq_ignore_ascii_case("a2a-local-token");
-        return store
-            .get(&format!("agent:{sid}"))
-            .or_else(|| if reserved { None } else { store.get(sid) })
-            .map(String::from)
-            .filter(|v| !v.trim().is_empty());
+        // 49차 BUG-047: 에이전트는 모든 작업 폴더가 함께 쓰므로 키도 공용 저장소에 둔다.
+        let name = format!("agent:{sid}");
+        if let Some(key) = SecretStore::load_shared().get(&name).filter(|v| !v.trim().is_empty()) {
+            return Some(key);
+        }
+        // 예전에 작업 폴더에 저장한 키 — 쓰는 김에 공용으로 옮긴다. 공용 파일을 읽을 수 없으면 옮기지 않고 그 키만 쓴다.
+        let old = folder_agent_key(sid, cwd);
+        let mut key = old.clone();
+        let copied = SecretStore::update_at_file(&crate::session::shared_secrets_path(), |shared| {
+            // 잠근 뒤 다시 본다 — 그 사이 저장되거나 지워졌을 수 있다.
+            if let Some(newer) = shared.get(&name).filter(|v| !v.trim().is_empty()) {
+                key = Some(newer);
+            } else if shared.get(&deleted_mark(sid)).is_some() {
+                key = None;
+            } else if let Some(old) = &old {
+                shared.set(&name, old);
+                return true;
+            }
+            false
+        });
+        if let (Err(e), Some(_)) = (copied, &old) {
+            eprintln!("[secrets] could not copy an agent key to the shared store: {e}");
+        }
+        return key;
     }
     None
 }
 
 /// 에이전트 API 키를 OS DPAPI 암호화 저장소(`SecretStore`)에 안전하게 보관하고 `keychain:<id>` 참조 문자열을 반환한다.
-pub fn save_agent_secret(cwd: &Path, secret_id: &str, raw_key: &str) -> Result<String, String> {
+pub fn save_agent_secret(_cwd: &Path, secret_id: &str, raw_key: &str) -> Result<String, String> {
     let sid = secret_id.trim();
     if sid.is_empty() {
         return Err("secret_id is required".to_string());
     }
-    let mut store = SecretStore::load(cwd);
-    let storage_key = format!("agent:{sid}");
-    if raw_key.trim().is_empty() {
-        store.remove(&storage_key);
+    let saved = if raw_key.trim().is_empty() {
+        forget_agent_keys(&[sid.to_string()])
     } else {
-        store.set(&storage_key, raw_key.trim());
-    }
-    store
-        .save(cwd)
+        SecretStore::update_at_file(&crate::session::shared_secrets_path(), |shared| {
+            shared.set(&format!("agent:{sid}"), raw_key.trim());
+            shared.remove(&deleted_mark(sid));
+            true
+        })
+    };
+    saved
         .map_err(|e| crate::i18n::tr(&format!("SecretStore 저장 실패: {e}"), &format!("Failed to save to SecretStore: {e}")))?;
     if raw_key.trim().is_empty() {
         Ok(String::new())
@@ -1801,7 +1928,7 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
     }
 
     // 커밋 있는 git 인가 — 워크트리로 일하는 에이전트가 있을 때만 한 번 확인한다(턴마다 git 을 여러 번 부르지 않는다).
-    let git_head = auto_subs.iter().any(|s| s.tool_access == ToolAccess::ReadWrite).then(|| crate::multiedit::rev_parse(cwd, "HEAD").is_some()).unwrap_or(false);
+    let git_head = auto_subs.iter().any(|s| s.tool_access == ToolAccess::ReadWrite).then(|| crate::multiedit::may_use_worktree(cwd)).unwrap_or(false);
     let mut catalog_lines = Vec::new();
     let mut id_enum = Vec::new();
     for sub in &auto_subs {
@@ -2026,7 +2153,7 @@ fn as_worktree_writer_call(cfg: &AgentsConfig, name: &mut String, input: &mut Va
     }) else {
         return false;
     };
-    if crate::multiedit::rev_parse(cwd, "HEAD").is_none() {
+    if !crate::multiedit::may_use_worktree(cwd) {
         return false;
     }
     let text = |keys: &[&str]| keys.iter().find_map(|k| input[*k].as_str().filter(|v| !v.trim().is_empty())).unwrap_or("").to_string();
@@ -2096,7 +2223,7 @@ fn wants_worktree_delegate(cfg: &AgentsConfig, input: &Value, cwd: &Path) -> boo
             && s.server.inherit_main
             && !s.a2a.transport.eq_ignore_ascii_case("a2a_remote")
     });
-    inherits && crate::multiedit::rev_parse(cwd, "HEAD").is_some()
+    inherits && crate::multiedit::may_use_worktree(cwd)
 }
 
 /// 2단계 로딩(실행 단계): 호출된 하위 에이전트에 바인딩된 활성 Skill 본문(`priority` 순)과 `required_tools` 를 주입.
@@ -3863,8 +3990,8 @@ async fn invoke_sub_agent_inner(
     let mut last_err = String::new();
     if missing_input {
         last_err = crate::i18n::tr(
-            "입력 이미지를 이미지 서버로 보내지 못했습니다 — 원격 서버라면 이 에이전트의 visionInput 을 on 으로 하고, 이미지는 10 MiB 이하의 png/jpg/webp 여야 합니다. 글자만으로 새로 그리지 않았습니다.",
-            "The input image could not be sent to the image server — for a remote server set this agent's visionInput to on, and use a png/jpg/webp of at most 10 MiB. Nothing was drawn from the text alone.",
+            "입력 이미지를 이미지 서버로 보내지 못했습니다 — 원격 서버라면 이 에이전트의 visionInput 을 on 으로 하고, 이미지는 읽을 수 있는 그림 파일(64 MiB 이하의 png/jpg/webp/gif/bmp/tiff/ico)이어야 합니다. 글자만으로 새로 그리지 않았습니다.",
+            "The input image could not be sent to the image server — for a remote server set this agent's visionInput to on, and use a readable picture (png/jpg/webp/gif/bmp/tiff/ico, at most 64 MiB). Nothing was drawn from the text alone.",
         );
     }
     let max_attempts = if missing_input { 0 } else { max_attempts };
@@ -4121,11 +4248,8 @@ fn dropped_images_note(paths: &[String]) -> Option<String> {
             let name = Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
             if i >= MAX_SUB_AGENT_IMAGES {
                 Some(crate::i18n::tr(&format!("{name}(한 번에 {MAX_SUB_AGENT_IMAGES}장까지)"), &format!("{name} (at most {MAX_SUB_AGENT_IMAGES} per call)")))
-            } else if crate::provider::load_image(Path::new(path)).is_none() {
-                Some(crate::i18n::tr(
-                    &format!("{name}(없거나 비었거나 10 MiB 초과이거나 png·jpg·webp·gif 가 아님)"),
-                    &format!("{name} (missing, empty, over 10 MiB, or not png/jpg/webp/gif)"),
-                ))
+            } else if let Some(why) = crate::provider::image_problem(Path::new(path)) {
+                Some(format!("{name} ({})", why.trim_end_matches('.')))
             } else {
                 None
             }
@@ -4536,8 +4660,8 @@ async fn invoke_sub_agent_with_mcp_tools(
                             return None;
                         }
                         let why = crate::i18n::tr(
-                            &format!("'{srv_name}.{real_name}': 승인이 필요한 MCP 호출인데 하위 에이전트는 승인을 물을 수 없어 부르지 않았습니다 (RUN/AUTO 모드로 실행하거나, 메인 에이전트에서 \"항상 허용\"한 도구만 부를 수 있습니다)"),
-                            &format!("'{srv_name}.{real_name}': this MCP call needs approval and a sub-agent cannot ask for it, so it was not made (run in RUN/AUTO mode, or allow the tool \"always\" in the main agent)"),
+                            &format!("'{srv_name}.{real_name}': 승인이 필요한 MCP 호출인데 하위 에이전트는 승인을 물을 수 없어 부르지 않았습니다 (RUN/AUTO 모드로 실행하거나, 메인 에이전트에서 \"항상 허용\"한 도구만 부를 수 있습니다. RUN 에서 설정 run.confirmCritical 을 켰으면 MCP 호출도 승인이 필요합니다)"),
+                            &format!("'{srv_name}.{real_name}': this MCP call needs approval and a sub-agent cannot ask for it, so it was not made (run in RUN/AUTO mode, or allow the tool \"always\" in the main agent; with the run.confirmCritical setting on, RUN asks before MCP calls too)"),
                         );
                         if !problems.contains(&why) {
                             problems.push(why.clone());
@@ -4815,7 +4939,7 @@ async fn call_agent_server_once(
                 body["options"]["top_k"] = json!(server.top_k);
             }
             let mut req = client.post(&url).timeout(whole_request_timeout).json(&body);
-            if let Some(key) = api_key {
+            if let Some(key) = &api_key {
                 req = req.header("Authorization", format!("Bearer {key}"));
             }
             let resp = tokio::select! {
@@ -4832,7 +4956,7 @@ async fn call_agent_server_once(
                     r = crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES) => r.unwrap_or_default(),
                     _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
                 };
-                return Err(http_failure_message(code, &url, &txt));
+                return Err(http_failure_message(code, &url, &crate::provider::hide_key(txt, api_key.as_deref())));
             }
             let val: Value = tokio::select! {
                 r = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES) => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
@@ -4860,7 +4984,7 @@ async fn call_agent_server_once(
                 .timeout(whole_request_timeout)
                 .header("anthropic-version", "2023-06-01")
                 .json(&body);
-            if let Some(key) = api_key {
+            if let Some(key) = &api_key {
                 req = req.header("x-api-key", key);
             }
             let resp = tokio::select! {
@@ -4877,7 +5001,7 @@ async fn call_agent_server_once(
                     r = crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES) => r.unwrap_or_default(),
                     _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
                 };
-                return Err(http_failure_message(code, &url, &txt));
+                return Err(http_failure_message(code, &url, &crate::provider::hide_key(txt, api_key.as_deref())));
             }
             let val: Value = tokio::select! {
                 r = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES) => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
@@ -4931,7 +5055,7 @@ async fn call_agent_server_once(
                     r = crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES) => r.unwrap_or_default(),
                     _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
                 };
-                return Err(http_failure_message(code, &url, &txt));
+                return Err(http_failure_message(code, &url, &crate::provider::hide_key(txt, api_key.as_deref())));
             }
             let val: Value = tokio::select! {
                 r = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES) => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
@@ -5073,7 +5197,7 @@ async fn send_openai_compat_streamed(
             r = tokio::time::timeout(req_timeout, crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES)) => r.ok().and_then(Result::ok).unwrap_or_default(),
             _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
         };
-        return Err(http_failure_message(code, &url, &txt));
+        return Err(http_failure_message(code, &url, &crate::provider::hide_key(txt, api_key)));
     }
     let is_sse = resp
         .headers()
@@ -6133,6 +6257,136 @@ required_tools:
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+
+    /// 49차 BUG-047: 키는 모든 작업 폴더에서 듣고, 예전 폴더별 키도 읽어 공용으로 옮기며, 지우면 다 지워진다.
+    #[test]
+    fn agent_keys_work_in_every_folder_and_leave_with_the_agent() {
+        let base = temp_ws("keys");
+        let _g = crate::session::TestRootGuard::set(&base.join("data"));
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let folder_key = |ws: &Path, name: &str, value: &str| {
+            let mut store = SecretStore::load(ws);
+            store.set(name, value);
+            store.save(ws).unwrap();
+        };
+        // 새로 저장한 키.
+        let kref = save_agent_secret(&a, "one", "KEY-ONE").unwrap();
+        assert_eq!(resolve_api_key(&kref, &b).as_deref(), Some("KEY-ONE"));
+        // 1.4.10 이 폴더 A 에만 둔 키 — A 에서 쓰면 B 에서도 듣는다. 더 새 공용 키는 덮지 않는다.
+        folder_key(&a, "agent:two", "OLD-TWO");
+        assert_eq!(resolve_api_key("keychain:two", &b).as_deref(), Some("OLD-TWO"));
+        assert_eq!(SecretStore::load_shared().get("agent:two").as_deref(), Some("OLD-TWO"));
+        folder_key(&b, "agent:one", "STALE");
+        assert_eq!(resolve_api_key("keychain:one", &b).as_deref(), Some("KEY-ONE"));
+        // 키를 지우면 폴더에 남은 예전 키도 되살아나지 않는다.
+        save_agent_secret(&a, "one", "").unwrap();
+        assert_eq!(resolve_api_key("keychain:one", &b), None);
+        // 에이전트를 지우고 저장하면 그 키도 지워진다. 다른 에이전트가 함께 쓰는 키는 남는다.
+        let sub = |id: &str, key_ref: &str| SubAgentConfig {
+            id: id.into(),
+            name: id.into(),
+            server: AgentServerConfig { base_url: "https://api.example.com/v1".into(), api_key_ref: key_ref.into(), model_id: "m".into(), ..Default::default() },
+            ..Default::default()
+        };
+        save_agent_secret(&a, "copied", "KEY-SHARED").unwrap();
+        folder_key(&b, "agent:two", "OLD-TWO");
+        let mut cfg = AgentsConfig::default();
+        cfg.sub_agents = vec![sub("two", "keychain:two"), sub("copied", "keychain:copied"), sub("twin", "keychain:copied")];
+        save_agents_config(&b, &cfg).unwrap();
+        cfg.sub_agents.retain(|s| s.id == "twin");
+        save_agents_config(&a, &cfg).unwrap();
+        assert_eq!(resolve_api_key("keychain:two", &a), None);
+        assert_eq!(resolve_api_key("keychain:two", &b), None);
+        assert_eq!(resolve_api_key("keychain:copied", &b).as_deref(), Some("KEY-SHARED"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_newest_folder_key_is_migrated_and_a_deleted_key_stays_deleted() {
+        let base = temp_ws("newest");
+        let _g = crate::session::TestRootGuard::set(&base.join("data"));
+        let (a, b, c) = (base.join("a"), base.join("b"), base.join("c"));
+        let stored = |ws: &Path, value: &str, days_ago: u64| {
+            std::fs::create_dir_all(ws).unwrap();
+            let mut store = SecretStore::load(ws);
+            store.set("agent:one", value);
+            store.save(ws).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(SecretStore::file_for(ws)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(days_ago * 86_400)).unwrap();
+        };
+        stored(&a, "KEY-OLD", 30);
+        stored(&b, "KEY-NEW", 1);
+        // 옮겨진 적 없는 예전 위치의 키(작업 폴더 안).
+        std::fs::create_dir_all(c.join(".connect-code")).unwrap();
+        std::fs::copy(SecretStore::file_for(&a), c.join(".connect-code").join("secrets.json")).unwrap();
+        // 예전 키를 둔 폴더에서 처음 써도 가장 최근 것을 옮긴다.
+        assert_eq!(resolve_api_key("keychain:one", &a).as_deref(), Some("KEY-NEW"));
+        save_agent_secret(&a, "one", "").unwrap();
+        for ws in [&a, &b, &c] {
+            assert_eq!(resolve_api_key("keychain:one", ws), None, "{}", ws.display());
+        }
+        save_agent_secret(&a, "one", "KEY-AGAIN").unwrap();
+        assert_eq!(resolve_api_key("keychain:one", &c).as_deref(), Some("KEY-AGAIN"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_unreadable_shared_secrets_file_is_never_overwritten() {
+        let base = temp_ws("damaged");
+        let _g = crate::session::TestRootGuard::set(&base.join("data"));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut folder = SecretStore::load(&ws);
+        folder.set("agent:one", "FOLDER-KEY");
+        folder.save(&ws).unwrap();
+        let shared = crate::session::shared_secrets_path();
+        let check = |damaged: &str| {
+            assert!(save_agent_secret(&ws, "two", "KEY-TWO").is_err(), "{damaged}");
+            assert!(save_agent_secret(&ws, "one", "").is_err(), "{damaged}");
+            assert_eq!(resolve_api_key("keychain:one", &ws).as_deref(), Some("FOLDER-KEY"), "{damaged}");
+        };
+        std::fs::write(&shared, "{ \"apiKey\": ").unwrap();
+        check("damaged");
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "{ \"apiKey\": ");
+        // 다른 프로그램이 잠깐 붙잡고 있는 동안.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut store = SecretStore::new();
+            store.set("apiKey", "APP-KEY");
+            store.save_at_file(&shared).unwrap();
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&shared).unwrap();
+            check("locked");
+            drop(held);
+            assert_eq!(SecretStore::load_at_file(&shared).api_key().as_deref(), Some("APP-KEY"));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keys_saved_at_the_same_time_are_all_kept() {
+        let base = temp_ws("parallel");
+        let file = base.join("secrets.json");
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let file = &file;
+                scope.spawn(move || {
+                    SecretStore::update_at_file(file, |store| {
+                        // 겹치면 서로 덮어쓰도록 읽은 뒤 잠깐 머문다.
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        store.set(&format!("agent:{i}"), "K");
+                        true
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let store = SecretStore::load_at_file(&file);
+        assert!((0..8).all(|i| store.get(&format!("agent:{i}")).is_some()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn save_load_and_secret_keychain_roundtrip() {

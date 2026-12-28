@@ -24,12 +24,29 @@ fn read_cfg(config_file: &str) -> Value {
 
 // ── C-1: MCP 서버 대시보드 ───────────────────────────────────────────────────
 
+/// 옛 자리의 서버까지 한 목록에 모은 설정 — 보기 · 저장 · 켜고 끄기 · 지우기 · 연결 시험이 같은 것을 본다.
+fn read_mcp_cfg(config_file: &str) -> Value {
+    let mut cfg = read_cfg(config_file);
+    connect_engine::config::gather_legacy_mcp_servers(&mut cfg);
+    cfg
+}
+
+/// 목록의 항목이 가리키는 서버 이름 — 없으면 빈 글자.
+fn server_name(server: &Value) -> &str {
+    server["name"].as_str().or_else(|| server["id"].as_str()).unwrap_or("").trim()
+}
+
+/// 엔진이 읽는 모습 — 옛 표기(`type` · `disabled` · `timeout`)까지 푼 값.
+fn parsed_server(server: &Value) -> Option<connect_engine::mcp::McpServerConfig> {
+    connect_engine::mcp::McpServerConfig::from_flexible_value(server, None, None)
+}
+
 pub fn mcp_view(config_file: &str) -> Value {
     mcp_view_with_workspace(config_file, None)
 }
 
 pub fn mcp_view_with_workspace(config_file: &str, workspace: Option<&str>) -> Value {
-    let cfg = read_cfg(config_file);
+    let cfg = read_mcp_cfg(config_file);
     let enabled = cfg["integrations"]["mcp"]["enabled"].as_bool().unwrap_or(true);
     let default_timeout = cfg["integrations"]["mcp"]["defaultRequestTimeoutMs"]
         .as_u64()
@@ -48,15 +65,13 @@ pub fn mcp_view_with_workspace(config_file: &str, workspace: Option<&str>) -> Va
     let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut servers: Vec<Value> = raw_servers
         .iter()
+        .filter(|s| !server_name(s).is_empty())
         .map(|s| {
-            let name = s["name"]
-                .as_str()
-                .or_else(|| s["id"].as_str())
-                .unwrap_or("")
-                .to_string();
+            let name = server_name(s).to_string();
             seen_names.insert(name.to_lowercase());
-            let transport = s["transport"].as_str().unwrap_or("stdio");
-            let srv_enabled = s["enabled"].as_bool().unwrap_or(true);
+            let parsed = parsed_server(s);
+            let transport = parsed.as_ref().map(|p| p.transport.as_str()).or_else(|| s["transport"].as_str()).unwrap_or("stdio");
+            let srv_enabled = parsed.as_ref().map(|p| p.enabled).or_else(|| s["enabled"].as_bool()).unwrap_or(true);
             let raw_state = mgr.state(&name).as_str();
             let state = if !srv_enabled {
                 "disabled".to_string()
@@ -83,6 +98,15 @@ pub fn mcp_view_with_workspace(config_file: &str, workspace: Option<&str>) -> Va
                         obj.insert(kv_key.into(), Value::Object(map));
                     }
                 }
+                // 파일의 값 그대로 온 항목이라 비밀 이름의 칸이 있을 수 있다.
+                for (key, val) in obj.iter_mut() {
+                    if crate::is_secret_key(key) {
+                        *val = json!(MASKED);
+                    }
+                }
+                if let Some(timeout) = parsed.as_ref().and_then(|p| p.request_timeout_ms) {
+                    obj.insert("requestTimeoutMs".into(), json!(timeout));
+                }
                 obj.insert("name".into(), json!(name));
                 obj.insert("transport".into(), json!(transport));
                 obj.insert("enabled".into(), json!(srv_enabled));
@@ -97,11 +121,10 @@ pub fn mcp_view_with_workspace(config_file: &str, workspace: Option<&str>) -> Va
         .collect();
 
     if let Some(ws) = workspace.filter(|w| !w.trim().is_empty()) {
-        let include_global = connect_engine::claude_compat::auto_load_global_claude_plugins(&cfg);
         for entry in connect_engine::claude_compat::discover_claude_mcp_servers_scoped(
             Path::new(ws),
             None,
-            include_global,
+            connect_engine::claude_compat::Scope::of(&cfg),
         ) {
             if !seen_names.insert(entry.config.name.to_lowercase()) {
                 continue;
@@ -258,7 +281,7 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
     let _guard = crate::config_file::lock();
     // D-2(QA 3차): 손상된 config.json 을 빈 설정으로 덮어쓰지 않는다.
     crate::ensure_config_writable(config_file)?;
-    let mut cfg = read_cfg(config_file);
+    let mut cfg = read_mcp_cfg(config_file);
     if !cfg["integrations"].is_object() {
         cfg["integrations"] = json!({});
     }
@@ -303,7 +326,10 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
     });
     let before = existing.clone().unwrap_or_else(|| json!({}));
     // 보내지 않은 켜짐 상태는 저장돼 있던 대로 둔다 — 꺼 둔 서버를 고쳤다고 켜지 않는다.
-    let enabled = requested_enabled.or_else(|| before["enabled"].as_bool()).unwrap_or(true);
+    let enabled = requested_enabled
+        .or_else(|| parsed_server(&before).map(|p| p.enabled))
+        .or_else(|| before["enabled"].as_bool())
+        .unwrap_or(true);
     let mut entry = existing.unwrap_or_else(|| json!({}));
     if !entry.is_object() {
         entry = json!({});
@@ -320,7 +346,9 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
     } else if m.get("requestTimeoutMs").is_some_and(Value::is_null) {
         // 화면에서 칸을 비웠다 — 기본값으로 돌아간다.
         if let Some(obj) = entry.as_object_mut() {
-            obj.remove("requestTimeoutMs");
+            for alias in ["requestTimeoutMs", "timeoutMs", "timeout"] {
+                obj.remove(alias);
+            }
         }
     }
     for extra in ["env", "headers", "cwd", "label"] {
@@ -332,6 +360,9 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
     }
     servers.push(entry);
     cfg["integrations"]["mcp"]["servers"] = Value::Array(servers);
+    for changed in [orig, name].into_iter().filter(|changed| !changed.is_empty()) {
+        connect_engine::config::forget_legacy_mcp_server(&mut cfg, changed);
+    }
     crate::config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
     drop(_guard);
     Ok(mcp_view(config_file))
@@ -340,15 +371,15 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
 pub fn mcp_toggle_server(config_file: &str, name: &str, enabled: bool) -> Result<Value, String> {
     let _guard = crate::config_file::lock();
     crate::ensure_config_writable(config_file)?;
-    let mut cfg = read_cfg(config_file);
+    let mut cfg = read_mcp_cfg(config_file);
     if let Some(servers) = cfg["integrations"]["mcp"]["servers"].as_array_mut() {
         for s in servers.iter_mut() {
-            let n = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("").trim();
-            if n.eq_ignore_ascii_case(name.trim()) {
+            if server_name(s).eq_ignore_ascii_case(name.trim()) {
                 s["enabled"] = json!(enabled);
             }
         }
     }
+    connect_engine::config::forget_legacy_mcp_server(&mut cfg, name);
     crate::config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
     drop(_guard);
     Ok(mcp_view(config_file))
@@ -373,13 +404,11 @@ pub fn mcp_set_global_enabled(config_file: &str, enabled: bool) -> Result<Value,
 pub fn mcp_delete_server(config_file: &str, name: &str) -> Result<Value, String> {
     let _guard = crate::config_file::lock();
     crate::ensure_config_writable(config_file)?;
-    let mut cfg = read_cfg(config_file);
+    let mut cfg = read_mcp_cfg(config_file);
     if let Some(servers) = cfg["integrations"]["mcp"]["servers"].as_array_mut() {
-        servers.retain(|s| {
-            let n = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("").trim();
-            !n.eq_ignore_ascii_case(name.trim())
-        });
+        servers.retain(|s| !server_name(s).eq_ignore_ascii_case(name.trim()));
     }
+    connect_engine::config::forget_legacy_mcp_server(&mut cfg, name);
     crate::config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
     drop(_guard);
     Ok(mcp_view(config_file))
@@ -388,7 +417,7 @@ pub fn mcp_delete_server(config_file: &str, name: &str) -> Result<Value, String>
 /// 지정한 MCP 서버에 실제로 연결(`McpManager::connect`)하여 도구 목록을 조회한 뒤 종료한다.
 /// Claude Code 호환 계층(`.mcp.json`, `~/.claude.json`, 플러그인/등록 애드온)의 MCP 서버도 함께 지원한다.
 pub fn mcp_test_server(config_file: &str, workspace: &str, name: &str) -> Value {
-    let mut cfg = read_cfg(config_file);
+    let mut cfg = read_mcp_cfg(config_file);
     // R-04: 이 설정 파일의 승인 정책(`tools.requireExecApproval`)을 따른다 — `Settings::load` 를 거치지 않는 경로다.
     connect_engine::exec_trust::sync_require_exec_approval(&cfg);
     // 비활성(enabled: false) 상태의 서버도 연결 테스트 시에는 임시로 활성 복사본에서 프로브할 수 있게 허용한다.
@@ -485,6 +514,29 @@ pub fn mcp_test_server(config_file: &str, workspace: &str, name: &str) -> Value 
 // 이 화면은 `BrainVault::load`(2 만)를 그대로 써서 두 갈래를 따로 보여 준다 — `.md` 노트가
 // 목록에 두 번 나오지 않는다.
 
+/// 49차 BUG-055: `secondBrain.path` 를 정한 뒤에도 기본 폴더에 남아 있는 노트 — 목록 경로 앞의 접두사.
+const DEFAULT_NOTE_PREFIX: &str = "default:";
+
+fn default_vault_root(workspace: &str) -> PathBuf {
+    connect_engine::storage::root(Path::new(workspace)).join("brain")
+}
+
+/// 목록의 경로가 가리키는 볼트와 그 안의 상대 경로.
+fn note_location<'a>(config_file: &str, workspace: &str, rel_path: &'a str) -> (PathBuf, &'a str, &'static str) {
+    match rel_path.strip_prefix(DEFAULT_NOTE_PREFIX) {
+        Some(rest) => (default_vault_root(workspace), rest, DEFAULT_NOTE_PREFIX),
+        None => (resolve_vault_root(config_file, workspace), rel_path, ""),
+    }
+}
+
+/// 목록의 경로 → 엔진이 쓰는 페이지 id.
+fn page_id(rel_path: &str) -> String {
+    match rel_path.strip_prefix(DEFAULT_NOTE_PREFIX) {
+        Some(rest) => format!("md-default:{rest}"),
+        None => format!("md:{rel_path}"),
+    }
+}
+
 fn resolve_vault_root(config_file: &str, workspace: &str) -> PathBuf {
     let cfg = read_cfg(config_file);
     let configured = cfg
@@ -496,7 +548,7 @@ fn resolve_vault_root(config_file: &str, workspace: &str) -> PathBuf {
     if !configured.is_empty() {
         PathBuf::from(configured)
     } else {
-        connect_engine::storage::root(Path::new(workspace)).join("brain")
+        default_vault_root(workspace)
     }
 }
 
@@ -530,13 +582,60 @@ fn brain_notes_view_within(config_file: &str, workspace: &str, query: &str, budg
     // 폴더의 노트가 목록에도 검색에도 나오지 않았다(Obsidian 볼트는 흔히 더 깊다). 상한을
     // 넉넉히 올리고, 그래도 상한에 걸리면 `truncated` 로 화면에 알린다.
     let mut scan = MdScan { deadline: Instant::now().checked_add(budget), ..MdScan::default() };
+    // 예전 노트를 페이지와 맞춰 보는 일도 같은 시간 한도 안에서 한다(느린 볼트에서 목록이 붙잡히지 않게).
+    let (matched, matching) = std::sync::mpsc::channel();
+    {
+        let (workspace, root) = (PathBuf::from(workspace), root.clone());
+        std::thread::spawn(move || {
+            let _ = matched.send(connect_engine::brain::BrainVault::load_concepts(&workspace, &root));
+        });
+    }
     if root.is_dir() {
         scan_md(&root, &root, 0, &q, &mut scan);
     }
     let mut notes = std::mem::take(&mut scan.notes);
 
-    // 2) 작업공간 BrainVault(vault.json) 개념 노트도 함께 포함
-    let vault = connect_engine::brain::BrainVault::load(Path::new(workspace));
+    // 경로를 따로 정했으면 기본 폴더에 남은 노트도 보인다(그 자리에서 읽고 고친다).
+    let fallback = default_vault_root(workspace);
+    let (real_root, real_fallback) = (connect_engine::brain::real_path(&root), connect_engine::brain::real_path(&fallback));
+    if real_fallback != real_root && fallback.is_dir() {
+        scan_md(&fallback, &fallback, 0, &q, &mut scan);
+        for mut note in std::mem::take(&mut scan.notes) {
+            let rel = note["relPath"].as_str().unwrap_or_default().to_string();
+            if real_fallback.join(&rel).starts_with(&real_root) {
+                continue;
+            }
+            let prefixed = format!("{DEFAULT_NOTE_PREFIX}{rel}");
+            note["id"] = json!(prefixed);
+            note["relPath"] = json!(prefixed);
+            notes.push(note);
+        }
+    }
+
+    // 2) 작업공간 BrainVault(vault.json) 개념 노트도 함께 포함 — 같은 노트의 `.md` 페이지가 위에 있으면 뺀다(49차 BUG-054)
+    let left = scan.deadline.map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()));
+    let vault = matching.recv_timeout(left).unwrap_or_else(|_| {
+        // 다 맞춰 보지 못하면 항목을 그대로 보인다.
+        scan.time_limited = true;
+        connect_engine::brain::BrainVault::load(Path::new(workspace))
+    });
+    // 고친 항목보다 낡은 페이지는 목록에서 뺀다.
+    notes.retain(|note| !vault.stale_pages().contains(&page_id(note["relPath"].as_str().unwrap_or_default())));
+    // 항목을 대신하는 페이지는 항목의 제목 · 태그로 보이고 그것으로도 찾는다.
+    for (id, (title, tags)) in vault.adopted_pages() {
+        let rel = match id.strip_prefix("md-default:") {
+            Some(rest) => format!("{DEFAULT_NOTE_PREFIX}{rest}"),
+            None => id.trim_start_matches("md:").to_string(),
+        };
+        if let Some(note) = notes.iter_mut().find(|note| note["relPath"] == rel.as_str()) {
+            note["title"] = json!(title);
+            note["tags"] = json!(tags);
+        } else if !q.is_empty() && std::iter::once(title).chain(tags).any(|text| text.to_lowercase().contains(&q)) {
+            let (folder, inside, _) = note_location(config_file, workspace, &rel);
+            let content = read_text_capped(&folder.join(inside), NOTE_SCAN_BYTES).unwrap_or_default();
+            notes.push(json!({ "kind": "markdown", "id": rel, "relPath": rel, "title": title, "tags": tags, "excerpt": excerpt_of(&content), "size": content.len() }));
+        }
+    }
     if q.is_empty() {
         for n in vault.recent(50) {
             notes.push(json!({
@@ -603,6 +702,19 @@ impl MdScan {
     }
 }
 
+/// 목록에 보이는 발췌 — 제목 줄과 빈 줄을 뺀 첫 두 줄.
+fn excerpt_of(content: &str) -> String {
+    content
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(140)
+        .collect()
+}
+
 fn scan_md(root: &Path, dir: &Path, depth: usize, q: &str, scan: &mut MdScan) {
     if depth > BRAIN_SCAN_MAX_DEPTH {
         scan.depth_limited = true;
@@ -650,15 +762,7 @@ fn scan_md(root: &Path, dir: &Path, depth: usize, q: &str, scan: &mut MdScan) {
                 scan.count_limited = true;
                 return;
             }
-            let excerpt: String = content
-                .lines()
-                .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(140)
-                .collect();
+            let excerpt = excerpt_of(&content);
             scan.notes.push(json!({
                 "kind": "markdown",
                 "id": rel,
@@ -686,10 +790,10 @@ pub fn brain_read_note(config_file: &str, workspace: &str, rel_path: &str) -> Re
             "content": note.body,
         }));
     }
-    let root = resolve_vault_root(config_file, workspace);
+    let (root, inner, _) = note_location(config_file, workspace, rel_path);
     let canon_root = std::fs::canonicalize(&root)
         .map_err(|_| tr!("볼트 폴더를 찾을 수 없습니다: {}", "Vault folder not found: {}", root.display()))?;
-    let target = canon_root.join(rel_path.trim_start_matches(['/', '\\']));
+    let target = canon_root.join(inner.trim_start_matches(['/', '\\']));
     let canon = std::fs::canonicalize(&target)
         .map_err(|_| tr!("노트 파일을 찾을 수 없습니다: {rel_path}", "Note file not found: {rel_path}"))?;
     if !canon.starts_with(&canon_root) {
@@ -714,7 +818,15 @@ pub fn brain_read_note(config_file: &str, workspace: &str, rel_path: &str) -> Re
             NOTE_READ_BYTES / (1024 * 1024)
         ));
     }
-    let content = std::fs::read_to_string(&canon).map_err(|e| e.to_string())?;
+    let content = std::fs::read_to_string(&canon).map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => tr!(
+            "UTF-8 로 저장한 글이 아니어서 읽지 못했습니다(UTF-16 이나 한글 ANSI 파일일 수 있습니다). 메모장 같은 편집기에서 UTF-8 로 다시 저장한 뒤 여세요.",
+            "This note is not saved as UTF-8 (it may be UTF-16 or an ANSI file), so it could not be read. Save it again as UTF-8 in an editor such as Notepad, then open it."
+        ),
+        _ => e.to_string(),
+    })?;
+    // BOM 은 글이 아니다 — 저장할 때 파일의 것을 다시 붙인다(`keep_format`).
+    let content = content.trim_start_matches('\u{feff}');
     Ok(json!({
         "ok": true,
         "kind": "markdown",
@@ -766,12 +878,12 @@ pub fn brain_save_note(
         } else {
             incoming
         };
-        if !vault.update(vid, title, &tags, content) {
+        if !vault.update(vid, title, &tags, content).map_err(|e| tr!("노트 저장 실패: {e}", "Could not save the note: {e}"))? {
             return Err(tr!("노트를 찾을 수 없습니다: {vid}", "Note not found: {vid}"));
         }
-        return Ok(json!({ "ok": true, "kind": "vault", "relPath": rel_path }));
+        return Ok(json!({ "ok": true, "kind": "vault", "relPath": rel_path, "content": content }));
     }
-    let root = resolve_vault_root(config_file, workspace);
+    let (root, rel_path, prefix) = note_location(config_file, workspace, rel_path);
     std::fs::create_dir_all(&root).map_err(|e| tr!("볼트 폴더 생성 실패: {e}", "Could not create the vault folder: {e}"))?;
     let rel_clean = rel_path.trim();
     if crate::workspace_ops::climbs_up(rel_clean) {
@@ -823,8 +935,6 @@ pub fn brain_save_note(
             as_given.trim_start_matches('/').to_string()
         } else {
             let safe_rel = sanitize_name(&as_given);
-            // 다듬어서 이름이 바뀌었는데 그 이름의 노트가 이미 있으면 덮어쓰지 않는다.
-            let renamed = safe_rel != as_given;
             let stem = if safe_rel.is_empty() {
                 format!("note-{}", connect_engine::session::epoch_secs())
             } else {
@@ -835,7 +945,8 @@ pub fn brain_save_note(
             } else {
                 format!("{stem}.md")
             };
-            if renamed { unused_note_name(&root, candidate) } else { candidate }
+            // 연 노트가 아닌 이름으로 만들 때는 있는 노트를 덮어쓰지 않는다 — 다듬거나 확장자를 붙인 이름도 그렇다.
+            unused_note_name(&root, candidate)
         }
     };
     // R-06: Windows 장치 이름(`CON.md` …)과 끝 점·공백·금지 문자는 일반 도구로 지울 수 없는 파일이 된다.
@@ -861,17 +972,321 @@ pub fn brain_save_note(
     if real_parent.as_deref().is_some_and(escapes) || real_target.as_deref().is_some_and(escapes) {
         return Err(escape_msg());
     }
-    // RD5-1(실행 QA 5차 2026-12-03): 머리말(`---` YAML frontmatter)로 시작하는 노트 앞에
-    // `# 제목` 을 붙이면 `---` 가 첫 줄이 아니게 되어 Obsidian 등이 머리말로 읽지 않는다 —
-    // 저장할 때마다 태그·속성이 본문 글자로 바뀌었다. 머리말이 있으면 손대지 않는다.
-    let body = note_body(title, content);
+    // 있는 노트는 사용자가 고친 것만 바꾼다 — 줄 끝·BOM 은 파일의 것을 지키고 제목 줄을 더하지 않는다(49차 BUG-056).
+    // 새 노트만 제목 줄을 붙인다(머리말로 시작하면 그대로 — RD5-1).
+    let body = if target.is_file() {
+        let old = std::fs::read(&target).map_err(|e| unreadable_note(&filename, &e.to_string()))?;
+        // 다른 프로그램이 UTF-16 · CP949 로 다시 저장한 파일을 덮으면 그 글이 사라진다.
+        if let Err(e) = std::str::from_utf8(&old) {
+            return Err(unreadable_note(&filename, &e.to_string()));
+        }
+        keep_format(&old, &keep_heading(&String::from_utf8_lossy(&old), content))
+    } else {
+        note_body(title, content)
+    };
     connect_engine::storage::atomic_write(&target, body.as_bytes()).map_err(|e| tr!("노트 저장 실패: {e}", "Could not save the note: {e}"))?;
     let clean_target = crate::workspace_ops::strip_verbatim_prefix(&target);
     Ok(json!({
         "ok": true,
-        "relPath": filename.replace('\\', "/"),
+        "relPath": format!("{prefix}{}", filename.replace('\\', "/")),
         "path": clean_target.to_string_lossy(),
+        // 화면이 다음 비교의 기준으로 쓰는, 실제로 적은 글.
+        "content": body.trim_start_matches('\u{feff}'),
     }))
+}
+
+fn unreadable_note(rel_path: &str, why: &str) -> String {
+    tr!(
+        "노트 파일을 읽지 못해 저장하지 않았습니다: {rel_path}. 다른 프로그램이 글자 형식(UTF-16 · CP949)을 바꿨을 수 있습니다. UTF-8 로 저장한 뒤 다시 열어 주세요. ({why})",
+        "Not saved: the note file cannot be read: {rel_path}. Another program may have changed its encoding (UTF-16, CP949). Save it as UTF-8 and open it again. ({why})"
+    )
+}
+
+/// 화면이 새 노트에 채워 둔 빈 제목 줄(`# `)이 파일의 제목 줄을 지우지 않게, 그 자리에는 파일의 제목을 둔다.
+fn keep_heading(old: &str, edited: &str) -> String {
+    let first = |text: &str| text.trim_start_matches('\u{feff}').lines().find(|l| !l.trim().is_empty()).map(str::to_string);
+    let (Some(kept), Some(new)) = (first(old), first(edited)) else { return edited.to_string() };
+    if new.trim() == "#" && kept.trim_start().starts_with("# ") {
+        edited.replacen(new.as_str(), kept.trim_end(), 1)
+    } else {
+        edited.to_string()
+    }
+}
+
+/// 편집 칸의 글(줄 끝이 LF 로 바뀐다)을 원래 파일의 모양으로 되돌린다 — BOM 을 남기고, 손대지 않은 앞뒤 줄은 원래
+/// 줄 끝을, 고친 줄은 파일에서 가장 많이 쓰인 줄 끝을 쓴다.
+fn keep_format(old: &[u8], edited: &str) -> String {
+    let old = String::from_utf8_lossy(old);
+    let (bom, old) = match old.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", old.as_ref()),
+    };
+    let edited = normal_text(edited);
+    let lines: Vec<(&str, &str)> = old
+        .split_inclusive('\n')
+        .map(|line| {
+            let text = line.trim_end_matches(['\r', '\n']);
+            (text, &line[text.len()..])
+        })
+        .collect();
+    let crlf = lines.iter().filter(|(_, end)| *end == "\r\n").count();
+    let lf = lines.iter().filter(|(_, end)| *end == "\n").count();
+    let usual = if crlf > lf { "\r\n" } else { "\n" };
+    let new: Vec<(&str, bool)> = edited.split_inclusive('\n').map(|l| (l.strip_suffix('\n').unwrap_or(l), l.ends_with('\n'))).collect();
+    let head = lines.iter().zip(&new).take_while(|(o, n)| o.0 == n.0).count();
+    let tail = lines.iter().rev().zip(new.iter().rev()).take_while(|(o, n)| o.0 == n.0).count();
+    let tail = tail.min(lines.len().min(new.len()) - head);
+    let mut out = String::from(bom);
+    for (i, (text, ends)) in new.iter().enumerate() {
+        out.push_str(text);
+        if !ends {
+            continue;
+        }
+        let kept = if i < head {
+            lines.get(i)
+        } else if i >= new.len() - tail {
+            lines.get(lines.len() - (new.len() - i))
+        } else {
+            None
+        };
+        out.push_str(kept.map(|l| l.1).filter(|end| !end.is_empty()).unwrap_or(usual));
+    }
+    out
+}
+
+/// 내용을 견줄 때의 모양 — BOM 을 떼고 줄 끝을 LF 로.
+fn normal_text(text: &str) -> String {
+    text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// 줄 끝과 BOM 만 다르면 같은 내용이다.
+pub fn same_note_text(a: &str, b: &str) -> bool {
+    normal_text(a) == normal_text(b)
+}
+
+/// 연 뒤에 다른 곳에서 바뀌었으면 `Some(지금 내용)` — 없어졌으면 `Some(None)`. `base` 는 열 때 받은 내용(49차 BUG-004).
+/// 시각이 아니라 내용을 견준다. 파일은 있는데 읽지 못하면 `Err` — 지워진 것이 아니니 덮어쓰면 안 된다.
+pub fn brain_note_changed(config_file: &str, workspace: &str, rel_path: &str, base: &str) -> Result<Option<Option<String>>, String> {
+    let now = match brain_read_note(config_file, workspace, rel_path) {
+        Ok(note) => note["content"].as_str().map(str::to_string),
+        Err(e) => {
+            let (root, inside, _) = note_location(config_file, workspace, rel_path);
+            if !rel_path.starts_with("vault:") && root.join(inside.trim_start_matches(['/', '\\'])).is_file() {
+                return Err(unreadable_note(rel_path, &e));
+            }
+            None
+        }
+    };
+    Ok(match now {
+        Some(now) if normal_text(&now) == normal_text(base) => None,
+        now => Some(now),
+    })
+}
+
+/// 연 뒤에 지워진 볼트(`vault:`) 노트를 새 노트로 다시 만든다. 제목 칸에 경로 표식만 있으면 첫 줄을 제목으로 쓴다.
+pub fn brain_recreate_vault_note(workspace: &str, title: &str, content: &str) -> Result<Value, String> {
+    let mut title = title.trim().to_string();
+    if title.is_empty() || title.starts_with("vault:") {
+        let first = content.lines().map(|l| l.trim_start_matches('#').trim()).find(|l| !l.is_empty());
+        title = first.unwrap_or("note").chars().take(80).collect();
+    }
+    let id = connect_engine::brain::BrainVault::load(Path::new(workspace)).write_checked(&title, &[], content)?;
+    Ok(json!({ "ok": true, "kind": "vault", "relPath": format!("vault:{id}"), "content": content }))
+}
+
+/// 노트 파일 이름에서 확장자를 뺀 것 — 링크(`[[이름]]`)가 쓰는 이름.
+fn note_stem(rel_path: &str) -> String {
+    let inside = rel_path.strip_prefix(DEFAULT_NOTE_PREFIX).unwrap_or(rel_path);
+    Path::new(inside).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// 우리가 붙인 제목 줄(`# 예전 파일 이름`)이 있으면 새 이름으로 바꾼다. 다른 글은 그대로다.
+pub fn retitle(content: &str, from_rel: &str, to_rel: &str) -> String {
+    let (old, new) = (note_stem(from_rel), note_stem(to_rel));
+    let mut lines: Vec<String> = content.split('\n').map(str::to_string).collect();
+    if let Some(line) = lines.iter_mut().find(|l| !l.trim().is_empty()) {
+        if line.trim() == format!("# {old}") {
+            *line = line.replacen(&old, &new, 1);
+        }
+    }
+    lines.join("\n")
+}
+
+/// 볼트 안의 있는 노트 파일 — 읽기와 같은 검사를 거친다.
+fn existing_note_path(config_file: &str, workspace: &str, rel_path: &str) -> Result<PathBuf, String> {
+    let note = brain_read_note(config_file, workspace, rel_path)?;
+    Ok(PathBuf::from(note["path"].as_str().unwrap_or_default()))
+}
+
+/// 다른 노트에서 `rel_path` 를 가리키는 링크가 있는 노트 수.
+fn notes_linking_to(config_file: &str, workspace: &str, rel_path: &str) -> usize {
+    let stem = note_stem(rel_path);
+    let file = Path::new(rel_path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let marks = [format!("[[{stem}]]"), format!("[[{stem}|"), format!("[[{stem}#"), format!("{file})")];
+    brain_notes_view(config_file, workspace, "")["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n["kind"] == "markdown")
+        .filter_map(|n| n["relPath"].as_str())
+        .filter(|other| *other != rel_path)
+        .filter(|other| {
+            let (root, inside, _) = note_location(config_file, workspace, other);
+            let text = read_text_capped(&root.join(inside), NOTE_SCAN_BYTES).unwrap_or_default();
+            marks.iter().any(|m| text.contains(m.as_str()))
+        })
+        .count()
+}
+
+/// 노트 파일의 이름(볼트 뿌리 기준 경로)을 바꾼다. `linked` 는 예전 이름을 가리키는 노트 수.
+pub fn brain_rename_note(config_file: &str, workspace: &str, rel_path: &str, new_name: &str) -> Result<Value, String> {
+    let from = existing_note_path(config_file, workspace, rel_path)?;
+    let (name, to) = named_note_target(config_file, workspace, rel_path, new_name)?;
+    // 대소문자만 바꾸는 것은 같은 파일이다.
+    if to.exists() && std::fs::canonicalize(&to).ok() != std::fs::canonicalize(&from).ok() {
+        return Err(note_exists(&name));
+    }
+    let linked = notes_linking_to(config_file, workspace, rel_path);
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let behind = entries_behind(config_file, workspace, rel_path);
+    std::fs::rename(&from, &to).map_err(|e| tr!("노트 이름을 바꾸지 못했습니다: {e}", "Could not rename the note: {e}"))?;
+    drop_unmatched_entries(config_file, workspace, &behind);
+    Ok(json!({ "ok": true, "relPath": name, "linked": linked }))
+}
+
+/// 연 뒤에 지워진 노트 `from_rel` 의 글을 정한 이름으로 만든다. 같은 이름의 노트가 있으면 덮어쓰지 않고 알린다.
+pub fn brain_create_named_note(config_file: &str, workspace: &str, from_rel: &str, new_name: &str, content: &str) -> Result<Value, String> {
+    use std::io::Write;
+    let (name, to) = named_note_target(config_file, workspace, from_rel, new_name)?;
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let body = retitle(content, from_rel, &name);
+    let failed = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => note_exists(&name),
+        _ => tr!("노트 저장 실패: {e}", "Could not save the note: {e}"),
+    };
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&to).and_then(|mut file| file.write_all(body.as_bytes())).map_err(failed)?;
+    Ok(json!({ "ok": true, "relPath": name, "content": body }))
+}
+
+fn note_exists(name: &str) -> String {
+    tr!(
+        "같은 이름의 노트가 이미 있습니다: {name}. 다른 이름을 입력해 주세요.",
+        "A note with that name already exists: {name}. Enter another name."
+    )
+}
+
+/// 페이지 `rel_path` 가 대신하고 있는 예전 항목(`vault.json`)들.
+fn entries_behind(config_file: &str, workspace: &str, rel_path: &str) -> Vec<String> {
+    let root = resolve_vault_root(config_file, workspace);
+    connect_engine::brain::BrainVault::load_concepts(Path::new(workspace), &root).entries_behind(&page_id(rel_path))
+}
+
+/// 페이지를 지우거나 이름을 바꿔 짝을 잃은 예전 항목이 목록에 다시 나타나지 않게 지운다(사본은 남는다).
+fn drop_unmatched_entries(config_file: &str, workspace: &str, entries: &[String]) {
+    if entries.is_empty() {
+        return;
+    }
+    let root = resolve_vault_root(config_file, workspace);
+    let mut vault = connect_engine::brain::BrainVault::load_concepts(Path::new(workspace), &root);
+    for id in entries.iter().filter(|id| !vault.is_replaced(id)).cloned().collect::<Vec<_>>() {
+        if let Err(e) = vault.remove(&id) {
+            eprintln!("[desktop] could not remove the old copy of a note: {e}");
+        }
+    }
+}
+
+/// 사용자가 정한 노트 이름 → `(목록 경로, 실제 경로)`. 목록은 `.md` 만 보이므로 다른 이름에는 `.md` 를 붙인다(`a.txt` →
+/// `a.txt.md`). `beside` 노트가 있는 폴더(정한 볼트 또는 기본 폴더) 안에 만든다.
+fn named_note_target(config_file: &str, workspace: &str, beside: &str, new_name: &str) -> Result<(String, std::path::PathBuf), String> {
+    let unusable = || tr!("노트 이름으로 쓸 수 없습니다: {new_name}", "That cannot be used as a note name: {new_name}");
+    let (vault, _, prefix) = note_location(config_file, workspace, beside);
+    let typed = new_name.trim();
+    let typed = typed.strip_prefix(prefix).unwrap_or(typed).replace('\\', "/");
+    if typed.starts_with('/') || typed.ends_with('/') || crate::workspace_ops::climbs_up(&typed) {
+        return Err(unusable());
+    }
+    // 끝의 점 · 빈칸은 뗀다 — `a.` 가 `a..md` 가 되었다.
+    let mut name = typed.trim_end_matches(['.', ' ']).to_string();
+    if name.is_empty() || name.ends_with('/') {
+        return Err(unusable());
+    }
+    if !name.to_ascii_lowercase().ends_with(".md") {
+        name = format!("{name}.md");
+    }
+    if note_stem(&name).trim().is_empty() {
+        return Err(unusable());
+    }
+    if name.split('/').any(|part| part.starts_with('.')) {
+        return Err(tr!(
+            "노트 이름으로 쓸 수 없습니다: {new_name}. 점(.)으로 시작하는 이름과 폴더는 노트 목록에 보이지 않습니다.",
+            "That cannot be used as a note name: {new_name}. Names and folders that start with a dot are not shown in the note list."
+        ));
+    }
+    connect_engine::workspace_guard::validate_safe_write_path(&name).map_err(|_| {
+        tr!(
+            "노트 이름으로 쓸 수 없습니다: {new_name}. < > : \" | ? * 문자, CON 같은 Windows 예약 이름, 끝의 점·빈칸은 쓸 수 없습니다.",
+            "That cannot be used as a note name: {new_name}. The characters < > : \" | ? *, Windows reserved names such as CON, and a trailing dot or space are not allowed."
+        )
+    })?;
+    std::fs::create_dir_all(&vault).map_err(|e| e.to_string())?;
+    let root = std::fs::canonicalize(vault).map_err(|e| e.to_string())?;
+    let to = root.join(&name);
+    let parent = to.parent().ok_or_else(unusable)?;
+    let real = parent.ancestors().find(|a| a.exists()).and_then(|a| std::fs::canonicalize(a).ok());
+    if !real.is_some_and(|real| real.starts_with(&root)) {
+        return Err(tr!("볼트 폴더 밖에는 저장할 수 없습니다.", "Notes cannot be saved outside the vault folder."));
+    }
+    Ok((format!("{prefix}{name}"), to))
+}
+
+/// 노트를 지운다 — 파일은 휴지통으로, `vault.json` 의 노트는 사본을 남기고. 화면에 알릴 글을 돌려준다.
+pub fn brain_delete_note(config_file: &str, workspace: &str, rel_path: &str) -> Result<String, String> {
+    if let Some(vid) = rel_path.strip_prefix("vault:") {
+        let load = || connect_engine::brain::BrainVault::load_concepts(Path::new(workspace), &resolve_vault_root(config_file, workspace));
+        let mut vault = load();
+        let kept = vault.remove(vid)?.ok_or_else(|| tr!("노트를 찾을 수 없습니다: {vid}", "Note not found: {vid}"))?;
+        // 이 노트보다 낡아 감춰 둔 페이지가 대신 나타나지 않게 함께 치운다.
+        for page in vault.stale_pages().difference(load().stale_pages()) {
+            let rel = match page.strip_prefix("md-default:") {
+                Some(rest) => format!("{DEFAULT_NOTE_PREFIX}{rest}"),
+                None => page.trim_start_matches("md:").to_string(),
+            };
+            if let Err(e) = existing_note_path(config_file, workspace, &rel).and_then(|path| discard_note_file(&path)) {
+                eprintln!("[desktop] could not remove the old page of a note: {e}");
+            }
+        }
+        return Ok(tr!("노트를 지웠습니다. 사본: {}", "Note deleted. A copy is kept at {}", kept.display()));
+    }
+    let path = existing_note_path(config_file, workspace, rel_path)?;
+    let linked = notes_linking_to(config_file, workspace, rel_path);
+    let behind = entries_behind(config_file, workspace, rel_path);
+    discard_note_file(&path)?;
+    drop_unmatched_entries(config_file, workspace, &behind);
+    let mut text = if NOTES_GO_TO_RECYCLE_BIN {
+        tr!("노트를 휴지통으로 옮겼습니다: {rel_path}", "Note moved to the recycle bin: {rel_path}")
+    } else {
+        tr!("노트를 지웠습니다: {rel_path}", "Note deleted: {rel_path}")
+    };
+    if linked > 0 {
+        text.push(' ');
+        text.push_str(&tr!("다른 노트 {linked}개에 이 노트를 가리키는 링크가 남아 있습니다.", "{linked} other note(s) still link to it."));
+    }
+    Ok(text)
+}
+
+/// 시험은 사용자의 휴지통에 파일을 쌓지 않는다. Windows 밖에는 휴지통 처리가 없다.
+const NOTES_GO_TO_RECYCLE_BIN: bool = cfg!(windows) && !cfg!(test);
+
+fn discard_note_file(path: &Path) -> Result<(), String> {
+    if NOTES_GO_TO_RECYCLE_BIN {
+        crate::workspace_ops::move_to_recycle_bin(&crate::workspace_ops::strip_verbatim_prefix(path)).map(|_| ())
+    } else {
+        std::fs::remove_file(path).map_err(|e| tr!("노트를 지우지 못했습니다: {e}", "Could not delete the note: {e}"))
+    }
 }
 
 /// 볼트에 아직 없는 이름 — 있으면 확장자 앞에 `-2`, `-3` … 을 붙인다.
@@ -939,7 +1354,7 @@ pub fn run_history_view(workspace: &str, limit: usize) -> Value {
     let total_runs = records.len();
     let completed = records
         .iter()
-        .filter(|r| matches!(r["stop_reason"].as_str(), Some("end_turn" | "stop" | "completed" | "")))
+        .filter(|r| matches!(r["stop_reason"].as_str(), Some("end_turn" | "stop" | "completed")))
         .count();
     let total_iterations: u64 = records
         .iter()
@@ -1032,6 +1447,68 @@ mod tests {
         assert!(!shown.to_string().contains("dummy-secret"));
         mcp_save_server(cfg, &json!({ "originalName": "s", "name": "s", "transport": "stdio", "command": "node", "env": { "API_KEY": MASKED } })).unwrap();
         assert_eq!(read_cfg(cfg)["integrations"]["mcp"]["servers"][0]["env"], json!({ "API_KEY": "dummy-secret" }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 옛 목록(`mcpServers` · `mcp.servers`)의 서버도 대시보드에 보이고, 끄기 · 고치기 · 지우기가 그 목록에도 적용된다.
+    #[test]
+    fn servers_from_old_lists_are_shown_and_really_change() {
+        let dir = std::env::temp_dir().join(format!("connect-mcp-old-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        let stored = json!({
+            "integrations": { "mcp": { "servers": [{ "name": "dup", "command": "new" }] } },
+            "mcpServers": {
+                "legacy-tool": { "command": "dummy-cmd", "enabled": false, "env": { "TOKEN": "DUMMY-LEGACY" },
+                                 "cwd": "C:/x", "autoApprove": ["read"], "apiKey": "DUMMY-KEY" },
+                "broken": { "command": "b", "args": "not-a-list" },
+                "dup": { "command": "stale" },
+            },
+            "mcp": { "servers": [{ "name": "second", "type": "sse", "url": "http://127.0.0.1:1/mcp", "disabled": true, "timeout": 5000 }] },
+        });
+        std::fs::write(&cfg, stored.to_string()).unwrap();
+        let cfg = cfg.to_str().unwrap();
+        let file = || -> Value { serde_json::from_str(&std::fs::read_to_string(cfg).unwrap()).unwrap() };
+        let server = |view: &Value, name: &str| {
+            view["servers"].as_array().unwrap().iter().find(|s| s["name"] == name).cloned()
+        };
+        let engine_names = || {
+            let mut names: Vec<String> =
+                connect_engine::mcp::McpManager::configured_in(&file()).into_iter().map(|c| c.name).collect();
+            names.sort();
+            names
+        };
+
+        let view = mcp_view(cfg);
+        assert_eq!(view["servers"].as_array().unwrap().len(), 3, "{view}");
+        assert_eq!(server(&view, "legacy-tool").unwrap()["enabled"], false);
+        let second = server(&view, "second").unwrap();
+        assert_eq!((&second["transport"], &second["enabled"], &second["requestTimeoutMs"]), (&json!("http"), &json!(false), &json!(5000)));
+        assert!(!view.to_string().contains("DUMMY"), "{view}");
+
+        let view = mcp_toggle_server(cfg, "legacy-tool", true).unwrap();
+        assert_eq!(server(&view, "legacy-tool").unwrap()["enabled"], true);
+        let saved = file();
+        assert!(saved["mcpServers"].get("legacy-tool").is_none() && saved["mcpServers"].get("broken").is_some(), "{saved}");
+        let moved = saved["integrations"]["mcp"]["servers"].as_array().unwrap().iter().find(|s| s["name"] == "legacy-tool").cloned().unwrap();
+        assert_eq!((&moved["cwd"], &moved["autoApprove"], &moved["apiKey"]), (&json!("C:/x"), &json!(["read"]), &json!("DUMMY-KEY")));
+        assert_eq!(moved["env"]["TOKEN"], "DUMMY-LEGACY");
+
+        // 켜짐을 보내지 않은 고치기는 `disabled: true` 를 켜지 않고, 비운 제한 시간은 옛 이름까지 지운다.
+        let view = mcp_save_server(cfg, &json!({ "originalName": "second", "name": "second", "transport": "http",
+            "url": "http://127.0.0.1:2/mcp", "requestTimeoutMs": null })).unwrap();
+        let second = server(&view, "second").unwrap();
+        assert_eq!((&second["url"], &second["enabled"]), (&json!("http://127.0.0.1:2/mcp"), &json!(false)));
+        assert!(second.get("timeout").is_none() && second.get("requestTimeoutMs").is_none(), "{second}");
+
+        for name in ["legacy-tool", "dup"] {
+            let view = mcp_delete_server(cfg, name).unwrap();
+            assert!(server(&view, name).is_none(), "{view}");
+        }
+        assert_eq!(engine_names(), ["second"], "{}", file());
+        let reopened = mcp_view(cfg);
+        assert_eq!(reopened["servers"].as_array().unwrap().len(), 1, "{reopened}");
+        assert_eq!(file()["mcpServers"], json!({ "broken": { "command": "b", "args": "not-a-list" } }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1388,6 +1865,102 @@ mod tests {
         assert_eq!(note_body("", "# \n\nbody"), "body");
     }
 
+    /// 49차 BUG-054: 페이지가 대신하는 예전 노트는 창에서도 항목의 제목 · 태그로 보이고 찾아진다.
+    #[test]
+    fn a_page_that_replaces_an_old_note_is_listed_and_found_by_the_notes_title_and_tags() {
+        let (base, ws, cfg) = brain_tmp("adopted");
+        let (cfg, ws_s) = (cfg.to_str().unwrap(), ws.to_str().unwrap());
+        std::fs::write(cfg, "{}").unwrap();
+        let mut old = connect_engine::brain::BrainVault::new(&ws);
+        let id = old.write("납품 일정", &["logistics".to_string()], "배송은 3일.");
+        let pages = default_vault_root(ws_s).join("concepts");
+        std::fs::create_dir_all(&pages).unwrap();
+        let page = format!("---\ntags: []\n---\n\n> Entity referenced by compiled concept pages.\n\n## 출처 (Provenance)\n\n- 배송 기간 (raw {id})\n\n배송은 3일.");
+        std::fs::write(pages.join("배송-기간.md"), page).unwrap();
+        for query in ["", "logistics", "납품"] {
+            let listed = brain_notes_view(cfg, ws_s, query);
+            let notes = listed["notes"].as_array().unwrap();
+            assert_eq!(notes.len(), 1, "{query}: {listed}");
+            assert_eq!((notes[0]["relPath"].as_str(), notes[0]["title"].as_str()), (Some("concepts/배송-기간.md"), Some("납품 일정")), "{query}: {listed}");
+            assert_eq!(notes[0]["tags"], json!(["logistics"]));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 49차 BUG-055: 볼트 경로를 정한 뒤에도 기본 폴더의 노트가 목록에 남고, 그 자리에서 읽고 고친다.
+    #[test]
+    fn notes_left_in_the_default_folder_are_listed_read_and_saved_there() {
+        let (base, ws, cfg) = brain_tmp("fallback");
+        let (cfg, ws_s) = (cfg.to_str().unwrap(), ws.to_str().unwrap());
+        let vault = base.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let fallback = default_vault_root(ws_s);
+        std::fs::create_dir_all(fallback.join("concepts")).unwrap();
+        std::fs::write(fallback.join("concepts/old.md"), "# old note\n\ngammaword\n").unwrap();
+        std::fs::write(cfg, json!({ "secondBrain": { "path": vault.to_string_lossy() } }).to_string()).unwrap();
+        let listed = brain_notes_view(cfg, ws_s, "gammaword");
+        let rel = "default:concepts/old.md";
+        assert_eq!(listed["notes"][0]["relPath"], rel, "{listed}");
+        assert!(brain_read_note(cfg, ws_s, rel).unwrap()["content"].as_str().unwrap().contains("gammaword"));
+        assert_eq!(brain_save_note(cfg, ws_s, rel, "old note", "# old note\n\nedited").unwrap()["relPath"], rel);
+        assert!(std::fs::read_to_string(fallback.join("concepts/old.md")).unwrap().contains("edited"));
+        assert!(std::fs::read_dir(&vault).unwrap().next().is_none(), "nothing is moved");
+        // 이름 바꾸기 · 다시 만들기 · 바뀜 확인 · 지우기도 그 폴더 안에서 한다.
+        std::fs::write(fallback.join("concepts/other.md"), "see [[old]]\n").unwrap();
+        let renamed = brain_rename_note(cfg, ws_s, rel, "default:concepts/new").unwrap();
+        assert_eq!((renamed["relPath"].as_str(), renamed["linked"].as_u64()), (Some("default:concepts/new.md"), Some(1)));
+        assert_eq!(retitle("# old\n", rel, "default:concepts/new.md"), "# new\n");
+        let created = brain_create_named_note(cfg, ws_s, rel, "concepts/third", "# old\n\ntext").unwrap();
+        assert_eq!((created["relPath"].as_str(), created["content"].as_str()), (Some("default:concepts/third.md"), Some("# third\n\ntext")));
+        assert_eq!(brain_note_changed(cfg, ws_s, "default:concepts/third.md", "# third\n\ntext").unwrap(), None);
+        for bad in [".", "..", " . ", "concepts/.", "concepts/"] {
+            assert!(brain_create_named_note(cfg, ws_s, rel, bad, "x").is_err(), "{bad}");
+        }
+        std::fs::write(fallback.join("concepts/third.md"), b"\xff\xfe").unwrap();
+        assert!(brain_note_changed(cfg, ws_s, "default:concepts/third.md", "x").is_err(), "an unreadable note is not a deleted one");
+        brain_delete_note(cfg, ws_s, "default:concepts/new.md").unwrap();
+        assert!(!fallback.join("concepts/new.md").exists() && std::fs::read_dir(&vault).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 지운 노트의 다른 사본(예전 `vault.json` 항목 · 낡아 감춰 둔 페이지)이 목록에 대신 나타나지 않는다.
+    #[test]
+    fn deleting_or_renaming_a_note_does_not_bring_back_its_other_copy() {
+        let (base, ws, cfg) = brain_tmp("pairs");
+        let (cfg, ws_s) = (cfg.to_str().unwrap(), ws.to_str().unwrap());
+        std::fs::write(cfg, "{}").unwrap();
+        let pages = default_vault_root(ws_s).join("concepts");
+        std::fs::create_dir_all(&pages).unwrap();
+        let listed = || {
+            let view = brain_notes_view(cfg, ws_s, "");
+            view["notes"].as_array().unwrap().iter().map(|n| n["relPath"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let mut old = connect_engine::brain::BrainVault::new(&ws);
+        let mark = "> Entity referenced by compiled concept pages.\n\n";
+        // 출처 줄에 항목의 id 가 있는 페이지는 이름을 바꿔도 짝이고, 없는 페이지(제목으로 짝을 찾는다)는 짝을 잃는다.
+        let sourced = old.write("배송", &[], "배송은 3일.");
+        old.write("반품", &[], "반품은 7일.");
+        std::fs::write(pages.join("배송.md"), format!("{mark}- 배송 (raw {sourced})\n\n배송은 3일.")).unwrap();
+        std::fs::write(pages.join("반품.md"), format!("{mark}- 반품 (raw 반품)\n\n반품은 7일.")).unwrap();
+        assert_eq!(listed().len(), 2, "{:?}", listed());
+        brain_rename_note(cfg, ws_s, "concepts/반품.md", "concepts/환불").unwrap();
+        let mut after = listed();
+        after.sort();
+        assert_eq!(after, ["concepts/배송.md", "concepts/환불.md"]);
+        for note in after {
+            brain_delete_note(cfg, ws_s, &note).unwrap();
+        }
+        assert_eq!(listed(), Vec::<String>::new());
+        // 항목이 더 새것이면 감춰 둔 낡은 페이지도 함께 지운다.
+        let mut old = connect_engine::brain::BrainVault::load(&ws);
+        let id = old.write("규칙", &[], "새 글");
+        std::fs::write(pages.join("규칙.md"), format!("{mark}- 규칙 (raw {id})\n\n옛 글")).unwrap();
+        assert_eq!(listed(), [format!("vault:{id}")]);
+        brain_delete_note(cfg, ws_s, &format!("vault:{id}")).unwrap();
+        assert_eq!(listed(), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn dl11_brain_save_note_vault_path_updates_the_original_note_in_place() {
         // DL-11(코드감사 2026-12-01): `vault:<id>` 경로를 모르는 채 저장하면 `:` 가
@@ -1590,6 +2163,79 @@ mod tests {
         let view = brain_notes_view(cfg.to_str().unwrap(), ws.to_str().unwrap(), "zebramarker");
         assert_eq!(view["truncated"], true, "{view}");
         assert_eq!(view["depthLimited"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 노트 시험의 설정 파일·작업 공간·볼트.
+    fn note_vault(tag: &str) -> (std::path::PathBuf, String, String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("connect-note-{tag}-{}", uuid::Uuid::new_v4()));
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        std::fs::create_dir_all(&vault).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, json!({ "secondBrain": { "path": vault.to_str().unwrap() } }).to_string()).unwrap();
+        (dir.clone(), cfg.to_string_lossy().into_owned(), dir.join("ws").to_string_lossy().into_owned(), vault)
+    }
+
+    /// 있는 노트를 저장하면 고친 줄만 바뀐다 — 줄 끝·BOM 은 그대로고 제목 줄이 생기지 않는다.
+    #[test]
+    fn saving_a_note_changes_only_what_was_edited() {
+        let (dir, cfg, ws, vault) = note_vault("format");
+        let file = vault.join("n.md");
+        for original in ["\u{feff}first\r\nsecond\r\nthird\r\n", "first\nsecond\nthird", "a\r\nb\nc\r\n"] {
+            std::fs::write(&file, original).unwrap();
+            let opened = brain_read_note(&cfg, &ws, "n.md").unwrap()["content"].as_str().unwrap().to_string();
+            assert!(!opened.starts_with('\u{feff}'));
+            // 편집 칸은 줄 끝을 LF 로 돌려준다.
+            let shown = opened.replace("\r\n", "\n");
+            brain_save_note(&cfg, &ws, "n.md", "n", &shown).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
+        std::fs::write(&file, "\u{feff}first\r\nsecond\r\n").unwrap();
+        brain_save_note(&cfg, &ws, "n.md", "n", "first\nchanged\nadded\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "\u{feff}first\r\nchanged\r\nadded\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 연 뒤에 다른 프로그램이 바꾸거나 지운 노트는 "바뀌었다" 고 답한다 — 시각이 아니라 내용을 견준다.
+    #[test]
+    fn a_note_changed_or_removed_after_opening_is_noticed() {
+        let (dir, cfg, ws, vault) = note_vault("conflict");
+        std::fs::write(vault.join("n.md"), "one\r\n").unwrap();
+        assert_eq!(brain_note_changed(&cfg, &ws, "n.md", "one\n"), Ok(None));
+        std::fs::write(vault.join("n.md"), "two\n").unwrap();
+        assert_eq!(brain_note_changed(&cfg, &ws, "n.md", "one\n"), Ok(Some(Some("two\n".to_string()))));
+        std::fs::remove_file(vault.join("n.md")).unwrap();
+        assert_eq!(brain_note_changed(&cfg, &ws, "n.md", "one\n"), Ok(Some(None)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notes_can_be_renamed_and_deleted() {
+        let (dir, cfg, ws, vault) = note_vault("manage");
+        std::fs::write(vault.join("old.md"), "# old\nbody\n").unwrap();
+        std::fs::write(vault.join("other.md"), "see [[old]]\n").unwrap();
+        assert!(brain_rename_note(&cfg, &ws, "old.md", "other").is_err(), "an existing note is not replaced");
+        assert!(brain_rename_note(&cfg, &ws, "old.md", "../out").is_err());
+        let renamed = brain_rename_note(&cfg, &ws, "old.md", "new").unwrap();
+        assert_eq!((&renamed["relPath"], &renamed["linked"]), (&json!("new.md"), &json!(1)));
+        assert!(vault.join("new.md").is_file() && !vault.join("old.md").exists());
+        // 목록이 보이지 않는 이름으로는 바뀌지 않는다.
+        for (typed, saved) in [("list.txt", "list.txt.md"), ("list.markdown", "list.markdown.md"), ("list.MD", "list.MD"), ("new", "new.md")] {
+            let from = brain_notes_view(&cfg, &ws, "body")["notes"][0]["relPath"].as_str().unwrap().to_string();
+            let renamed = brain_rename_note(&cfg, &ws, &from, typed).unwrap();
+            assert_eq!(renamed["relPath"], saved, "{typed}");
+            assert_eq!(brain_notes_view(&cfg, &ws, "body")["notes"][0]["relPath"], saved, "{typed}");
+        }
+        for hidden in [".new", ".md", "sub/.new", ".sub/new", ".new.md"] {
+            assert!(brain_rename_note(&cfg, &ws, "new.md", hidden).is_err(), "{hidden}");
+            assert!(brain_create_named_note(&cfg, &ws, "new.md", hidden, "x").is_err(), "{hidden}");
+        }
+        assert!(vault.join("new.md").is_file());
+        assert_eq!(retitle("# old\nbody\n", "old.md", "new.md"), "# new\nbody\n");
+        assert_eq!(retitle("# My title\n", "old.md", "new.md"), "# My title\n");
+        brain_delete_note(&cfg, &ws, "new.md").unwrap();
+        assert!(!vault.join("new.md").exists() && vault.join("other.md").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

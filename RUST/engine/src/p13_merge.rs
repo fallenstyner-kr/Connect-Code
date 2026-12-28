@@ -110,6 +110,8 @@ fn builds_on(branches: &[BranchChanges], task: &BranchChanges, dependency: &str)
 pub enum BranchState {
     /// 브랜치가 없다.
     Missing,
+    /// git 이 제때 답하지 못했다 — 없는 것이 아니다.
+    Unknown,
     /// 이미 HEAD 에 들어가 있다.
     Merged,
     /// 병합할 변경이 있다 — HEAD 와 갈라진 뒤 바꾼 파일(알 수 없으면 `None`).
@@ -117,8 +119,10 @@ pub enum BranchState {
 }
 
 pub fn branch_state(cwd: &Path, branch: &str) -> BranchState {
-    if !ref_exists_in(Some(cwd), branch) {
-        return BranchState::Missing;
+    match ref_exists_in(Some(cwd), branch) {
+        Some(true) => {}
+        Some(false) => return BranchState::Missing,
+        None => return BranchState::Unknown,
     }
     let run = |args: &[&str]| crate::safe_git::output_within(git(Some(cwd)).args(args), GIT_TIMEOUT);
     if run(&["merge-base", "--is-ancestor", branch, "HEAD"]).is_ok_and(|o| o.status.success()) {
@@ -269,16 +273,43 @@ pub fn apply_agent_merge_in(
             let mut failed: Vec<String> = Vec::new();
             let mut missing: Vec<String> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
+            let mut changed: Vec<String> = Vec::new();
+            let dir = cwd.unwrap_or_else(|| Path::new("."));
             for task_id in &plan.merge_order {
                 let branch = owned.iter().find(|b| &b.task_id == task_id).unwrap();
                 // 브랜치가 실재하지 않으면 (worktree 폴백으로 지어졌을 수 있다)
                 // git 의 불투명한 "not something we can merge" 대신 명확히 보고.
-                if !ref_exists_in(cwd, &branch.branch) {
-                    missing.push(branch.branch.clone());
-                    continue;
+                match ref_exists_in(cwd, &branch.branch) {
+                    Some(true) => {}
+                    Some(false) => {
+                        missing.push(branch.branch.clone());
+                        continue;
+                    }
+                    None => {
+                        errors.push(format!("{}: {NO_ANSWER}", branch.branch));
+                        failed.push(branch.branch.clone());
+                        continue;
+                    }
                 }
-                match execute_git_merge_in(cwd, &branch.branch) {
-                    Ok(()) => merged.push(branch.branch.clone()),
+                // 49차 BUG-026: `git merge` 는 git 에 없는(무시된) 파일을 말없이 덮어쓴다 — 병합 결과를 먼저 만들어 확인한다.
+                let checked = merge_changes(dir, &branch.branch)
+                    .ok_or_else(|| NO_ANSWER.to_string())
+                    .and_then(|(tree, changes)| {
+                        let lost = untracked_in_the_way(dir, &tree, &changes)?;
+                        if lost.is_empty() {
+                            return Ok(changes);
+                        }
+                        let (files, are) = if lost.len() == 1 { ("your file", "is") } else { ("your files", "are") };
+                        Err(format!(
+                            "{files} {} {are} not in git and would be overwritten — nothing of this branch was merged. Move or rename, then call apply_agent_merge again with taskIds [{task_id}]. Do not redo the sub-agents' work.",
+                            crate::multiedit::short_list(&lost, 5)
+                        ))
+                    });
+                match checked.and_then(|changes| execute_git_merge_in(cwd, &branch.branch).map(|()| changes)) {
+                    Ok(changes) => {
+                        merged.push(branch.branch.clone());
+                        changed.extend(changes.into_iter().map(|(_, path)| path));
+                    }
                     Err(why) => {
                         errors.push(format!("{}: {why}", branch.branch));
                         failed.push(branch.branch.clone());
@@ -298,7 +329,14 @@ pub fn apply_agent_merge_in(
                 out["errors"] = serde_json::json!(errors);
             }
             if !missing.is_empty() {
+                // 이유가 비면 결과 문구가 "거절: " 로 끝난다.
+                if out["reason"].is_null() {
+                    out["reason"] = serde_json::json!(format!("branch not found: {}", missing.join(", ")));
+                }
                 out["missing"] = serde_json::json!(missing);
+            }
+            if !changed.is_empty() {
+                out["changed"] = serde_json::json!(changed);
             }
             out
         }
@@ -307,6 +345,9 @@ pub fn apply_agent_merge_in(
 
 /// H-6: git 호출의 제한 시간 — 응답 없는 git(잠금 · 느린 디스크)이 병합 도구를 영원히 붙잡지 않게 한다.
 const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// git 이 답하지 못해 병합하지 않은 이유.
+const NO_ANSWER: &str = "git did not answer, so the merge was not started — call apply_agent_merge again. Do not redo the sub-agents' work";
 
 /// 작업 폴더의 git 설정이 명령을 실행하지 못하게 한 `git`.
 fn git(cwd: Option<&Path>) -> Command {
@@ -329,16 +370,22 @@ pub fn is_git_repo_in(cwd: &Path) -> bool {
 
 /// 브랜치 ref 실재 여부 — 원본 `rev-parse --verify --quiet refs/heads/<branch>`.
 fn ref_exists(branch: &str) -> bool {
-    ref_exists_in(None, branch)
+    ref_exists_in(None, branch) == Some(true)
 }
 
-fn ref_exists_in(cwd: Option<&Path>, branch: &str) -> bool {
-    crate::safe_git::output_within(
+/// git 이 답하지 못하면 `None` — "브랜치가 없다" 로 알리면 끝난 일을 버리고 다시 한다.
+fn ref_exists_in(cwd: Option<&Path>, branch: &str) -> Option<bool> {
+    let out = crate::safe_git::output_within(
         git(cwd).args(["rev-parse", "--verify", "--quiet", format!("refs/heads/{branch}").as_str()]),
         GIT_TIMEOUT,
     )
-        .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-        .unwrap_or(false)
+    .ok()?;
+    match out.status.code() {
+        Some(0) => Some(!String::from_utf8_lossy(&out.stdout).trim().is_empty()),
+        // `--verify --quiet` 는 없는 이름을 1 로 알린다.
+        Some(1) => Some(false),
+        _ => None,
+    }
 }
 
 /// 병합 승인 판정 — 원본 `apply_agent_merge` 의 안전 게이트.
@@ -368,14 +415,21 @@ pub fn execute_git_merge(branch: &str) -> Result<(), String> {
 
 pub fn execute_git_merge_in(cwd: Option<&Path>, branch: &str) -> Result<(), String> {
     // 사용자가 하던 병합이 있으면 손대지 않는다 — 아래의 `merge --abort` 가 그것을 취소해 버린다.
-    let in_progress = crate::safe_git::output_within(git(cwd).args(["rev-parse", "-q", "--verify", "MERGE_HEAD"]), GIT_TIMEOUT)
-        .is_ok_and(|o| o.status.success());
-    if in_progress {
-        return Err("another merge is already in progress (finish or abort it first)".to_string());
+    match crate::safe_git::output_within(git(cwd).args(["rev-parse", "-q", "--verify", "MERGE_HEAD"]), GIT_TIMEOUT) {
+        Ok(o) if o.status.success() => return Err("another merge is already in progress (finish or abort it first)".to_string()),
+        Ok(_) => {}
+        // 모르는 채로 병합하면 실패했을 때 사용자의 병합을 취소할 수 있다.
+        Err(e) => return Err(format!("git did not answer whether another merge is in progress: {e}")),
     }
     let identity = crate::multiedit::commit_config_args(cwd.unwrap_or_else(|| Path::new(".")));
+    // 49차 BUG-026: 사용자의 git 설정이 병합을 바꾸지 않게 한다. `merge.autoStash` 는 열려 있던 파일을 다시 쓰고(시간 초과로
+    // 끊기면 stash 에만 남는다), 서명 확인은 서명 없는 작업 브랜치를 늘 거절한다. `branch.*.mergeoptions` 의 squash·no-commit 도 끈다.
     let why = match crate::safe_git::output_within(
-        git(cwd).args(identity).args(["merge", branch, "--no-ff", "-m"]).arg(format!("merge: {}", branch)),
+        git(cwd)
+            .args(["-c", "merge.autoStash=false"])
+            .args(identity)
+            .args(["merge", branch, "--no-ff", "--no-squash", "--commit", "--no-verify-signatures", "-m"])
+            .arg(format!("merge: {}", branch)),
         GIT_TIMEOUT,
     ) {
         Ok(o) if o.status.success() => return Ok(()),
@@ -448,6 +502,156 @@ pub fn execute_git_status_in(cwd: Option<&Path>) -> Result<Vec<String>, String> 
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         Err(format!("git status failed: {}", stderr))
+    }
+}
+
+/// 커밋 안 한 변경 가운데 `files`(저장소 맨 위 기준) 병합을 막는 것 — 올려 둔(staged) 것과 같은 파일·폴더를 건드린 것.
+/// 그 밖의 변경은 `git merge` 가 그대로 둔다.
+pub fn blocking_changes(cwd: &Path, files: &[String]) -> Result<Vec<String>, String> {
+    let out = crate::safe_git::output_within(git(Some(cwd)).args(["status", "--porcelain", "-z", "-uall"]), GIT_TIMEOUT)
+        .map_err(|e| format!("Failed to execute git status: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git status failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let fold = |p: &str| {
+        let p = p.trim_end_matches('/');
+        if cfg!(any(windows, target_os = "macos")) { p.to_lowercase() } else { p.to_string() }
+    };
+    let merging: Vec<String> = files.iter().map(|f| fold(f)).collect();
+    let inside = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut entries = raw.split('\0');
+    let mut blocking = Vec::new();
+    while let Some(entry) = entries.next() {
+        let (Some(state), Some(path)) = (entry.get(..2), entry.get(3..).filter(|p| !p.is_empty())) else { continue };
+        let mut paths = vec![path];
+        // 이름 바꾸기·복사는 원래 경로가 다음 항목으로 온다.
+        if state.contains(['R', 'C']) {
+            paths.extend(entries.next());
+        }
+        if is_connect_runtime_status_line(&format!("?? {path}")) {
+            continue;
+        }
+        let staged = !state.starts_with([' ', '?']);
+        let overlaps = paths.iter().map(|p| fold(p)).any(|p| merging.iter().any(|m| inside(&p, m) || inside(m, &p)));
+        if staged || overlaps {
+            blocking.push(entry.to_string());
+        }
+    }
+    Ok(blocking)
+}
+
+/// 병합이 HEAD 에 실제로 바꿀 것 — 작업 폴더를 건드리지 않고 병합 결과 트리를 만들어 비교한다(49차 BUG-026). HEAD 가 이름을 바꾼
+/// 파일은 새 이름으로 나온다. 돌려주는 것은 (비교한 트리, [(상태, 저장소 맨 위 기준 경로)]). `merge-tree --write-tree`(git 2.38+) 가
+/// 없으면 브랜치가 갈라진 뒤 바꾼 것을 쓴다.
+pub(crate) fn merge_changes(cwd: &Path, branch: &str) -> Option<(String, Vec<(char, String)>)> {
+    let merged = crate::safe_git::output_within(git(Some(cwd)).args(["merge-tree", "--write-tree", "HEAD", branch]), GIT_TIMEOUT)
+        .ok()
+        // 0 = 깨끗함, 1 = 충돌(트리는 그래도 나온다).
+        .filter(|o| matches!(o.status.code(), Some(0 | 1)))
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(|l| l.trim().to_string()))
+        .filter(|id| id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    let (tree, range) = match merged {
+        Some(id) => (id.clone(), vec!["HEAD".to_string(), id]),
+        None => (branch.to_string(), vec![format!("HEAD...{branch}")]),
+    };
+    let out = crate::safe_git::output_within(git(Some(cwd)).args(["diff", "--name-status", "--no-renames", "-z"]).args(&range), GIT_TIMEOUT)
+        .ok()
+        .filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split('\0');
+    let mut changes = Vec::new();
+    while let (Some(status), Some(path)) = (parts.next(), parts.next()) {
+        let status = status.chars().next().unwrap_or('M');
+        // 브랜치와 직접 비교한 경우(옛 git)에는 `M` 도 HEAD 에 없는 파일일 수 있다.
+        let status = if status != 'D' && tree == branch { 'A' } else { status };
+        changes.push((status, path.to_string()));
+    }
+    Some((tree, changes))
+}
+
+/// 병합이 덮어쓰거나 지울 사용자의 파일 — git 에 없어서(`.gitignore`·`info/exclude` 로 숨긴 것 포함) `git merge` 가 말없이 덮는다.
+/// 내용이 병합 결과와 같으면 잃을 것이 없다. git 은 겹칠 자리가 실제로 있을 때만 부른다. 저장소 맨 위 기준 경로를 돌려준다.
+pub(crate) fn untracked_in_the_way(cwd: &Path, tree: &str, changes: &[(char, String)]) -> Result<Vec<String>, String> {
+    let root = crate::multiedit::repo_root(cwd).unwrap_or(cwd);
+    // (경로, 내용이 같으면 넘어갈 수 있는가)
+    let mut suspects: Vec<(String, bool)> = Vec::new();
+    for (status, path) in changes {
+        // HEAD 에 있던 파일의 수정은 git 이 지킨다 — HEAD 에 없던 것(`A`)만 사용자의 파일과 겹칠 수 있다.
+        if *status != 'A' {
+            continue;
+        }
+        // 병합이 폴더를 만들 자리에 파일이 있는가.
+        let parent_file = path
+            .match_indices('/')
+            .map(|(i, _)| &path[..i])
+            .find(|p| std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| !m.is_dir()));
+        if let Some(parent) = parent_file {
+            suspects.push((parent.to_string(), false));
+            continue;
+        }
+        match std::fs::symlink_metadata(root.join(path)) {
+            Err(_) => {}
+            // 파일을 만들 자리에 폴더가 있다 — 그 안의 파일이 지워질 수 있다.
+            Ok(m) if m.is_dir() => files_below(root, path, &mut suspects),
+            Ok(_) => suspects.push((path.clone(), true)),
+        }
+    }
+    if suspects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let run = |args: &[&str]| {
+        crate::safe_git::output_within(git(Some(root)).args(args), GIT_TIMEOUT)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    };
+    let listed = run(&["ls-files", "-z"]).ok_or(NO_ANSWER)?;
+    // 대소문자를 가리지 않는 파일 시스템에서는 이름의 대소문자만 다른 것이 같은 파일이다.
+    let fold = |p: &str| if cfg!(any(windows, target_os = "macos")) { p.to_lowercase() } else { p.to_string() };
+    let tracked: std::collections::HashSet<String> = String::from_utf8_lossy(&listed).split('\0').map(fold).collect();
+    let mut lost: Vec<String> = Vec::new();
+    for (path, comparable) in suspects {
+        let folded = fold(&path);
+        // 윗부분이 추적 항목이면 하위 모듈 안이다.
+        if tracked.contains(&folded) || folded.match_indices('/').any(|(i, _)| tracked.contains(&folded[..i])) {
+            continue;
+        }
+        if comparable {
+            // git 이 꺼낼 바이트(autocrlf·필터 적용)와 같을 때만 덮어써도 같다. 저장된 바이트와 비교하면 줄 끝만 다른
+            // 파일이 말없이 바뀐다.
+            let mine = std::fs::read(root.join(&path)).ok();
+            let spec = format!("{tree}:{path}");
+            if mine.is_some() && run(&["cat-file", "--filters", spec.as_str()]) == mine {
+                continue;
+            }
+        }
+        if !lost.contains(&path) {
+            lost.push(path);
+        }
+    }
+    Ok(lost)
+}
+
+/// `root/folder` 아래의 파일 — 너무 많으면 폴더 자체를 하나로 올린다.
+fn files_below(root: &Path, folder: &str, out: &mut Vec<(String, bool)>) {
+    let mut stack = vec![folder.to_string()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(&dir)) else { continue };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > 5_000 {
+                out.push((folder.to_string(), false));
+                return;
+            }
+            let path = format!("{dir}/{}", entry.file_name().to_string_lossy());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(path);
+            } else {
+                out.push((path, false));
+            }
+        }
     }
 }
 

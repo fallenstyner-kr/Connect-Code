@@ -131,19 +131,19 @@ namespace ConnectCode.Vs2022.Options
         /// <summary>connectCode.runtime.maxBrainQueryCallsPerRun</summary>
         [Category("도구 호출 한도")]
         [DisplayName("runtime.maxBrainQueryCallsPerRun")]
-        [Description("에이전트 1회 실행에서 brain_query 도구를 호출할 수 있는 최대 횟수입니다(1–999). 기본값 100. /plan-execute 에서는 단계(라운드)당 한도입니다 — 한 단계의 연장 · 이어 쓰기 실행이 한 수를 함께 쓰고, 다음 단계나 멈춘 단계를 다시 돌리면 0 부터 셉니다. (정수 1~999 · 기본값 100 · 비워 두면 설정 파일/엔진 기본값을 따릅니다)")]
+        [Description("에이전트 1회 실행에서 brain_query 도구를 호출할 수 있는 최대 횟수입니다(1–999). 기본값 999. /plan-execute 에서는 단계(라운드)당 한도입니다 — 한 단계의 연장 · 이어 쓰기 실행이 한 수를 함께 쓰고, 다음 단계나 멈춘 단계를 다시 돌리면 0 부터 셉니다. (정수 1~999 · 기본값 999 · 비워 두면 설정 파일/엔진 기본값을 따릅니다)")]
         public string Runtime_MaxBrainQueryCallsPerRun { get; set; } = string.Empty;
 
         /// <summary>connectCode.runtime.maxBrainReadCallsPerRun</summary>
         [Category("도구 호출 한도")]
         [DisplayName("runtime.maxBrainReadCallsPerRun")]
-        [Description("에이전트 1회 실행에서 brain_read 도구를 호출할 수 있는 최대 횟수입니다(1–999). 기본값 100. /plan-execute 에서는 단계(라운드)당 한도입니다 — 한 단계의 연장 · 이어 쓰기 실행이 한 수를 함께 쓰고, 다음 단계나 멈춘 단계를 다시 돌리면 0 부터 셉니다. (정수 1~999 · 기본값 100 · 비워 두면 설정 파일/엔진 기본값을 따릅니다)")]
+        [Description("에이전트 1회 실행에서 brain_read 도구를 호출할 수 있는 최대 횟수입니다(1–999). 기본값 999. /plan-execute 에서는 단계(라운드)당 한도입니다 — 한 단계의 연장 · 이어 쓰기 실행이 한 수를 함께 쓰고, 다음 단계나 멈춘 단계를 다시 돌리면 0 부터 셉니다. (정수 1~999 · 기본값 999 · 비워 두면 설정 파일/엔진 기본값을 따릅니다)")]
         public string Runtime_MaxBrainReadCallsPerRun { get; set; } = string.Empty;
 
         /// <summary>connectCode.runtime.maxBrainWriteCallsPerRun</summary>
         [Category("도구 호출 한도")]
         [DisplayName("runtime.maxBrainWriteCallsPerRun")]
-        [Description("에이전트 1회 실행에서 brain_write 도구를 호출할 수 있는 최대 횟수입니다(1–999). 기본값 100. /plan-execute 에서는 단계(라운드)당 한도입니다 — 한 단계의 연장 · 이어 쓰기 실행이 한 수를 함께 쓰고, 다음 단계나 멈춘 단계를 다시 돌리면 0 부터 셉니다. (정수 1~999 · 기본값 100 · 비워 두면 설정 파일/엔진 기본값을 따릅니다)")]
+        [Description("에이전트 1회 실행에서 brain_write 도구를 호출할 수 있는 최대 횟수입니다(1–999). 기본값 999. /plan-execute 에서는 단계(라운드)당 한도입니다 — 한 단계의 연장 · 이어 쓰기 실행이 한 수를 함께 쓰고, 다음 단계나 멈춘 단계를 다시 돌리면 0 부터 셉니다. (정수 1~999 · 기본값 999 · 비워 두면 설정 파일/엔진 기본값을 따릅니다)")]
         public string Runtime_MaxBrainWriteCallsPerRun { get; set; } = string.Empty;
 
         /// <summary>connectCode.runtime.maxEditFileCallsPerRun</summary>

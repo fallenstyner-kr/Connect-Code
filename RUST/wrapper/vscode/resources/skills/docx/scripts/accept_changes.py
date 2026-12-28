@@ -3,18 +3,24 @@
 Requires LibreOffice (soffice) to be installed.
 """
 
+# Modified by Connect Code: works on Windows (temporary folder, soffice location).
+
 import argparse
 import logging
+import re
 import shutil
 import subprocess
+import tempfile
+import zipfile
 from pathlib import Path
 
-from office.soffice import get_soffice_env
+from office.soffice import get_soffice_env, soffice_program
 
 logger = logging.getLogger(__name__)
 
-LIBREOFFICE_PROFILE = "/tmp/libreoffice_docx_profile"
+LIBREOFFICE_PROFILE = str(Path(tempfile.gettempdir()) / "libreoffice_docx_profile")
 MACRO_DIR = f"{LIBREOFFICE_PROFILE}/user/basic/Standard"
+TRACKED = re.compile(rb"<w:(ins|del|moveFrom|moveTo|cellIns|cellDel|cellMerge|\w+Change)[\s/>]")
 
 ACCEPT_CHANGES_MACRO = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE script:module PUBLIC "-//OpenOffice.org//DTD OfficeDocument 1.0//EN" "module.dtd">
@@ -52,18 +58,24 @@ def accept_changes(
     except Exception as e:
         return None, f"Error: Failed to copy input file to output location: {e}"
 
-    if not _setup_libreoffice_macro():
-        return None, "Error: Failed to setup LibreOffice macro"
+    try:
+        problem = _setup_libreoffice_macro()
+        if problem:
+            return None, problem
+        program = soffice_program()
+    except FileNotFoundError as e:
+        return None, f"Error: {e}"
 
     cmd = [
-        "soffice",
+        program,
         "--headless",
-        f"-env:UserInstallation=file://{LIBREOFFICE_PROFILE}",
+        f"-env:UserInstallation={Path(LIBREOFFICE_PROFILE).as_uri()}",
         "--norestore",
         "vnd.sun.star.script:Standard.Module1.AcceptAllTrackedChanges?language=Basic&location=application",
         str(output_path.absolute()),
     ]
 
+    timed_out = False
     try:
         result = subprocess.run(
             cmd,
@@ -74,13 +86,20 @@ def accept_changes(
             env=get_soffice_env(),
         )
     except subprocess.TimeoutExpired:
-        return (
-            None,
-            f"Successfully accepted all tracked changes: {input_file} -> {output_file}",
-        )
+        # LibreOffice sometimes stays open after saving; the file says what happened.
+        timed_out = True
 
-    if result.returncode != 0:
+    if not timed_out and result.returncode != 0:
         return None, f"Error: LibreOffice failed: {result.stderr}"
+
+    # A running LibreOffice can take the request over and exit at once, so check the file.
+    left = _tracked_changes(output_path)
+    if left:
+        why = "timed out" if timed_out else "did not apply them"
+        return None, (
+            f"Error: tracked changes were NOT accepted (LibreOffice {why}); "
+            f"{output_file} still has {left}. Close LibreOffice and run this again."
+        )
 
     return (
         None,
@@ -88,34 +107,56 @@ def accept_changes(
     )
 
 
-def _setup_libreoffice_macro() -> bool:
+def _tracked_changes(document: Path) -> str:
+    """The tracked changes still in the file, or why it cannot be read; "" if none."""
+    try:
+        with zipfile.ZipFile(document) as archive:
+            if "word/document.xml" not in archive.namelist():
+                return "no word/document.xml (not a complete DOCX)"
+            found = set()
+            for name in archive.namelist():
+                if name.startswith("word/") and name.endswith(".xml"):
+                    found.update(TRACKED.findall(archive.read(name)))
+    except (OSError, zipfile.BadZipFile) as e:
+        return f"an unreadable content ({e})"
+    return ", ".join(f"<w:{tag.decode()}>" for tag in sorted(found))
+
+
+def _setup_libreoffice_macro() -> str | None:
+    """Puts the macro into the profile; returns the error message if it cannot."""
     macro_dir = Path(MACRO_DIR)
     macro_file = macro_dir / "Module1.xba"
 
     if macro_file.exists() and "AcceptAllTrackedChanges" in macro_file.read_text():
-        return True
+        return None
 
     if not macro_dir.exists():
-        subprocess.run(
-            [
-                "soffice",
-                "--headless",
-                f"-env:UserInstallation=file://{LIBREOFFICE_PROFILE}",
-                "--terminate_after_init",
-            ],
-            capture_output=True,
-            timeout=10,
-            check=False,
-            env=get_soffice_env(),
-        )
-        macro_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.run(
+                [
+                    soffice_program(),
+                    "--headless",
+                    f"-env:UserInstallation={Path(LIBREOFFICE_PROFILE).as_uri()}",
+                    "--terminate_after_init",
+                ],
+                capture_output=True,
+                timeout=60,
+                check=False,
+                env=get_soffice_env(),
+            )
+        except subprocess.TimeoutExpired:
+            return (
+                "Error: LibreOffice did not finish its first start within 60 seconds; "
+                "no changes were accepted. Run this again."
+            )
 
     try:
+        macro_dir.mkdir(parents=True, exist_ok=True)
         macro_file.write_text(ACCEPT_CHANGES_MACRO)
-        return True
-    except Exception as e:
+        return None
+    except OSError as e:
         logger.warning(f"Failed to setup LibreOffice macro: {e}")
-        return False
+        return f"Error: Failed to setup LibreOffice macro: {e}"
 
 
 if __name__ == "__main__":

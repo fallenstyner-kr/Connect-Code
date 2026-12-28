@@ -23,7 +23,7 @@ cargo build
 ## 테스트
 
 ```powershell
-cargo test --workspace   # engine 596 lib + desktop + 통합 13개 스위트 (streaming_sse 13 포함) 0 실패 · 하네스 66/66
+cargo test --workspace   # 결과 줄이 모두 `0 failed` 여야 한다. 시간을 재는 시험은 PC 가 바쁘면 실패할 수 있으니 그 시험만 다시 돌려 본다.
 ```
 
 ### A-1 차분 시험 (원본 CLI ↔ 이 엔진, 같은 입력)
@@ -108,8 +108,8 @@ New-Item -ItemType Directory -Path $ws | Out-Null
 .\target\debug\connect-desktop.exe
 ```
 
-설정 파일: `%APPDATA%/connect-code/config.json` (자동 생성).
-작업 폴더: `CONNECT_WORKSPACE` 환경변수 (없으면 임시 폴더).
+설정 파일: `%USERPROFILE%\Connect Code\config.json` (CLI · IDE 와 함께 쓴다. `CONNECT_CODE_DATA_DIR` 로 옮긴다).
+작업 폴더: 실행 인자의 폴더 → 저장된 폴더(`config.json` 의 `workspace`) → `CONNECT_WORKSPACE` → 공용 데이터 폴더의 `workspace/`.
 
 데스크톱이 처리하는 웹뷰 메시지: `prompt` · `permissionDecision` · `userQuestionDecision` ·
 `stopGeneration` · `ready` · `modeSelected` · `modelSelected` · `attach` · `settings:get` ·

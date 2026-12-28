@@ -114,7 +114,7 @@ pub fn make_permission_request(
             // 원본 `main.js` 는 critical || cannotRemember 일 때 Allow Always 를 뺀다.
             "cannotRemember": critical || bash_unbounded,
             "allowAlwaysScope": scope,
-            "allowForRunLabel": "Allow for this run",
+            "allowForRunLabel": "Allow everything for this run",
             "toolUse": { "id": request_id, "name": tool_name, "input": tool_input },
         }
     })
@@ -429,7 +429,7 @@ mod tests {
         // critical 이 아닌 카드는 Allow Always 를 낼 수 있어야 한다.
         let ok = make_permission_request("req-2", "test", "detail", false, "write_file", &json!({}));
         assert_eq!(ok["request"]["cannotRemember"], false);
-        assert_eq!(msg["request"]["allowForRunLabel"], "Allow for this run");
+        assert_eq!(msg["request"]["allowForRunLabel"], "Allow everything for this run");
     }
 
     #[test]

@@ -10,6 +10,7 @@ declare module "vscode" {
   export interface ExtensionContext {
     subscriptions: Array<{ dispose(): unknown }>;
     globalState: { get<T>(key: string): T | undefined; update(key: string, value: unknown): Thenable<void> };
+    globalStorageUri: Uri;
     workspaceState: { get<T>(key: string): T | undefined; update(key: string, value: unknown): Thenable<void> };
     secrets: SecretStorage;
     extensionUri: Uri;
@@ -111,7 +112,8 @@ declare module "vscode" {
   export const window: {
     showInformationMessage(message: string, ...items: string[]): Thenable<string | undefined>;
     showWarningMessage(message: string, ...items: string[]): Thenable<string | undefined>;
-    showWarningMessage(message: string, options: { modal?: boolean }, ...items: string[]): Thenable<string | undefined>;
+    showWarningMessage(message: string, options: { modal?: boolean; detail?: string }, ...items: string[]): Thenable<string | undefined>;
+    showWarningMessage<T extends { title: string; isCloseAffordance?: boolean }>(message: string, options: { modal?: boolean; detail?: string }, ...items: T[]): Thenable<T | undefined>;
     showErrorMessage(message: string, ...items: string[]): Thenable<string | undefined>;
     /** 상태 표시줄에 잠깐 남기는 낮은 강도의 안내 (실제 API: `window.setStatusBarMessage(text, hideAfterTimeout)`). */
     setStatusBarMessage(text: string, hideAfter: number | PromiseLike<unknown>): { dispose(): void };

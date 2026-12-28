@@ -377,8 +377,9 @@ pub fn init_shared_user_folder(data_dir: &Path, migrate_legacy_appdata: bool) ->
                         # CONNECT_BASE_URL=http://127.0.0.1:8000/v1\n\
                         # CONNECT_MODEL=\n\
                         # CONNECT_API_KEY=\n\
-                        # CONNECT_CODE_DATA_DIR=\n\
-                        # CONNECT_CODE_LOG_DIR=\n";
+                        # CONNECT_CODE_LOG_DIR=   (full path of the log folder)\n\
+                        # The data folder cannot be moved from this file, which lies inside it:\n\
+                        # set CONNECT_CODE_DATA_DIR as a real environment variable instead.\n";
         fs::write(&env_path, template)
             .map_err(|e| format!("failed to write {}: {e}", env_path.display()))?;
     }
@@ -473,18 +474,19 @@ fn inherit_previous_install(opts: &mut InstallOptions, registered: Option<&Path>
     }
 }
 
-/// GUI 입력 칸의 폴더 값 — 비었으면 `None`(지금 값 유지), 상대 경로는 거절한다(PKG-08).
+/// GUI 입력 칸의 폴더 값 — 빈 칸과 상대 경로는 거절한다(PKG-08).
 /// 상대 경로가 바로 가기 · 레지스트리에 적히면 깨지고, 상대 데이터 폴더는 엔진이 버린다.
-fn gui_dir(label: &str, text: &str) -> Result<Option<PathBuf>, String> {
+/// 빈 칸을 받으면 화면에 없는 이전 폴더에 말없이 설치된다(49차 BUG-067).
+fn gui_dir(label: &str, text: &str) -> Result<PathBuf, String> {
     let text = text.trim();
     if text.is_empty() {
-        return Ok(None);
+        return Err(format!("{label}를 입력하세요. 비워 두면 설치하지 않습니다. (Enter a folder.)"));
     }
     let path = PathBuf::from(text);
     if !path.is_absolute() {
         return Err(format!("{label}는 전체 경로로 입력하세요. (Enter an absolute path.)\n{text}"));
     }
-    Ok(Some(path))
+    Ok(path)
 }
 
 const BACKUP_PREFIX: &str = ".connect-upgrade-backup-";
@@ -536,7 +538,12 @@ fn ensure_not_locked(action: &str, paths: impl Iterator<Item = PathBuf>) -> Resu
         if !path.is_file() {
             continue;
         }
-        if let Err(e) = fs::OpenOptions::new().write(true).open(&path) {
+        let mut options = fs::OpenOptions::new();
+        options.write(true);
+        // 쓰기는 되어도 지우기 · 이름 바꾸기가 막힌 파일(공유 삭제 없이 열어 둔 것)이 있다.
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, 0x4000_0000 | 0x0001_0000); // GENERIC_WRITE | DELETE
+        if let Err(e) = options.open(&path) {
             return Err(file_error(action, &path, &e));
         }
     }
@@ -601,7 +608,78 @@ impl FileSwap {
     }
 }
 
+/// 운영체제·압축 라이브러리의 오류는 영어다 — 무슨 일이고 무엇을 할지를 한국어로 먼저 말한다(49차 BUG-067).
+fn korean_first(doing: &str, error: String) -> String {
+    format!("{doing}하지 못했습니다. 아래 내용을 확인한 뒤 다시 실행해 주세요.\n{error}")
+}
+
+/// Windows 가 실행 파일 경로로 받아 주는 가장 긴 길이(MAX_PATH 260 에서 끝의 NUL 을 뺀 것).
+const MAX_INSTALL_PATH: usize = 259;
+
+/// 설치 폴더 자체의 한도. 앱은 실행 때 `<설치 폴더>\connect-desktop.exe.WebView2\…` 를 만들고
+/// (200자 폴더에서 258자까지), 그 경로가 길면 켜지지 않는다 — 브라우저가 파일을 늘릴 여유를 남긴다.
+const MAX_INSTALL_DIR: usize = 180;
+/// 이 길이까지는 설치본이 켜지는 것을 확인했다.
+const MAX_WORKING_INSTALL_DIR: usize = 200;
+
+/// 설치 폴더가 길면 "설치 완료" 가 떠도 프로그램이 켜지지 않는다(49차 BUG-066).
+/// 이미 그 폴더에서 켜지고 있는 설치본의 업그레이드는 막지 않는다.
+fn ensure_folder_length(install_dir: &Path) -> Result<(), String> {
+    let length = install_dir.components().collect::<PathBuf>().to_string_lossy().encode_utf16().count();
+    if !cfg!(windows) || length <= MAX_INSTALL_DIR {
+        return Ok(());
+    }
+    let installed = read_manifest(install_dir).is_some();
+    // 켜진 적 있는 프로필에만 Default 가 있다. 그 안의 파일은 정상으로 닫아도 아직 안 써졌을 수 있다.
+    let has_run = install_dir.join(r"connect-desktop.exe.WebView2\EBWebView\Default").is_dir();
+    if installed && (has_run || length <= MAX_WORKING_INSTALL_DIR) {
+        return Ok(());
+    }
+    let old = if installed {
+        "\n이 폴더의 기존 설치본은 켜지지 않는 상태입니다. 설정과 대화는 데이터 폴더에 남아 있습니다."
+    } else {
+        ""
+    };
+    Err(format!(
+        "설치 폴더 경로가 {length}자라서 설치하지 않았습니다. {MAX_INSTALL_DIR}자 이하인 폴더를 고르세요. \
+         더 길면 설치해도 프로그램이 켜지지 않습니다.{old}\n(The install folder path is {length} characters; \
+         choose a folder of at most {MAX_INSTALL_DIR}.)\n{}",
+        install_dir.display()
+    ))
+}
+
+/// 설치할 파일 하나하나의 경로도 Windows 한도를 넘지 않아야 한다 — 복사 전에 거절한다.
+fn ensure_path_length(install_dir: &Path, targets: &[PathBuf]) -> Result<(), String> {
+    let longest = targets
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(std::iter::once(Path::new(MANIFEST_NAME)))
+        .map(|rel| install_dir.join(rel).to_string_lossy().encode_utf16().count())
+        .max()
+        .unwrap_or(0);
+    if cfg!(windows) && longest > MAX_INSTALL_PATH {
+        return Err(format!(
+            "설치 폴더 경로가 너무 길어 설치하지 않았습니다. 더 짧은 폴더를 고르세요. 가장 긴 파일의 경로가 {longest}자이고, \
+             Windows 에서는 {MAX_INSTALL_PATH}자까지입니다. (The install folder path is too long. Choose a shorter folder.)\n{}",
+            install_dir.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn install_from_zip_bytes<F>(
+    zip_bytes: &[u8],
+    stub_or_self_exe: Option<&Path>,
+    opts: &InstallOptions,
+    progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u32, &str),
+{
+    install_payload(zip_bytes, stub_or_self_exe, opts, progress).map_err(|e| korean_first("설치", e))
+}
+
+fn install_payload<F>(
     zip_bytes: &[u8],
     stub_or_self_exe: Option<&Path>,
     opts: &InstallOptions,
@@ -611,9 +689,6 @@ where
     F: FnMut(u32, &str),
 {
     progress(5, "설치 폴더를 준비하는 중...");
-    fs::create_dir_all(&opts.install_dir)
-        .map_err(|e| format!("failed to create {}: {e}", opts.install_dir.display()))?;
-
     let cursor = Cursor::new(zip_bytes);
     let mut archive =
         ZipArchive::new(cursor).map_err(|e| format!("invalid installer payload: {e}"))?;
@@ -632,6 +707,10 @@ where
     if uninstaller.is_some() {
         targets.push(PathBuf::from("Uninstall.exe"));
     }
+    ensure_folder_length(&opts.install_dir)?;
+    ensure_path_length(&opts.install_dir, &targets)?;
+    fs::create_dir_all(&opts.install_dir)
+        .map_err(|e| format!("설치 폴더를 만들 수 없습니다. {}: {e}", opts.install_dir.display()))?;
     let ours: std::collections::HashSet<String> =
         manifest_files(&opts.install_dir).unwrap_or_default().iter().map(|rel| rel_key(Path::new(rel))).collect();
     let foreign: Vec<String> = targets
@@ -843,7 +922,14 @@ fn run_silent_install(
     })
 }
 
-pub fn uninstall_dir<F>(opts: &InstallOptions, mut progress: F) -> Result<(), String>
+pub fn uninstall_dir<F>(opts: &InstallOptions, progress: F) -> Result<(), String>
+where
+    F: FnMut(u32, &str),
+{
+    remove_installation(opts, progress).map_err(|e| korean_first("제거", e))
+}
+
+fn remove_installation<F>(opts: &InstallOptions, mut progress: F) -> Result<(), String>
 where
     F: FnMut(u32, &str),
 {
@@ -1496,6 +1582,35 @@ mod win_gui {
         dw_icc: u32,
     }
 
+    /// 배치가 가정하는 창 안쪽 크기. 제목 줄 높이가 배율마다 달라 바깥 크기를 고정하면 아래가 잘린다.
+    const CLIENT_W: i32 = 540;
+    const CLIENT_H: i32 = 381;
+    /// 글자 크기는 배율과 무관하게 고정(px)이라 상자만 글에 맞으면 어느 배율에서도 잘리지 않는다(49차 BUG-065).
+    const BODY_FONT_H: i32 = -14;
+    const TEXT_W: i32 = 490;
+    /// 첫 화면 안내(두 줄)의 위치·높이.
+    const INFO_Y: i32 = 48;
+    const INFO_H: i32 = 40;
+    /// 상태 줄은 긴 경고·오류가 두 줄이 된다.
+    const STATUS_Y: i32 = 260;
+    const STATUS_H: i32 = 40;
+    const REMOVE_INFO: &str = "설치된 Connect Code Desktop 실행 파일을 제거합니다.\r\n공용 사용자 폴더(로그 · 대화 이력 · .env · 설정)는 보존됩니다.";
+
+    fn webview_info(version: Option<&str>) -> String {
+        match version {
+            Some(v) => format!("WebView2 런타임 감지됨 (v{v})\r\nCLI · Desktop · IDE 공용 폴더 사용"),
+            None => "WebView2 런타임 미감지\r\n실행 전 Edge WebView2 설치가 필요합니다.".into(),
+        }
+    }
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
@@ -1565,6 +1680,9 @@ mod win_gui {
         fn LoadIconW(h_instance: HINSTANCE, lp_icon_name: *const u16) -> HICON;
         fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
         fn GetSystemMetrics(n_index: i32) -> i32;
+        fn GetClientRect(h_wnd: HWND, lp_rect: *mut Rect) -> i32;
+        fn GetWindowRect(h_wnd: HWND, lp_rect: *mut Rect) -> i32;
+        fn SetWindowPos(h_wnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
         fn MessageBoxW(h_wnd: HWND, text: *const u16, caption: *const u16, u_type: u32) -> i32;
     }
 
@@ -1709,8 +1827,7 @@ mod win_gui {
                     make_ctrl(hwnd, hinst, "STATIC", &header_title, SS_LEFT, 24, 18, 490, 28, 200, f_title);
 
                     if is_uninst {
-                        let sub = "설치된 Connect Code Desktop 실행 파일을 제거합니다.\r\n공용 사용자 폴더(로그 · 대화 이력 · .env · 설정)는 보존됩니다.";
-                        make_ctrl(hwnd, hinst, "STATIC", sub, SS_LEFT, 24, 52, 490, 38, 201, f_body);
+                        make_ctrl(hwnd, hinst, "STATIC", REMOVE_INFO, SS_LEFT, 24, INFO_Y, TEXT_W, INFO_H, 201, f_body);
                         make_ctrl(hwnd, hinst, "STATIC", "제거할 설치 경로:", SS_LEFT, 24, 108, 160, 20, 202, f_body);
                         // M-6: 화면에 보이는 제거 경로가 실제 제거 대상(`--dir` 지정 포함)과 같아야 한다.
                         let target = super::resolve_uninstall_target_with_exe(
@@ -1731,19 +1848,16 @@ mod win_gui {
                             ID_EDIT_INSTALL_DIR,
                             f_body,
                         );
-                        make_ctrl(hwnd, hinst, "STATIC", "제거 준비 완료", SS_LEFT, 24, 248, 490, 22, ID_LBL_STATUS, f_body);
-                        let pb = make_ctrl(hwnd, hinst, "msctls_progress32", "", PBS_SMOOTH, 24, 274, 490, 20, ID_PROGRESS, null_mut());
+                        make_ctrl(hwnd, hinst, "STATIC", "제거 준비 완료", SS_LEFT, 24, STATUS_Y - 12, TEXT_W, STATUS_H, ID_LBL_STATUS, f_body);
+                        let pb = make_ctrl(hwnd, hinst, "msctls_progress32", "", PBS_SMOOTH, 24, 294, 490, 20, ID_PROGRESS, null_mut());
                         SendMessageW(pb, PBM_SETRANGE32, 0, 100);
                         make_ctrl(hwnd, hinst, "BUTTON", "제거", WS_TABSTOP | BS_DEFPUSHBUTTON, 326, 326, 90, 32, ID_BTN_ACTION, f_body);
                         make_ctrl(hwnd, hinst, "BUTTON", "취소", WS_TABSTOP, 424, 326, 90, 32, ID_BTN_CANCEL, f_body);
                     } else {
-                        let wv2_txt = match detect_webview2_version() {
-                            Some(v) => format!("WebView2 런타임 감지됨 (v{v}) — CLI · Desktop · IDE 공용 폴더 사용"),
-                            None => "WebView2 런타임 미감지 — 실행 전 Edge WebView2 설치가 필요합니다.".into(),
-                        };
-                        make_ctrl(hwnd, hinst, "STATIC", &wv2_txt, SS_LEFT, 24, 50, 490, 22, 201, f_body);
+                        let info = webview_info(detect_webview2_version().as_deref());
+                        make_ctrl(hwnd, hinst, "STATIC", &info, SS_LEFT, 24, INFO_Y, TEXT_W, INFO_H, 201, f_body);
 
-                        make_ctrl(hwnd, hinst, "STATIC", "설치 폴더:", SS_LEFT, 24, 86, 160, 20, 202, f_body);
+                        make_ctrl(hwnd, hinst, "STATIC", "설치 폴더:", SS_LEFT, 24, 94, 160, 20, 202, f_body);
                         make_ctrl(
                             hwnd,
                             hinst,
@@ -1751,13 +1865,13 @@ mod win_gui {
                             &st.opts.install_dir.to_string_lossy(),
                             WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
                             24,
-                            108,
+                            116,
                             404,
                             25,
                             ID_EDIT_INSTALL_DIR,
                             f_body,
                         );
-                        make_ctrl(hwnd, hinst, "BUTTON", "찾아보기", WS_TABSTOP, 434, 107, 80, 27, ID_BTN_BROWSE_INSTALL, f_body);
+                        make_ctrl(hwnd, hinst, "BUTTON", "찾아보기", WS_TABSTOP, 434, 115, 80, 27, ID_BTN_BROWSE_INSTALL, f_body);
 
                         make_ctrl(
                             hwnd,
@@ -1766,7 +1880,7 @@ mod win_gui {
                             "공용 사용자 데이터 폴더 (로그 · 이력 · .env · 설정 · 세션 공유):",
                             SS_LEFT,
                             24,
-                            146,
+                            150,
                             490,
                             20,
                             203,
@@ -1779,13 +1893,13 @@ mod win_gui {
                             &st.opts.data_dir.to_string_lossy(),
                             WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
                             24,
-                            168,
+                            172,
                             404,
                             25,
                             ID_EDIT_DATA_DIR,
                             f_body,
                         );
-                        make_ctrl(hwnd, hinst, "BUTTON", "찾아보기", WS_TABSTOP, 434, 167, 80, 27, ID_BTN_BROWSE_DATA, f_body);
+                        make_ctrl(hwnd, hinst, "BUTTON", "찾아보기", WS_TABSTOP, 434, 171, 80, 27, ID_BTN_BROWSE_DATA, f_body);
 
                         let c1 = make_ctrl(hwnd, hinst, "BUTTON", "바탕 화면 바로 가기 만들기", WS_TABSTOP | BS_AUTOCHECKBOX, 24, 208, 230, 22, ID_CHK_DESKTOP, f_body);
                         SendMessageW(c1, BM_SETCHECK, if st.opts.create_desktop_shortcut { BST_CHECKED } else { 0 }, 0);
@@ -1794,12 +1908,12 @@ mod win_gui {
                         let c3 = make_ctrl(hwnd, hinst, "BUTTON", "설치 완료 후 Connect Code 실행", WS_TABSTOP | BS_AUTOCHECKBOX, 24, 234, 280, 22, ID_CHK_LAUNCH, f_body);
                         SendMessageW(c3, BM_SETCHECK, if st.opts.launch_after_install { BST_CHECKED } else { 0 }, 0);
 
-                        make_ctrl(hwnd, hinst, "STATIC", "설치 준비 완료", SS_LEFT, 24, 268, 490, 20, ID_LBL_STATUS, f_body);
-                        let pb = make_ctrl(hwnd, hinst, "msctls_progress32", "", PBS_SMOOTH, 24, 292, 490, 20, ID_PROGRESS, null_mut());
+                        make_ctrl(hwnd, hinst, "STATIC", "설치 준비 완료", SS_LEFT, 24, STATUS_Y, TEXT_W, STATUS_H, ID_LBL_STATUS, f_body);
+                        let pb = make_ctrl(hwnd, hinst, "msctls_progress32", "", PBS_SMOOTH, 24, 306, 490, 18, ID_PROGRESS, null_mut());
                         SendMessageW(pb, PBM_SETRANGE32, 0, 100);
 
-                        make_ctrl(hwnd, hinst, "BUTTON", "설치", WS_TABSTOP | BS_DEFPUSHBUTTON, 326, 334, 90, 32, ID_BTN_ACTION, f_body);
-                        make_ctrl(hwnd, hinst, "BUTTON", "취소", WS_TABSTOP, 424, 334, 90, 32, ID_BTN_CANCEL, f_body);
+                        make_ctrl(hwnd, hinst, "BUTTON", "설치", WS_TABSTOP | BS_DEFPUSHBUTTON, 326, 336, 90, 32, ID_BTN_ACTION, f_body);
+                        make_ctrl(hwnd, hinst, "BUTTON", "취소", WS_TABSTOP, 424, 336, 90, 32, ID_BTN_CANCEL, f_body);
                     }
                 });
                 0
@@ -1964,7 +2078,7 @@ mod win_gui {
             let dir = gui_dir("설치 폴더", &get_hwnd_text(GetDlgItem(hwnd, ID_EDIT_INSTALL_DIR as i32)));
             let data = gui_dir("데이터 폴더", &get_hwnd_text(GetDlgItem(hwnd, ID_EDIT_DATA_DIR as i32)));
             match (dir, data) {
-                (Ok(dir), Ok(data)) => typed = (dir, data),
+                (Ok(dir), Ok(data)) => typed = (Some(dir), Some(data)),
                 (Err(error), _) | (_, Err(error)) => {
                     let title = wide("오류");
                     let body = wide(&error);
@@ -2060,6 +2174,67 @@ mod win_gui {
         });
     }
 
+    /// 창 안쪽이 배치가 가정하는 크기가 되게 바깥 크기를 맞춘다.
+    unsafe fn fit_client_area(hwnd: HWND) {
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOZORDER: u32 = 0x0004;
+        let empty = || Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        let (mut outer, mut inner) = (empty(), empty());
+        if GetWindowRect(hwnd, &mut outer) == 0 || GetClientRect(hwnd, &mut inner) == 0 {
+            return;
+        }
+        let width = CLIENT_W + (outer.right - outer.left) - inner.right;
+        let height = CLIENT_H + (outer.bottom - outer.top) - inner.bottom;
+        SetWindowPos(hwnd, null_mut(), 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);
+    }
+
+    #[cfg(test)]
+    mod layout_tests {
+        use super::*;
+
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn CreateCompatibleDC(hdc: HDC) -> HDC;
+            fn SelectObject(hdc: HDC, object: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+            fn DeleteDC(hdc: HDC) -> i32;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn DrawTextW(hdc: HDC, text: *const u16, len: i32, rect: *mut Rect, format: u32) -> i32;
+        }
+
+        /// 정적 컨트롤과 같은 방식(낱말 단위 줄바꿈)으로 그릴 때의 크기.
+        fn size_of(text: &str) -> (i32, i32) {
+            const DT_WORDBREAK: u32 = 0x0010;
+            const DT_EXPANDTABS: u32 = 0x0040;
+            const DT_CALCRECT: u32 = 0x0400;
+            let face = wide("맑은 고딕");
+            unsafe {
+                let dc = CreateCompatibleDC(null_mut());
+                let font = CreateFontW(BODY_FONT_H, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr());
+                let old = SelectObject(dc, font);
+                let text = wide(text);
+                let mut rect = Rect { left: 0, top: 0, right: TEXT_W, bottom: 0 };
+                DrawTextW(dc, text.as_ptr(), -1, &mut rect, DT_WORDBREAK | DT_EXPANDTABS | DT_CALCRECT);
+                SelectObject(dc, old);
+                DeleteObject(font);
+                DeleteDC(dc);
+                (rect.right - rect.left, rect.bottom - rect.top)
+            }
+        }
+
+        #[test]
+        fn every_line_of_the_first_page_fits_its_box() {
+            for text in [webview_info(Some("159.0.4402.78")), webview_info(None), REMOVE_INFO.to_string()] {
+                let (width, height) = size_of(&text);
+                assert!(width <= TEXT_W && height <= INFO_H, "{width}x{height} in {TEXT_W}x{INFO_H}: {text}");
+            }
+            let partial = format!("{INSTALL_PARTIAL_PREFIX}공용 사용자 폴더, 바탕 화면 바로 가기, 시작 메뉴 바로 가기, 제거 정보 등록");
+            let (width, height) = size_of(&partial);
+            assert!(width <= TEXT_W && height <= STATUS_H, "{width}x{height}: {partial}");
+        }
+    }
+
     pub fn run(opts: InstallOptions, is_uninstall: bool, zip_bytes: Option<Vec<u8>>) -> i32 {
         unsafe {
             let icc = InitCommonControlsEx {
@@ -2070,7 +2245,7 @@ mod win_gui {
 
             let hinst = GetModuleHandleW(null());
             let font_name = wide("맑은 고딕");
-            let font_body = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, font_name.as_ptr());
+            let font_body = CreateFontW(BODY_FONT_H, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, font_name.as_ptr());
             let font_title = CreateFontW(-20, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, font_name.as_ptr());
             let bg_brush = CreateSolidBrush(0x00FF_FFFF);
 
@@ -2141,6 +2316,7 @@ mod win_gui {
                 MessageBoxW(null_mut(), err_m.as_ptr(), err_t.as_ptr(), MB_OK | MB_ICONERROR);
                 return 1;
             }
+            fit_client_area(hwnd);
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
 
@@ -2467,6 +2643,7 @@ mod tests {
         let env_raw = fs::read_to_string(data_dir.join(".env")).unwrap();
         assert!(env_raw.contains("CONNECT_BASE_URL"));
         assert!(env_raw.contains("CONNECT_CODE_LOG_DIR"));
+        assert!(!env_raw.contains("# CONNECT_CODE_DATA_DIR="), "데이터 폴더는 .env 로 옮길 수 없으니 그렇게 적지 않는다");
         assert_eq!(fs::read_to_string(data_dir.join("config.json")).unwrap(), "{}\n");
         let _ = fs::remove_dir_all(&root);
     }
@@ -2707,14 +2884,16 @@ mod tests {
         install_from_zip_bytes(&v1, Some(&setup), &opts, |_, _| {}).unwrap();
         let (setup, v2) = packed(&root, &[("connect-desktop.exe", "D2"), ("connect-engine.exe", "E2")]);
 
-        // 공유를 허용하지 않고 열어 둔 파일 = 실행 중인 파일.
-        let held = fs::OpenOptions::new().read(true).share_mode(0).open(target.join("connect-engine.exe")).unwrap();
-        assert!(install_from_zip_bytes(&v2, Some(&setup), &opts, |_, _| {}).is_err());
-        assert_eq!(fs::read_to_string(target.join("connect-desktop.exe")).unwrap(), "D1", "새 · 옛 파일이 섞였다");
-        assert!(uninstall_dir(&opts, |_, _| {}).is_err());
-        assert!(target.join("connect-desktop.exe").is_file(), "반쪽 제거");
-        assert!(target.join(MANIFEST_NAME).is_file());
-        drop(held);
+        // 공유를 허용하지 않고 열어 둔 파일 = 실행 중인 파일. 3 = 읽기 · 쓰기만 나누고 지우기는 막은 것(49차 재확인).
+        for share in [0, 3] {
+            let held = fs::OpenOptions::new().read(true).share_mode(share).open(target.join("connect-engine.exe")).unwrap();
+            assert!(install_from_zip_bytes(&v2, Some(&setup), &opts, |_, _| {}).is_err());
+            assert_eq!(fs::read_to_string(target.join("connect-desktop.exe")).unwrap(), "D1", "새 · 옛 파일이 섞였다");
+            assert!(uninstall_dir(&opts, |_, _| {}).is_err());
+            assert!(target.join("connect-desktop.exe").is_file(), "반쪽 제거 {share}");
+            assert!(target.join(MANIFEST_NAME).is_file());
+            drop(held);
+        }
 
         install_from_zip_bytes(&v2, Some(&setup), &opts, |_, _| {}).unwrap();
         assert_eq!(fs::read_to_string(target.join("connect-engine.exe")).unwrap(), "E2");
@@ -3112,8 +3291,97 @@ mod pkg_tests {
         for bad in ["rel\\app", "app", r"\rooted", "C:drive-relative", "\"C:\\quoted\""] {
             assert!(gui_dir("설치 폴더", bad).is_err(), "{bad}");
         }
-        assert_eq!(gui_dir("설치 폴더", "   ").unwrap(), None);
-        assert_eq!(gui_dir("설치 폴더", r" C:\Apps\Connect Code ").unwrap(), Some(PathBuf::from(r"C:\Apps\Connect Code")));
+        assert_eq!(gui_dir("설치 폴더", r" C:\Apps\Connect Code ").unwrap(), PathBuf::from(r"C:\Apps\Connect Code"));
+    }
+
+    #[test]
+    fn an_empty_folder_field_is_refused_with_a_sentence() {
+        for empty in ["", "   "] {
+            let error = gui_dir("설치 폴더", empty).unwrap_err();
+            assert!(error.starts_with("설치 폴더를 입력하세요"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_folder_too_long_for_the_app_to_start_is_refused_before_anything_is_created() {
+        let root = root("toolong");
+        let (v1, setup) = payload(&root, "1");
+        let units = |dir: &Path| dir.to_string_lossy().encode_utf16().count();
+        // `root` 아래에 전체 길이가 `total` 인 폴더.
+        let folder = |total: usize| {
+            let mut dir = root.join(format!("f{total}"));
+            let mut left = total - units(&dir);
+            while left > 1 {
+                let n = (left - 1).min(60);
+                let n = if left - 1 - n == 1 { n - 1 } else { n };
+                dir.push("d".repeat(n));
+                left -= n + 1;
+            }
+            assert_eq!(units(&dir), total);
+            dir
+        };
+        let install = |dir: &Path| install_from_zip_bytes(&v1, Some(&setup), &opts(dir, &root.join("data")), |_, _| {});
+
+        let error = install(&folder(181)).unwrap_err();
+        assert!(error.starts_with("설치하지 못했습니다"), "{error}");
+        assert!(error.contains("경로가 181자") && error.contains("180자 이하"), "{error}");
+        assert!(!root.join("f181").exists() && !root.join("data").exists(), "아무것도 만들지 않아야 한다");
+        install(&folder(180)).unwrap();
+
+        // 예전에 설치해 둔 긴 폴더: 켜지는 설치본은 업그레이드하고, 켜진 적 없는 긴 것은 까닭을 말한다.
+        let installed = |total: usize| {
+            let dir = folder(total);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(MANIFEST_NAME), r#"{"files":[]}"#).unwrap();
+            dir
+        };
+        install(&installed(200)).unwrap();
+        let long = installed(229);
+        let error = install(&long).unwrap_err();
+        assert!(error.contains("켜지지 않는 상태") && error.contains("경로가 229자"), "{error}");
+        let profile = long.join(r"connect-desktop.exe.WebView2\EBWebView\Default");
+        fs::create_dir_all(&profile).unwrap();
+        install(&long).unwrap();
+
+        // 파일 하나의 경로가 Windows 한도를 넘는 것도 따로 막는다.
+        let deep = PathBuf::from("d".repeat(259 - 180));
+        assert!(ensure_path_length(&folder(180), &[deep]).unwrap_err().contains("가장 긴 파일"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_errors_start_with_a_korean_sentence() {
+        let root = root("koreanfirst");
+        let (v1, setup) = payload(&root, "1");
+        // 설치 폴더 자리에 파일이 있으면 운영체제 오류가 난다.
+        let blocked = root.join("a-file");
+        fs::write(&blocked, b"x").unwrap();
+        let o = opts(&blocked, &root.join("data"));
+        let error = install_from_zip_bytes(&v1, Some(&setup), &o, |_, _| {}).unwrap_err();
+        assert!(error.starts_with("설치하지 못했습니다."), "{error}");
+        let error = install_from_zip_bytes(b"not a zip", Some(&setup), &o, |_, _| {}).unwrap_err();
+        assert!(error.starts_with("설치하지 못했습니다."), "{error}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_folder_readme_is_the_one_for_the_receiver() {
+        let build = include_str!("../../../build.ps1");
+        assert!(build.contains("'DIST_README.md' = 'README.md'"), "build.ps1 copies another document to dist\\README.md");
+        let readme = include_str!("../../DIST_README.md");
+        for said in ["ConnectCode-Desktop-Setup-", ".vsix", "USER_GUIDE.md", "source-revision.md", r"%USERPROFILE%\Connect Code"] {
+            assert!(readme.contains(said), "{said}");
+        }
+        for developer_note in ["cargo ", "하네스", "TypeScript"] {
+            assert!(!readme.contains(developer_note), "{developer_note}");
+        }
+        assert!(readme.lines().count() <= 60);
+    }
+
+    #[test]
+    fn the_guide_says_how_to_read_korean_output_in_powershell() {
+        let guide = include_str!("../../USER_GUIDE.md");
+        assert!(guide.contains("[Console]::OutputEncoding = [Text.Encoding]::UTF8"));
     }
 
     #[test]

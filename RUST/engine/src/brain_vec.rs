@@ -54,6 +54,17 @@ impl BrainEmbedder {
     }
 }
 
+/// 항목이 많으면 코어에 나눠 처리한다. 결과는 입력 순서 그대로다.
+pub(crate) fn map_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let size = items.len().div_ceil(workers).max(1);
+    let work = &work;
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = items.chunks(size).map(|part| scope.spawn(move || part.iter().map(work).collect::<Vec<R>>())).collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    })
+}
+
 /// 벡터 저장소 — 원본 `BrainVectorStore`.
 #[derive(Debug, Clone)]
 pub struct BrainVectorStore {
@@ -72,6 +83,11 @@ impl BrainVectorStore {
     pub fn add(&mut self, id: &str, text: &str) {
         self.entries
             .push((id.to_string(), BrainEmbedder::embed(text)));
+    }
+
+    /// 여러 글(`(id, 본문)`)을 한 번에 저장한다.
+    pub fn from_texts(texts: &[(&str, &str)]) -> Self {
+        BrainVectorStore { entries: map_parallel(texts, |(id, text)| (id.to_string(), BrainEmbedder::embed(text))) }
     }
 
     /// 코사인 유사도 검색 — `limit` 개.

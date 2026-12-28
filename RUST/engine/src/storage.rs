@@ -397,6 +397,7 @@ pub fn atomic_write_with(
     path: &Path,
     fill: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
 ) -> std::io::Result<Option<FileStamp>> {
+    refuse_unread_state(path)?;
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
@@ -522,12 +523,19 @@ pub fn write_user_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `<이름>.corrupt-<초>.bak` 로 보관한 뒤** 기본값을 돌려준다 — 예전에는 조용히 빈 값으로 시작해 다음
 /// 저장이 손상된 원본을 덮어썼다. 같은 내용의 백업이 이미 있으면 새로 만들지 않는다.
 pub fn read_json_or_backup<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
-    let raw = match std::fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(_) => return T::default(),
+    let read = read_state_file(path);
+    mark_unread_state(path, read.is_err());
+    let raw = match read {
+        Ok(Some(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(None) => return T::default(),
+        Err(e) => {
+            report_unreadable_state(path, &e);
+            return T::default();
+        }
     };
     let text = raw.trim_start_matches('\u{feff}');
-    if text.trim().is_empty() {
+    if is_blank_state(raw.as_bytes()) {
+        report_blank_state_file(path, None);
         return T::default();
     }
     match serde_json::from_str::<T>(text) {
@@ -537,6 +545,125 @@ pub fn read_json_or_backup<T: serde::de::DeserializeOwned + Default>(path: &Path
             T::default()
         }
     }
+}
+
+/// 있는데 읽지 못해 기본값으로 시작한 상태 파일들. 다시 읽을 때까지 덮어쓰지 않는다 — 잠깐 잠긴 파일의
+/// '항상 허용' 규칙 · 메모 · 계획이 다음 저장에서 사라지지 않게.
+fn unread_states() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    static UNREAD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = std::sync::OnceLock::new();
+    UNREAD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn mark_unread_state(path: &Path, unread: bool) {
+    let mut set = unread_states();
+    if unread {
+        set.insert(path.to_path_buf());
+    } else {
+        set.remove(path);
+    }
+}
+
+fn refuse_unread_state(path: &Path) -> std::io::Result<()> {
+    if unread_states().contains(path) && path.exists() {
+        return Err(std::io::Error::other(crate::i18n::tr(
+            "앞서 읽지 못한 파일이라 덮어쓰지 않았습니다. 이번 변경은 저장되지 않았으니 다시 시도하세요.",
+            "Not overwritten, because this file could not be read before. This change was not saved; try again.",
+        )));
+    }
+    Ok(())
+}
+
+/// 상태 파일의 내용. 없으면 `Ok(None)`, 있는데 못 읽으면(잠금 등) `Err` — 둘을 같게 보면 다음 저장이 덮어쓴다.
+pub fn read_state_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut attempt = 0;
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if attempt == 4 => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+        attempt += 1;
+    }
+}
+
+/// 0바이트이거나 공백(BOM 포함)뿐 — 저장이 중간에 끊긴 파일이다. "아직 저장한 것 없음" 은 파일이 없는 것이다.
+pub fn is_blank_state(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    bytes.iter().all(u8::is_ascii_whitespace)
+}
+
+static DAMAGE_NOTICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// 잃었거나 읽지 못한 상태 파일을 알린다 — 터미널에는 stderr(데스크톱은 엔진의 stderr 를 카드로 보인다),
+/// 데스크톱 프로세스가 직접 읽은 것은 [`take_damage_notices`] 로 가져간다. 같은 말은 프로세스당 한 번이다.
+pub fn report_damage(message: String) {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if !seen.lock().map(|mut set| set.insert(message.clone())).unwrap_or(true) {
+        return;
+    }
+    eprintln!("[storage] {message}");
+    if let Ok(mut list) = DAMAGE_NOTICES.lock() {
+        list.push(message);
+    }
+}
+
+/// 아직 화면에 보이지 않은 안내를 꺼낸다.
+pub fn take_damage_notices() -> Vec<String> {
+    DAMAGE_NOTICES.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default()
+}
+
+/// 시험용 — 꺼내지 않고 본다(동시에 도는 시험이 서로의 안내를 가져가지 않게).
+#[cfg(test)]
+pub(crate) fn damage_notices_seen() -> Vec<String> {
+    DAMAGE_NOTICES.lock().map(|list| list.clone()).unwrap_or_default()
+}
+
+/// 상태 파일이 있는데 못 읽는다.
+pub fn report_unreadable_state(path: &Path, e: &std::io::Error) {
+    let shown = path.display();
+    report_damage(crate::i18n::tr(
+        &format!("저장 파일을 읽지 못했습니다. 다른 프로그램이 잠그고 있는지 확인한 뒤 다시 시도하세요: {shown} ({e})"),
+        &format!("Could not read a saved file. Check whether another program is holding it, then try again: {shown} ({e})"),
+    ));
+}
+
+/// 비어 있는 상태 파일: 보관할 내용이 없어 백업하지 않는다. 알린 뒤 `empty` 로 바꾸거나(`None` 이면 지운다)
+/// 다음부터는 조용하다 (49차 BUG-042).
+pub fn report_blank_state_file(path: &Path, empty: Option<&[u8]>) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (ko, en) = match name.as_str() {
+        "undo.json" => (
+            "이전 실행의 변경은 이제 되돌릴 수 없습니다. 필요하면 파일을 직접 확인하세요.",
+            "Changes made by earlier runs can no longer be undone. Check the files yourself if you need to.",
+        ),
+        "secrets.json" => (
+            "저장해 둔 API 키가 없어졌습니다. 설정에서(또는 `set-api-key` 로) 다시 입력하세요.",
+            "The saved API keys are gone. Enter them again in settings (or with `set-api-key`).",
+        ),
+        "trust.json" => (
+            "'항상 허용' 한 규칙이 없어졌습니다. 승인 카드에서 다시 허용하세요.",
+            "The 'always allow' rules are gone. Allow them again on the approval cards.",
+        ),
+        _ => (
+            "그 파일에 저장했던 내용은 복구할 수 없습니다. 필요한 항목은 다시 만드세요.",
+            "What was saved in it cannot be recovered. Create the items again if you need them.",
+        ),
+    };
+    let shown = path.display();
+    report_damage(crate::i18n::tr(
+        &format!("저장 파일이 비어 있습니다(저장이 중간에 끊긴 것으로 보입니다): {shown}. {ko}"),
+        &format!("A saved file is empty (a save was probably interrupted): {shown}. {en}"),
+    ));
+    // 방금 누가 쓰고 있는 파일은 건드리지 않는다.
+    if !std::fs::read(path).is_ok_and(|b| is_blank_state(&b)) {
+        return;
+    }
+    let _ = match empty {
+        Some(content) => std::fs::write(path, content),
+        None => std::fs::remove_file(path),
+    };
 }
 
 fn back_up_unreadable(path: &Path, raw: &str) {
@@ -703,6 +830,23 @@ fn delete_if_present(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// 49차 BUG-042: 빈 상태 파일은 알리고 치운다 — 빈 백업은 만들지 않고, 없는 파일은 조용하다.
+    #[test]
+    fn an_empty_state_file_is_reported_and_leaves_no_backup() {
+        let dir = std::env::temp_dir().join(format!("connect-blank-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trust.json");
+        let told = || damage_notices_seen().iter().filter(|m| m.contains(&dir.display().to_string())).count();
+        assert!(read_json_or_backup::<Vec<u32>>(&path).is_empty());
+        assert_eq!(told(), 0, "a missing file is normal");
+        std::fs::write(&path, b"\xef\xbb\xbf \r\n").unwrap();
+        assert!(read_json_or_backup::<Vec<u32>>(&path).is_empty());
+        assert!(read_json_or_backup::<Vec<u32>>(&path).is_empty());
+        assert_eq!(told(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no empty backup");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -961,6 +1105,28 @@ mod tests {
     }
 
     /// plan/11 N-2·N-7: 읽을 수 없는 상태 파일은 백업되고(같은 내용은 한 번만), 없는 파일은 기본값이다.
+    /// 잠겨서 못 읽은 파일을 기본값으로 덮어쓰면 저장해 둔 것이 사라진다.
+    #[cfg(windows)]
+    #[test]
+    fn a_state_file_that_could_not_be_read_is_not_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("connect-unread-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trust.json");
+        std::fs::write(&path, "[1,2]").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(read_json_or_backup::<Vec<u32>>(&path).is_empty());
+        drop(held);
+        assert!(save_json_atomic(&path, &vec![3u32]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1,2]");
+        // 다시 읽으면 저장할 수 있다.
+        let mut list = read_json_or_backup::<Vec<u32>>(&path);
+        list.push(3);
+        save_json_atomic(&path, &list).unwrap();
+        assert_eq!(read_json_or_backup::<Vec<u32>>(&path), vec![1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn read_json_or_backup_keeps_unreadable_files_once() {
         let ws = tmp("json-backup");

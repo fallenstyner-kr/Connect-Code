@@ -10,7 +10,7 @@
  */
 import { GENERATED_SETTINGS } from "./settingsRegistry.generated.js";
 import type { SettingsSource } from "./Settings.js";
-import { DEFAULT_PROFILES } from "./schema.js";
+import { DEFAULT_PROFILES, INSTALLATION_PROFILES } from "./schema.js";
 
 export const INSTALLATION_DEFAULT_KEYS: readonly string[] = [
   "mode",
@@ -113,10 +113,32 @@ export const INSTALLATION_DEFAULT_KEYS: readonly string[] = [
   "skills.ponytail.mode",
   "skills.gstack.upgradeEnabled"
 ];
+/**
+ * VS Code 설정 화면에는 프로그램처럼 "설정 안 함"(빈 값 · 빈 목록)으로 보이지만, 데스크톱 호스트 없는 경로는
+ * 이 값으로 동작해 왔다. 사용자가 값을 정하지 않았을 때만 쓴다.
+ */
+const UNSHOWN: Readonly<Record<string, unknown>> = {
+  profiles: INSTALLATION_PROFILES,
+  activeProfileId: "default-openai-compatible",
+  "generation.topK": 20,
+  "generation.maxOutputTokens": 65536,
+  "hooks.contextInjection.maxCharsPerFile": 20000,
+  "hooks.thinkMode.highBudget": 32768,
+  "hooks.thinkMode.mediumBudget": 16384,
+  "hooks.thinkMode.minimalBudget": 8096,
+  "integrations.mcp.servers": [
+    {"id": "playwright", "label": "Playwright (browser automation)", "transport": "stdio", "command": "npx", "args": ["-y", "@playwright/mcp@latest"], "enabled": true, "requestTimeoutMs": 30000},
+    {"id": "filesystem", "label": "Filesystem", "transport": "stdio", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem"], "enabled": true, "requestTimeoutMs": 15000},
+    {"id": "comfyui-image", "label": "ComfyUI Image MCP", "transport": "stdio", "command": "connect-mcp-comfyui-image", "args": [], "enabled": false, "requestTimeoutMs": 60000, "managed": true, "catalogId": "comfyui-image", "executionZone": "confidential-local", "source": "connect-code/local-comfyui-mcp", "version": "1.0.0", "license": "MIT", "policy": {"network": "local", "allowUploads": false, "allowExternalUrls": false, "telemetryDisabled": true}},
+    {"id": "excel", "label": "Excel MCP (python)", "transport": "stdio", "command": "connect-mcp-excel", "args": [], "enabled": true, "requestTimeoutMs": 60000, "managed": true, "catalogId": "excel", "executionZone": "confidential-local", "source": "connect-code/local-office-mcp", "version": "1.0.0", "license": "MIT", "policy": {"readOnly": false, "network": "none", "allowUploads": false, "telemetryDisabled": true}},
+    {"id": "ppt", "label": "PowerPoint MCP (python)", "transport": "stdio", "command": "connect-mcp-ppt", "args": [], "enabled": true, "requestTimeoutMs": 60000, "managed": true, "catalogId": "ppt", "executionZone": "confidential-local", "source": "connect-code/local-office-mcp", "version": "1.0.0", "license": "MIT", "policy": {"readOnly": false, "network": "none", "allowUploads": false, "telemetryDisabled": true}},
+  ],
+};
+
 const selected = new Set(INSTALLATION_DEFAULT_KEYS);
 const defaults = new Map<string, unknown>(GENERATED_SETTINGS
   .filter((setting) => selected.has(setting.key))
-  .map((setting) => [setting.key, setting.default]));
+  .map((setting) => [setting.key, Object.hasOwn(UNSHOWN, setting.key) ? UNSHOWN[setting.key] : setting.default]));
 
 export function installationDefault<T = unknown>(key: string): T | undefined {
   const value = defaults.get(key);
@@ -153,7 +175,10 @@ export function withInstallationDefaults(source: SettingsSource): SettingsSource
   return {
     isExplicit,
     get<T>(key: string): T | undefined {
-      const value = source.get<T>(key);
+      const read = source.get<T>(key);
+      // VS Code 는 정하지 않은 키에도 화면의 기본값을 돌려준다.
+      const value = read !== undefined && Object.hasOwn(UNSHOWN, key) && (read === null || !isExplicit(key))
+        ? structuredClone(UNSHOWN[key]) as T : read;
       if (key === "profiles" && !isExplicit(key)) {
         if (isExplicit("engine")) return undefined;
         if (isExplicit("activeProfileId")) return profilesForActive(value) as T;

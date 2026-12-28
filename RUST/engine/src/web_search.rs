@@ -148,6 +148,11 @@ fn flatten_topics_depth(topics: &[Value], depth: usize) -> Vec<DuckDuckGoResult>
     out
 }
 
+/// 웹 검색을 켰는가 — 설정이 없으면 꺼짐이다.
+pub fn enabled(settings: &Value) -> bool {
+    settings.pointer("/integrations/webSearch/enabled").and_then(Value::as_bool) == Some(true)
+}
+
 /// `web_search` 도구(동기 래퍼) — `execute`(sync) 에서 호출.
 ///
 /// 공용 상주 HTTP 런타임(`http_pool::shared_http_runtime`)과 전용 클라이언트
@@ -204,10 +209,7 @@ async fn run_web_search_with_client(
         .unwrap_or(5)
         .max(1)
         .min(99) as usize;
-    let enabled = ws
-        .and_then(|w| w.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let enabled = enabled(settings);
     let shape = |ok: bool, status: &str, degraded: bool, results: Value, message: String| {
         (
             ok,

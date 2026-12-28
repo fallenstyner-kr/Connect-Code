@@ -287,6 +287,7 @@ extern "system" {
     fn GetClassNameW(hwnd: HWND, name: *mut u16, max: i32) -> i32;
     fn EnumChildWindows(parent: HWND, callback: extern "system" fn(HWND, isize) -> i32, lparam: isize) -> i32;
     fn SetForegroundWindow(hwnd: HWND) -> i32;
+    fn AllowSetForegroundWindow(process: u32) -> i32;
     fn BringWindowToTop(hwnd: HWND) -> i32;
     fn AttachThreadInput(from: u32, to: u32, attach: i32) -> i32;
     fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
@@ -684,6 +685,12 @@ pub fn own_integrity() -> u32 {
 pub fn current_pid() -> u32 {
     // SAFETY: 인자 없는 호출이다.
     unsafe { GetCurrentProcessId() }
+}
+
+/// `process` 가 여는 창이 앞으로 나와도 되게 한다. 이 프로세스에 그럴 권리가 없으면 아무 일도 없다.
+pub fn allow_foreground(process: u32) {
+    // SAFETY: 값 하나를 넘길 뿐이다.
+    unsafe { AllowSetForegroundWindow(process) };
 }
 
 /// `ShellExecuteW(open)` — 반환값 ≤ 32 이면 실패.

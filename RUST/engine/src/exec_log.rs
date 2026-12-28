@@ -148,6 +148,59 @@ fn mask_named(text: &str) -> String {
     out
 }
 
+/// `/hooks` 목록처럼 명령줄을 보일 때 — 값을 띄어 쓴 옵션까지 가린다. 일반 글(실행 이력 · 도구 출력)에는
+/// 쓰지 않는다: `PASS=12` · `-u app:app` 같은 글까지 가려진다.
+pub fn redact_command_line(text: &str) -> String {
+    mask_spaced(&redact_secrets(text))
+}
+
+/// 49차 BUG-021: `--password x` · `-u user:pass` · 주소 속 `user:pass@` · `SSH_KEY=x` — 명령줄에서 `:`/`=` 판정이 놓치는 모양.
+fn mask_spaced(text: &str) -> String {
+    use regex::{Captures, Regex};
+    use std::sync::OnceLock;
+    fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+        cell.get_or_init(|| Regex::new(pattern).expect("fixed pattern"))
+    }
+    static FLAG: OnceLock<Regex> = OnceLock::new();
+    static USER: OnceLock<Regex> = OnceLock::new();
+    static URL: OnceLock<Regex> = OnceLock::new();
+    static ENV: OnceLock<Regex> = OnceLock::new();
+    let quoted = |value: &str, level: &str| match value.chars().next() {
+        Some(q @ ('"' | '\'')) if value.len() > 1 => format!("{q}{}{q}", mask_value(&value[1..value.len() - 1], level)),
+        _ => mask_value(value, level),
+    };
+    // 비밀을 가리킬 수 있는 이름만 잡는다 — 모든 옵션을 잡으면 `-c "tool --password x"` 의 안쪽을 건너뛴다.
+    let flag = re(&FLAG, r#"(^|[\s"'])(--?(?i:[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|auth|credential|certificate)[a-z0-9_-]*))([ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"'<>|&;-][^\s"']*)"#);
+    let out = flag.replace_all(text, |c: &Captures| {
+        let name = c[2].trim_start_matches('-').to_ascii_lowercase();
+        // `--password-stdin` · `--token-file` 뒤의 말은 비밀이 아니다.
+        let not_a_value = ["-stdin", "-file", "-path"].iter().any(|s| name.ends_with(s));
+        match classify_name(&name).filter(|_| !not_a_value) {
+            Some(level) => format!("{}{}{}{}", &c[1], &c[2], &c[3], quoted(&c[4], level)),
+            None => c[0].to_string(),
+        }
+    });
+    let user = re(&USER, r#"(^|\s)(-u|--user|--proxy-user)([ \t]+["']?[^\s:"']+:)([^\s"']+)"#);
+    let out = user.replace_all(&out, |c: &Captures| {
+        // `-u 1000:1000` 은 사용자 · 그룹 번호다.
+        if c[4].chars().all(|ch| ch.is_ascii_digit()) {
+            return c[0].to_string();
+        }
+        format!("{}{}{}{}", &c[1], &c[2], &c[3], mask_value(&c[4], "strong"))
+    });
+    let url = re(&URL, r#"(://[^\s/@:"']*:)([^\s/@"']+)@"#);
+    let out = url.replace_all(&out, |c: &Captures| format!("{}{}@", &c[1], mask_value(&c[2], "strong")));
+    let env = re(&ENV, r#"\b([A-Z0-9]+(?:_[A-Z0-9]+)*_(?:KEY|PASS|PWD)|KEY|PASS)=("[^"\n]*"|'[^'\n]*'|[^\s"';&|]+)"#);
+    env.replace_all(&out, |c: &Captures| {
+        // 이름 판정이 이미 가린 값은 그대로 둔다.
+        if classify_name(&c[1]).is_some() {
+            return c[0].to_string();
+        }
+        format!("{}={}", &c[1], quoted(&c[2], "strong"))
+    })
+    .into_owned()
+}
+
 fn mask_value(val: &str, level: &str) -> String {
     let v = val.trim();
     if v.is_empty() {
@@ -545,6 +598,41 @@ fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_line_secrets_are_masked() {
+        for command in [
+            "curl -H \"Authorization: Bearer DUMMYSECRET123\" https://example.invalid/",
+            "curl https://example.invalid/?token=DUMMYSECRET123",
+            "tool --password DUMMYSECRET123 run",
+            "powershell -c \"tool --password DUMMYSECRET123\"",
+            "tool --api-key \"DUMMYSECRET123\"",
+            "Send-It -Token 'DUMMYSECRET123'",
+            "curl -u someone:DUMMYSECRET123 https://example.invalid/",
+            "git clone https://someone:DUMMYSECRET123@example.invalid/repo.git",
+            "SSH_KEY=DUMMYSECRET123 deploy.sh",
+            "DB_PASS='DUMMYSECRET123' deploy.sh",
+            "set PASSWORD=DUMMYSECRET123&& deploy.cmd",
+            "$env:MY_TOKEN='DUMMYSECRET123'",
+        ] {
+            let out = redact_command_line(command);
+            assert!(!out.contains("SECRET123"), "{command} -> {out}");
+        }
+        for plain in [
+            "git push -u origin main",
+            "docker run -u 1000:1000 image",
+            "docker login --password-stdin registry.example.invalid",
+            "gen --max-tokens 4096 --key-file key.pem",
+            "PWD=/tmp MONKEY=banana make",
+        ] {
+            assert_eq!(redact_command_line(plain), plain);
+        }
+        // 실행 이력 · 하위 에이전트의 검사 출력은 예전 그대로다.
+        for plain in ["PASS=12", "KEY=F5", "docker run -u app:app image", "serve --auth none", "gh --secret-name abc"] {
+            assert_eq!(redact_secrets(plain), plain);
+        }
+        assert!(!redact_secrets("token=ghp_abc123def456ghi789").contains("def456"));
+    }
 
     #[test]
     fn oversized_run_log_rotates_into_one_backup() {

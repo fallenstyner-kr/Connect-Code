@@ -86,6 +86,11 @@ const BLOB_THRESHOLD_BYTES: usize = 512 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CHECKPOINTS_KEPT: usize = 30;
 const MAX_UNDO_JSON_BYTES: usize = 10 * 1024 * 1024;
+/// 체크포인트 하나가 `undo.json` 에 본문으로 담는 상한. 넘는 몫은 blob 으로 뺀다 — 큰 실행 하나가 위의
+/// 상한을 다 차지해 예전 실행의 기록이 말없이 사라지지 않게 (49차 BUG-086).
+const MAX_INLINE_STEP_BYTES: usize = 128 * 1024;
+/// 작업 폴더 하나가 보관하는 blob 총량의 상한. 실행 하나는 그 절반까지다.
+const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 /// 저장에서 방금 참조가 끊긴 blob 을 지우기 전 최소 나이 — 다른 프로세스가 같은 내용을 막 다시
 /// 참조했을 수 있다(재사용 시 수정시각을 갱신한다).
 const BLOB_GC_FRESH: Duration = Duration::from_secs(5);
@@ -134,6 +139,26 @@ impl FileSnapshot {
         if self.unreadable_reason.is_none() {
             self.unreadable_reason = side.reason;
         }
+    }
+
+    /// 변경 전 쪽을 통째로 바꾼다 — 되돌릴 자리를 사용자가 저장한 판으로 옮길 때.
+    fn set_before(&mut self, side: SnapshotSideData) {
+        self.before = side.text;
+        self.before_b64 = side.b64;
+        self.before_blob = side.blob;
+        self.before_existed = side.existed;
+        let after_lost = self.after_existed == Some(true) && self.after.is_none() && self.after_b64.is_none() && self.after_blob.is_none();
+        self.unreadable = side.unreadable || after_lost;
+        if side.reason.is_some() || !self.unreadable {
+            self.unreadable_reason = side.reason;
+        }
+    }
+
+    /// 다시 만들어지는 파일(캐시 · 빌드 산출물)인가. 셸에서 관찰한 것만 — 도구가 직접 쓴 파일은 아니다.
+    pub fn is_disposable(&self) -> bool {
+        let generated = in_skip_dir(&self.path)
+            || Path::new(&self.path).extension().is_some_and(|e| e.eq_ignore_ascii_case("pyc") || e.eq_ignore_ascii_case("pyo"));
+        self.shell && Path::new(&self.path).is_relative() && generated
     }
 
     pub fn had_before(&self) -> bool {
@@ -353,6 +378,95 @@ fn oversize_side(len: u64) -> SnapshotSideData {
     }
 }
 
+/// 사용자가 앱에서 남긴 판 하나를 스냅샷의 한쪽으로.
+fn user_side(workspace: &Path, version: crate::user_changes::Version) -> SnapshotSideData {
+    use crate::user_changes::Version;
+    match version {
+        Version::Absent => SnapshotSideData::absent(),
+        Version::Content(bytes) => encode_side_bytes_in(workspace, bytes),
+        Version::NotKept(len) => SnapshotSideData {
+            reason: Some(crate::i18n::tr(
+                &format!("명령이 도는 동안 앱에서 직접 저장한 파일인데 내용을 보관하지 못했습니다({len} bytes). 지금 내용을 그대로 둡니다."),
+                &format!("Saved in the app while the command ran, and too large to keep ({len} bytes); the current content stays."),
+            )),
+            ..SnapshotSideData::not_kept(len)
+        },
+        Version::Secret => SnapshotSideData {
+            reason: Some(crate::i18n::tr(
+                "명령이 도는 동안 앱에서 직접 저장한 비밀 파일(키 · .env)이라 내용을 보관하지 않았습니다. 지금 내용을 그대로 둡니다.",
+                "A secret file (key or .env) you saved in the app while the command ran; its content is never kept, so the current content stays.",
+            )),
+            ..SnapshotSideData::not_kept(0)
+        },
+    }
+}
+
+/// 다시 만들어지는 파일을 두고 지나갔다는 안내.
+fn generated_note(files: &[String]) -> String {
+    let count = files.len();
+    let files = sample_paths(files);
+    crate::i18n::tr(
+        &format!("다시 만들어지는 파일(캐시 · 빌드 산출물) {count}개는 그 뒤에 또 바뀌어 지금 내용 그대로 두었습니다: {files}."),
+        &format!("Left {count} generated file(s) (cache or build output) as they are because they changed again: {files}."),
+    )
+}
+
+/// 건너뛰기에서 쓰지 못해 기록에서 뺀 파일 안내.
+fn skipped_note(files: &[String]) -> String {
+    let files = sample_paths(files);
+    crate::i18n::tr(
+        &format!("되돌리지 못해 건너뛰고 되돌리기 기록에서 뺀 파일: {files}."),
+        &format!("Skipped and dropped from the undo history (could not be restored): {files}."),
+    )
+}
+
+/// 작업 폴더 기준 `/` 경로. 도구는 절대 경로를 줄 수도 있다.
+fn workspace_rel(workspace: &Path, path: &str) -> String {
+    let abs = crate::tools::resolve(workspace, path);
+    let rel = abs.strip_prefix(workspace).unwrap_or_else(|_| Path::new(path));
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+/// 본문으로 담긴 한쪽의 크기.
+fn inline_len(text: &Option<String>, b64: &Option<String>) -> usize {
+    text.as_ref().map_or(0, String::len) + b64.as_ref().map_or(0, String::len)
+}
+
+/// 본문이 상한을 넘는 체크포인트는 큰 것부터 blob 으로 뺀다. blob 을 쓰지 못하면 본문에 둔다.
+fn externalize_inline(workspace: &Path, cp: &mut Checkpoint) {
+    let mut sides: Vec<(usize, usize, bool)> = cp
+        .files
+        .iter()
+        .enumerate()
+        .flat_map(|(i, f)| [(inline_len(&f.before, &f.before_b64), i, true), (inline_len(&f.after, &f.after_b64), i, false)])
+        .collect();
+    let mut inline: usize = sides.iter().map(|s| s.0).sum();
+    if inline <= MAX_INLINE_STEP_BYTES {
+        return;
+    }
+    sides.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (len, index, before) in sides {
+        if inline <= MAX_INLINE_STEP_BYTES || len == 0 {
+            break;
+        }
+        let f = &mut cp.files[index];
+        let bytes = if before { f.before_bytes() } else { f.after_bytes() };
+        let Some(name) = bytes.and_then(|b| write_blob_side(workspace, &b)) else {
+            continue;
+        };
+        if before {
+            (f.before, f.before_b64, f.before_blob) = (None, None, Some(name));
+        } else {
+            (f.after, f.after_b64, f.after_blob) = (None, None, Some(name));
+        }
+        inline -= len;
+    }
+}
+
+fn blob_len(workspace: &Path, name: &str) -> u64 {
+    std::fs::metadata(blobs_dir(workspace).join(name)).map(|m| m.len()).unwrap_or(0)
+}
+
 /// 읽기 전에 크기를 본다 — 상한을 넘는 파일을 통째로 RAM 에 올리지 않는다 (Y-08). 넘으면 `InvalidData`.
 fn read_within_snapshot_cap(abs: &Path) -> std::io::Result<Vec<u8>> {
     let len = std::fs::metadata(abs)?.len();
@@ -410,7 +524,42 @@ fn encode_side_bytes_in(workspace: &Path, bytes: Vec<u8>) -> SnapshotSideData {
     }
 }
 
+/// 그 이름의 **파일**이 없는가 — 폴더가 그 자리를 차지했거나(`a` → `a/b`) 위 폴더가 파일이 된 것(`a/b` → `a`)도 없는 것이다.
+fn no_file_at(abs: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match std::fs::symlink_metadata(abs) {
+        Ok(meta) => meta.is_dir(),
+        Err(e) => matches!(e.kind(), NotFound | NotADirectory),
+    }
+}
+
+/// 파일을 되돌려 놓을 자리의 폴더를 치운다 — 안에 폴더만 있을 때만. 파일이 하나라도 있으면 아무것도 지우지 않는다.
+fn clear_empty_folder(dir: &Path) -> std::io::Result<()> {
+    fn only_folders(dir: &Path) -> std::io::Result<bool> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() || !only_folders(&entry.path())? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn remove(dir: &Path) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            remove(&entry?.path())?;
+        }
+        std::fs::remove_dir(dir)
+    }
+    if !only_folders(dir)? {
+        return Err(std::io::ErrorKind::DirectoryNotEmpty.into());
+    }
+    remove(dir)
+}
+
 fn read_snapshot_side_in(abs: &Path, workspace: &Path) -> SnapshotSideData {
+    if no_file_at(abs) {
+        return SnapshotSideData::absent();
+    }
     // Y-08: 상한을 넘는 파일은 읽지 않고 같은 사유로 기록한다.
     if let Ok(meta) = std::fs::metadata(abs) {
         if meta.len() > MAX_SNAPSHOT_BYTES as u64 {
@@ -419,14 +568,7 @@ fn read_snapshot_side_in(abs: &Path, workspace: &Path) -> SnapshotSideData {
     }
     match std::fs::read(abs) {
         Ok(bytes) => encode_side_bytes_in(workspace, bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SnapshotSideData {
-            text: None,
-            b64: None,
-            blob: None,
-            existed: Some(false),
-            unreadable: false,
-            reason: None,
-        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SnapshotSideData::absent(),
         Err(e) => SnapshotSideData {
             text: None,
             b64: None,
@@ -454,7 +596,7 @@ struct GitPreSnapshot {
     dirty_paths: HashSet<String>,
     /// `dirty_paths` 중 `.gitignore` 대상 파일 — 변경 후보 한도에는 세지 않는다.
     ignored: HashSet<String>,
-    /// 실행 전 git 인덱스의 작업트리 파일 크기 — clean 파일의 원래 줄바꿈을 가리는 근거.
+    /// 실행 전 git 인덱스에 적힌 작업트리 파일의 크기 — clean 파일의 원래 줄바꿈을 가리는 근거.
     index_sizes: std::collections::HashMap<String, u64>,
     /// 명령이 언급한 `.gitignore` 대상 폴더 — 그 안은 보관하지 않으므로 알려 준다.
     mentioned_ignored_dirs: Vec<String>,
@@ -469,12 +611,16 @@ pub struct WorkspacePreSnapshot {
     limits: BashTrackLimits,
     /// 열린 체크포인트에 이미 있던 파일의 실행 직전 지문 — 이 명령 중에 바뀐 것만 갱신한다.
     open_files: Vec<(String, Option<String>)>,
+    /// 실행 전 파일 번호 → 경로([`crate::file_ids`]). 이름을 바꾼 파일을 밖에서 옮겨 온 것과 가른다. 모르면 `None`.
+    ids: Option<std::collections::HashMap<crate::file_ids::FileId, String>>,
     /// 이 시각 뒤의 변경은 이 명령이 한 것이 아니다(중단 복구에서만 쓴다 — 명령은 그 전에 끝났다).
     cutoff: Option<SystemTime>,
     /// Git 저장소 고속 추적 경로로 캡처되었으면 `Some`.
     git_fast: Option<GitPreSnapshot>,
     /// 인코딩을 지정하지 않은 PowerShell 쓰기라면 그 명령(소문자) — 5.1 이 몰래 붙이는 BOM 을 걷어낼 후보.
     strip_added_bom: Option<String>,
+    /// 명령이 파일에 덧붙인다 — 한 파일에 두 인코딩이 섞였는지 본다.
+    appends: bool,
 }
 
 /// PowerShell 로 파일을 쓰는 명령인가 — 쓰기 cmdlet 이거나 **진짜** 리다이렉션(`>`, `>>`, `1>`)이 있다.
@@ -499,19 +645,27 @@ fn writes_without_encoding(command: &str) -> Option<String> {
     .then_some(lower)
 }
 
-/// 새 파일의 BOM 이 도구를 깨뜨리는 형식 (`JSON.parse` · 셸 · YAML …). CSV · ps1 은 BOM 이 필요할 수 있어 뺀다.
-fn bom_breaks_new_file(rel: &str) -> bool {
+/// 파일에 덧붙이는 명령인가. 스크립트 파일은 속을 보지 않고 그럴 수 있다고 본다.
+fn appends_to_file(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    cfg!(windows)
+        && ([">>", "append", "add-content", ".ps1", ".bat", ".cmd", ".sh"].iter().any(|word| lower.contains(word))
+            || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| matches!(word, "ac" | "tee")))
+}
+
+/// 새 파일의 BOM 이 도구를 깨뜨리는 형식 (`JSON.parse` · 셸 · 배치 파일 · YAML …). CSV · ps1 은 BOM 이 필요할 수 있어 뺀다.
+pub(crate) fn bom_breaks_new_file(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
     let ext = name.rsplit('.').next().unwrap_or("");
     matches!(
         ext,
         "json" | "jsonl" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "yml" | "yaml" | "toml" | "sh" | "env"
-            | "gitignore" | "gitattributes" | "dockerfile" | "ini" | "cfg" | "conf" | "rs" | "go" | "java"
+            | "gitignore" | "gitattributes" | "dockerfile" | "ini" | "cfg" | "conf" | "rs" | "go" | "java" | "bat" | "cmd"
     ) || name == "dockerfile"
 }
 
 /// 실행 중인 셸 명령의 실행 전 상태를 담는 파일 이름 머리말.
-const INFLIGHT_PREFIX: &str = "bash-inflight-";
+pub(crate) const INFLIGHT_PREFIX: &str = "bash-inflight-";
 const INFLIGHT_MAGIC: &[u8] = b"CCINFL1\n";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -607,9 +761,11 @@ fn decode_inflight(raw: &[u8]) -> Option<(InflightHeader, WorkspacePreSnapshot)>
             record_files: header.record_files,
         },
         open_files: header.open_files.clone(),
+        ids: None,
         cutoff: Some(from_epoch_ms(header.cutoff_ms)),
         git_fast: None,
         strip_added_bom: None,
+        appends: false,
     };
     Some((header, pre))
 }
@@ -623,6 +779,14 @@ fn has_replacement_char(bytes: &[u8]) -> bool {
 const BASH_SKIP_DIRS: &[&str] = &[
     ".git", ".connect-code", "node_modules", "target", ".venv", "dist", "__pycache__", "LOG",
 ];
+
+/// 상위 폴더 가운데 [`BASH_SKIP_DIRS`] 가 있는가.
+fn in_skip_dir(rel: &str) -> bool {
+    Path::new(rel).parent().is_some_and(|dir| {
+        dir.components()
+            .any(|c| matches!(c, std::path::Component::Normal(name) if name.to_str().is_some_and(|n| BASH_SKIP_DIRS.contains(&n))))
+    })
+}
 
 struct WalkEntry {
     rel: String,
@@ -1080,6 +1244,14 @@ fn command_mentions(command_lower: &str, rel: &str) -> bool {
         .any(|part| part.len() >= 3 && command_lower.contains(part))
 }
 
+fn damaged_notice(files: &[String]) -> String {
+    let files = sample_paths(files);
+    crate::i18n::tr(
+        &format!("인코딩 손상 의심: 이 셸 명령이 {files}에 깨진 글자(U+FFFD)를 남겼습니다. 원래 내용은 Undo 로 되돌릴 수 있습니다."),
+        &format!("Possible encoding damage: this shell command left broken characters (U+FFFD) in {files}. Undo can bring the original content back."),
+    )
+}
+
 /// 이 파일이 `since` 이후에 **새로 만들어졌는가**. 옮겨 온 파일은 만든 시각이 옛날이다.
 /// 만든 시각을 알 수 없는 파일시스템에서는 새 파일로 본다.
 fn born_after(path: &Path, since: SystemTime) -> bool {
@@ -1208,6 +1380,14 @@ pub struct UndoManager {
     dirty: bool,
     /// 마지막 셸 명령이 바꾼 것으로 기록한 파일.
     last_shell_changes: Vec<String>,
+    /// 지금 단계(도구 호출 · 셸 명령) 전의 기록과 그때 디스크 지문 — 단계가 파일을 바꾸지 않았으면 되돌려 놓는다.
+    step_prior: Vec<(FileSnapshot, Option<String>)>,
+    /// 파일(작업 폴더 기준 경로)의 after 를 마지막으로 잰 시각(ms). 그 뒤의 앱 저장만 사용자가 덮은 것으로 본다.
+    after_at: std::collections::HashMap<String, u64>,
+    /// 직전 되돌리기가 다시 만들어지는 파일뿐인 기록을 걷어내고 거기서 멈췄는가.
+    set_aside_only: bool,
+    /// blob 총량 상한 (시험에서 줄인다).
+    blob_cap: u64,
     /// 이 인스턴스가 마지막으로 저장한 것 — 바뀐 것이 없으면 다시 쓰지 않고, 파일이 그대로면 다시 읽지 않는다.
     saved: std::sync::Mutex<Option<SavedUndo>>,
 }
@@ -1296,6 +1476,10 @@ impl UndoManager {
         UndoManager {
             checkpoints: Vec::new(),
             last_shell_changes: Vec::new(),
+            step_prior: Vec::new(),
+            after_at: std::collections::HashMap::new(),
+            set_aside_only: false,
+            blob_cap: MAX_BLOB_BYTES,
             redo_stack: Vec::new(),
             removed_ids: std::collections::HashSet::new(),
             workspace: workspace.to_path_buf(),
@@ -1365,6 +1549,11 @@ impl UndoManager {
         }
         um.mark_aborted_without_changes(note);
         let _ = um.save(workspace);
+    }
+
+    /// 직전 되돌리기가 다시 만들어지는 파일뿐인 기록만 걷어내고 멈췄는가(1회).
+    pub fn take_set_aside_only(&mut self) -> bool {
+        std::mem::take(&mut self.set_aside_only)
     }
 
     /// 셸 추적 안내를 꺼낸다(1회).
@@ -1453,13 +1642,19 @@ impl UndoManager {
     pub fn load(workspace: &Path) -> Self {
         let mut um = Self::new(workspace);
         let path = crate::storage::path(workspace, "undo.json");
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return um;
+        let raw = match crate::storage::read_state_file(&path) {
+            Ok(Some(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+            Ok(None) => return um,
+            Err(e) => {
+                crate::storage::report_unreadable_state(&path, &e);
+                return um;
+            }
         };
-        let trimmed = raw.trim_start_matches('\u{feff}').trim();
-        if trimmed.is_empty() {
+        if crate::storage::is_blank_state(raw.as_bytes()) {
+            crate::storage::report_blank_state_file(&path, None);
             return um;
         }
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
         let mut parsed_ok = false;
         // 정상 파일은 `Value` 를 거치지 않고 바로 읽는다 — 본문이 몇 MB 라 거치면 그만큼을 두 벌 더 만든다.
         if let Some(UndoDocOwned { checkpoints: Some(cps), redo, last_aborted_note }) = serde_json::from_str(trimmed).ok() {
@@ -1596,6 +1791,9 @@ impl UndoManager {
     /// 체크포인트를 연다(새 실행 시작) — 소유 pid 를 함께 기록해 비정상 종료 시에도 복구 대상으로 판정한다.
     pub fn start_prompt(&mut self) -> String {
         self.forget_left_out();
+        self.step_prior.clear();
+        self.after_at.clear();
+        crate::user_changes::run_started(&self.workspace);
         let id = uuid::Uuid::new_v4().simple().to_string();
         self.checkpoints.push(Checkpoint {
             id: id.clone(),
@@ -1629,8 +1827,18 @@ impl UndoManager {
         let abs = crate::tools::resolve(&self.workspace, path);
         let side = read_snapshot_side_in(&abs, &self.workspace);
         self.prove_outside(path, &side);
+        // 49차 BUG-017: AI 가 쓴 뒤 사용자가 앱에서 저장한 파일을 다시 쓰면, 되돌릴 자리는 그 저장본이다.
+        let user_saved = self.user_saved_over(path, &self.user_changes_of_run());
+        let disk = crate::tools::file_fingerprint(&self.workspace, path);
         if let Some(cp) = self.checkpoints.last_mut() {
-            if !cp.files.iter().any(|f| f.path == path) {
+            if let Some(f) = cp.files.iter_mut().find(|f| f.path == path) {
+                if f.after_existed.is_some() {
+                    self.step_prior.push((f.clone(), disk));
+                }
+                if user_saved {
+                    f.set_before(side);
+                }
+            } else {
                 cp.files.push(FileSnapshot {
                     path: path.to_string(),
                     before: side.text,
@@ -1647,6 +1855,75 @@ impl UndoManager {
                 });
             }
         }
+        self.bound_open_step();
+    }
+
+    /// 열린 체크포인트가 생긴 뒤 사용자가 앱에서 바꾼 것들.
+    fn user_changes_of_run(&self) -> crate::user_changes::UserChanges {
+        let Some(cp) = self.open_checkpoint() else {
+            return Default::default();
+        };
+        let since = std::time::UNIX_EPOCH + Duration::from_secs(cp.createdAt.trim().parse().unwrap_or(u64::MAX / 2));
+        crate::user_changes::UserChanges::since(&self.workspace, since)
+    }
+
+    /// 이 실행이 이미 쓴 파일을 그 뒤에 사용자가 앱에서 직접 저장 · 삭제해, 지금 내용이 AI 가 남긴 것과 다른가.
+    /// 사용자의 저장 뒤에 다른 것이 또 바꿨어도 참이다 — 지금 내용에는 사용자의 작업이 섞여 있다.
+    fn user_saved_over(&self, path: &str, users: &crate::user_changes::UserChanges) -> bool {
+        let Some(cp) = self.open_checkpoint() else {
+            return false;
+        };
+        let Some(f) = cp.files.iter().find(|f| f.path == path && f.after_existed.is_some()) else {
+            return false;
+        };
+        let abs = crate::tools::resolve(&self.workspace, path);
+        let rel = workspace_rel(&self.workspace, path);
+        let recorded_at = self.after_at.get(&rel).copied().unwrap_or(0);
+        let real = crate::user_changes::relative(&self.workspace, &abs).unwrap_or(rel);
+        users.latest(&real).is_some_and(|c| c.at_ms >= recorded_at)
+            && crate::tools::file_fingerprint(&self.workspace, path) != bytes_sha(f.after_bytes_in(&self.workspace).as_deref())
+    }
+
+    /// 셸 명령을 시작하기 전 — 사용자가 덮어 저장한 파일은 되돌릴 자리를 지금 디스크(사용자의 판)로 옮긴다.
+    /// 명령이 그 파일을 바꾸지 않으면 [`Self::settle_step`] 이 원래 기록을 되돌려 놓는다 (49차 BUG-017).
+    fn adopt_user_saves(&mut self) {
+        self.step_prior.clear();
+        let users = self.user_changes_of_run();
+        if users.is_empty() {
+            return;
+        }
+        let saved: Vec<String> = self
+            .open_checkpoint()
+            .map(|cp| cp.files.iter().filter(|f| self.user_saved_over(&f.path, &users)).map(|f| f.path.clone()).collect())
+            .unwrap_or_default();
+        for path in saved {
+            let side = read_snapshot_side_in(&crate::tools::resolve(&self.workspace, &path), &self.workspace);
+            self.prove_outside(&path, &side);
+            let disk = crate::tools::file_fingerprint(&self.workspace, &path);
+            if let Some(f) = self.checkpoints.last_mut().and_then(|cp| cp.files.iter_mut().find(|f| f.path == path)) {
+                self.step_prior.push((f.clone(), disk));
+                f.set_before(side);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// 단계가 끝났다. 바꾸지 않은 파일은 단계 전의 기록으로 되돌린다 — 지금 내용을 AI 의 결과로 삼으면
+    /// 그사이 사용자가 고친 것을 Undo 가 지운다.
+    fn settle_step(&mut self) {
+        for (prior, at_start) in std::mem::take(&mut self.step_prior) {
+            if crate::tools::file_fingerprint(&self.workspace, &prior.path) != at_start {
+                continue;
+            }
+            if let Some(f) = self.checkpoints.last_mut().and_then(|cp| cp.files.iter_mut().find(|f| f.path == prior.path)) {
+                *f = prior;
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn note_after(&mut self, path: &str) {
+        self.after_at.insert(workspace_rel(&self.workspace, path), crate::user_changes::now_ms());
     }
 
     /// `path` 의 after 스냅샷을 바이트 단위로 기록한다(쓰기 직후).
@@ -1654,6 +1931,17 @@ impl UndoManager {
         let abs = crate::tools::resolve(&self.workspace, path);
         let side = read_snapshot_side_in(&abs, &self.workspace);
         self.prove_outside(path, &side);
+        let at_start = self.step_prior.iter().position(|(f, _)| f.path == path).map(|i| self.step_prior.remove(i));
+        if let Some((prior, disk)) = at_start {
+            // 거절됐거나 실패해 파일을 바꾸지 않은 호출은 지금 내용을 자기 결과로 삼지 않는다 (49차 BUG-017).
+            if crate::tools::file_fingerprint(&self.workspace, path) == disk {
+                if let Some(f) = self.checkpoints.last_mut().and_then(|cp| cp.files.iter_mut().find(|f| f.path == path)) {
+                    *f = prior;
+                }
+                return;
+            }
+        }
+        self.note_after(path);
         if let Some(cp) = self.checkpoints.last_mut() {
             if let Some(f) = cp.files.iter_mut().find(|f| f.path == path) {
                 f.after = side.text;
@@ -1681,20 +1969,87 @@ impl UndoManager {
                 });
             }
         }
+        self.bound_open_step();
+    }
+
+    /// 열린 체크포인트의 blob 을 실행 하나의 몫 안에 두고, 본문은 blob 으로 뺀다 (49차 BUG-086).
+    /// 몫을 넘긴 파일은 읽지 못한 파일처럼 표시해 그때 알린다([`Self::open_unreadable_files`]).
+    fn bound_open_step(&mut self) {
+        let cap = self.blob_cap / 2;
+        let open = crate::p19_undo::UndoStatus::Open.as_str();
+        if let Some(cp) = self.checkpoints.last_mut().filter(|c| c.status == open) {
+            let mut counted: HashSet<String> = HashSet::new();
+            let mut total = 0u64;
+            for f in &mut cp.files {
+                let mut names: Vec<String> = [&f.before_blob, &f.after_blob].into_iter().flatten().filter(|n| !counted.contains(*n)).cloned().collect();
+                names.dedup();
+                let add: u64 = names.iter().map(|n| blob_len(&self.workspace, n)).sum();
+                if total + add <= cap {
+                    total += add;
+                    counted.extend(names);
+                    continue;
+                }
+                (f.before_blob, f.after_blob) = (None, None);
+                f.unreadable = true;
+                let mb = cap / (1024 * 1024);
+                f.unreadable_reason = Some(crate::i18n::tr(
+                    &format!("이 실행에서 바꾼 내용이 보관 상한({mb}MB)을 넘어 이 파일은 보관하지 않았습니다."),
+                    &format!("This run changed more than the {mb}MB that can be kept, so this file was not kept."),
+                ));
+            }
+            externalize_inline(&self.workspace, cp);
+        }
+    }
+
+    /// 총량 상한(blob · `undo.json`)을 넘으면 가장 오래된 기록부터 지우고 **그때 알린다**. 마지막 실행은 남긴다.
+    fn drop_over_cap(&mut self) {
+        for cp in self.checkpoints.iter_mut().chain(self.redo_stack.iter_mut()) {
+            externalize_inline(&self.workspace, cp);
+        }
+        let mut dropped = 0usize;
+        let mut limit = 0u64;
+        loop {
+            let all: Vec<&Checkpoint> = self.checkpoints.iter().collect();
+            let redo: Vec<&Checkpoint> = self.redo_stack.iter().collect();
+            let blobs: u64 = blob_refs(all.iter().chain(redo.iter()).copied()).iter().map(|n| blob_len(&self.workspace, n)).sum();
+            let doc = UndoDocRef { checkpoints: newest(&all, MAX_CHECKPOINTS_KEPT), redo: newest(&redo, MAX_CHECKPOINTS_KEPT), last_aborted_note: None };
+            let json = json_digest(&doc).map(|d| d.1).unwrap_or(0);
+            if blobs <= self.blob_cap && json <= MAX_UNDO_JSON_BYTES as u64 {
+                break;
+            }
+            limit = if blobs > self.blob_cap { self.blob_cap } else { MAX_UNDO_JSON_BYTES as u64 };
+            let gone = if !self.redo_stack.is_empty() {
+                self.redo_stack.remove(0)
+            } else if self.checkpoints.len() > 1 {
+                self.checkpoints.remove(0)
+            } else {
+                break;
+            };
+            self.removed_ids.insert(gone.id);
+            dropped += 1;
+        }
+        if dropped > 0 {
+            let mb = limit / (1024 * 1024);
+            self.notices.push(crate::i18n::tr(
+                &format!("Undo 안내: 되돌리기 보관 상한({mb}MB)을 넘어 가장 오래된 기록 {dropped}개를 지웠습니다. 그 실행은 이제 되돌릴 수 없습니다."),
+                &format!("Undo note: the undo history exceeded its {mb}MB limit, so the {dropped} oldest record(s) were removed and can no longer be undone."),
+            ));
+        }
     }
 
     /// bash 실행 전 작업공간 파일 목록과 (한도 안의) 내용을 캡처한다 (`R-06`).
     /// `command` 는 내용 보관 우선순위에 쓴다 — 명령이 언급한 파일을 먼저 보관한다.
-    pub fn capture_workspace_snapshot(&self, command: &str) -> WorkspacePreSnapshot {
+    pub fn capture_workspace_snapshot(&mut self, command: &str) -> WorkspacePreSnapshot {
         self.capture_workspace_snapshot_with(command, BashTrackLimits::default())
     }
 
     /// `capture_workspace_snapshot` 의 한도 지정판.
     pub fn capture_workspace_snapshot_with(
-        &self,
+        &mut self,
         command: &str,
         limits: BashTrackLimits,
     ) -> WorkspacePreSnapshot {
+        self.adopt_user_saves();
         let started = SystemTime::now();
         let open_files = self
             .open_checkpoint()
@@ -1724,7 +2079,8 @@ impl UndoManager {
                 // 보관 한도는 `.gitignore` 밖의 파일이 먼저 쓴다.
                 dirty_entries.sort_by_key(|(_, xy)| *xy == *b"!!");
                 for (rel, xy) in dirty_entries {
-                    if rel.starts_with(".connect-code/") {
+                    // 49차 BUG-041: git 이 모르는 캐시 · 빌드 산출물은 비-git 폴더처럼 기록하지 않는다.
+                    if rel.starts_with(".connect-code/") || (matches!(&xy, b"??" | b"!!") && in_skip_dir(&rel)) {
                         continue;
                     }
                     if xy == *b"!!" {
@@ -1770,7 +2126,9 @@ impl UndoManager {
                         }
                     }
                 }
+                let index_sizes = read_git_index_sizes(&self.workspace);
                 return WorkspacePreSnapshot {
+                    ids: self.file_ids(index_sizes.keys().chain(files.keys())),
                     files,
                     complete: true,
                     started,
@@ -1778,11 +2136,12 @@ impl UndoManager {
                     open_files,
                     cutoff: None,
                     strip_added_bom: writes_without_encoding(command),
+                    appends: appends_to_file(command),
                     git_fast: Some(GitPreSnapshot {
                         head_oid,
                         dirty_paths,
                         ignored,
-                        index_sizes: read_git_index_sizes(&self.workspace),
+                        index_sizes,
                         mentioned_ignored_dirs,
                     }),
                 };
@@ -1832,6 +2191,7 @@ impl UndoManager {
             }
         }
         WorkspacePreSnapshot {
+            ids: self.file_ids(files.keys()),
             files,
             complete,
             started,
@@ -1840,7 +2200,13 @@ impl UndoManager {
             cutoff: None,
             git_fast: None,
             strip_added_bom: writes_without_encoding(command),
+            appends: appends_to_file(command),
         }
+    }
+
+    fn file_ids<'a>(&self, rels: impl Iterator<Item = &'a String>) -> Option<std::collections::HashMap<crate::file_ids::FileId, String>> {
+        let ids = crate::file_ids::of_files(&self.workspace, rels.map(String::as_str))?;
+        Some(ids.into_iter().map(|(rel, id)| (id, rel)).collect())
     }
 
     fn inflight_path(&self, checkpoint: &str) -> PathBuf {
@@ -1939,11 +2305,100 @@ impl UndoManager {
     /// 보관하고 있음)인 파일뿐**이다. 목록이 잘렸거나 변경이 너무 많으면 아무것도 기록하지 않는다.
     pub fn record_bash_diff(&mut self, pre: &WorkspacePreSnapshot) -> usize {
         self.last_shell_changes.clear();
-        let recorded = self.record_bash_changes(pre);
+        let users = crate::user_changes::UserChanges::since(&self.workspace, pre.started);
+        let earlier = match self.checkpoints.last() {
+            Some(cp) if !users.is_empty() => cp.files.clone(),
+            _ => Vec::new(),
+        };
+        let recorded = self.record_bash_changes(pre, &users);
+        let recorded = recorded.saturating_sub(self.keep_user_changes(&users, &earlier));
+        if pre.appends {
+            self.warn_about_two_encodings(pre);
+        }
         if let Some(command) = &pre.strip_added_bom {
             self.strip_added_boms(command);
         }
+        self.bound_open_step();
         recorded
+    }
+
+    /// `shell_text` 가 맞추지 못한 파일(`>> $_` · `cmd /c "echo … >> a.txt"` · 명령에 적힌 스크립트 안)도 말없이 두지 않는다
+    /// (49차 BUG-037). 전부터 섞여 있던 파일은 이 명령의 탓이 아니고, 명령 전의 글을 모르는 파일(새로 생겼거나 이름이
+    /// 바뀐 것)은 누구의 탓인지 말하지 않는다.
+    fn warn_about_two_encodings(&mut self, pre: &WorkspacePreSnapshot) {
+        let changed: std::collections::BTreeSet<&String> = self.last_shell_changes.iter().collect();
+        let was_mixed = |rel: &String| match pre.files.get(rel).and_then(|file| file.bytes.as_deref()) {
+            Some(before) => Some(crate::shell_text::has_two_encodings(before)),
+            // git 저장소에서는 명령 전에 고친 파일만 들고 있다 — 나머지는 기록해 둔 것을 본다.
+            None => {
+                let file = self.checkpoints.last().and_then(|cp| cp.files.iter().find(|f| f.path == *rel));
+                file.and_then(|f| f.before_bytes_in(&self.workspace)).map(|before| crate::shell_text::has_two_encodings(&before))
+            }
+        };
+        let (mut mixed, mut unknown): (Vec<String>, Vec<String>) = Default::default();
+        for rel in changed {
+            if read_within_snapshot_cap(&crate::tools::resolve(&self.workspace, rel)).is_ok_and(|now| crate::shell_text::has_two_encodings(&now)) {
+                match was_mixed(rel) {
+                    Some(true) => {}
+                    Some(false) => mixed.push(rel.clone()),
+                    None => unknown.push(rel.clone()),
+                }
+            }
+        }
+        if !unknown.is_empty() {
+            let files = sample_paths(&unknown);
+            self.notices.push(crate::i18n::tr(
+                &format!("인코딩 확인: {files}에 서로 다른 인코딩의 글이 섞여 있거나 깨진 글자가 있습니다. 열어 보고 잘못됐으면 Undo 로 되돌리거나 파일 전체를 한 인코딩으로 다시 저장하세요."),
+                &format!("Check the encoding: {files} contains text in two encodings, or damaged characters. Open it, and if it is wrong, undo the command or save the whole file again in one encoding."),
+            ));
+        }
+        if !mixed.is_empty() {
+            let files = sample_paths(&mixed);
+            self.notices.push(crate::i18n::tr(
+                &format!("인코딩이 섞였습니다: 이 셸 명령이 {files}에 원래 글과 다른 인코딩으로 덧붙여, 한쪽이 깨져 보입니다. Undo 로 되돌리거나 파일 전체를 한 인코딩으로 다시 저장하세요."),
+                &format!("Mixed encodings: this shell command appended text to {files} in another encoding than the rest, so one of the two looks broken. Undo it, or save the whole file again in one encoding."),
+            ));
+        }
+    }
+
+    /// 명령이 도는 동안 사용자가 앱에서 직접 바꾼 파일 (49차 BUG-017). 사용자가 남긴 그대로인 파일은 이
+    /// 명령의 기록에서 빼고(`earlier` 는 명령 전 기록), 그 뒤에 명령이 또 바꿨으면 되돌릴 자리를 사용자의
+    /// 판으로 옮긴다. 뺀 수를 돌려준다.
+    fn keep_user_changes(&mut self, users: &crate::user_changes::UserChanges, earlier: &[FileSnapshot]) -> usize {
+        if users.is_empty() {
+            return 0;
+        }
+        let mut left: Vec<String> = Vec::new();
+        for rel in self.last_shell_changes.clone() {
+            let Some(change) = users.latest(&rel) else { continue };
+            let theirs = change.matches(&crate::tools::resolve(&self.workspace, &rel));
+            let side = match change.version(&self.workspace) {
+                Some(version) if !theirs => Some(user_side(&self.workspace, version)),
+                _ => None,
+            };
+            let Some(cp) = self.checkpoints.last_mut() else { break };
+            if theirs {
+                match earlier.iter().find(|f| f.path == rel) {
+                    Some(old) => cp.files.iter_mut().filter(|f| f.path == rel).for_each(|f| *f = old.clone()),
+                    None => cp.files.retain(|f| f.path != rel),
+                }
+                // 이 저장은 아직 덮어 저장한 것으로 남는다 — 다음 단계에서 되돌릴 자리를 옮긴다.
+                let workspace = &self.workspace;
+                self.after_at.retain(|path, _| workspace_rel(workspace, path) != rel);
+                left.push(rel);
+            } else if let Some(side) = side {
+                cp.files.iter_mut().filter(|f| f.path == rel).for_each(|f| f.set_before(side.clone()));
+            }
+        }
+        if !left.is_empty() {
+            self.last_shell_changes.retain(|rel| !left.contains(rel));
+            self.dirty = true;
+            self.notices.push(crate::i18n::tr(
+                &format!("Undo 안내: 명령이 도는 동안 앱에서 직접 바꾼 파일 {}개({})는 되돌리기 대상에서 뺐습니다.", left.len(), sample_paths(&left)),
+                &format!("Undo note: {} file(s) you changed in the app while the command ran ({}) are left out of undo.", left.len(), sample_paths(&left)),
+            ));
+        }
+        left.len()
     }
 
     /// 방금 명령이 BOM 없던(또는 새) 텍스트 파일에 붙인 UTF-8 BOM 을 걷어낸다 (35차 BUG-018).
@@ -1961,11 +2416,19 @@ impl UndoManager {
             };
             let Some(after) = file.after_bytes_in(&self.workspace) else { continue };
             let Some(body) = after.strip_prefix(BOM) else { continue };
+            // 같은 명령이 이미 git 에 넣었으면 고치지 않는다 — 커밋과 어긋난다(`shell_text` 가 알린다).
+            if command_lower.contains("git") && crate::shell_text::is_stored_in_git(&crate::tools::resolve(&self.workspace, &rel), &after) {
+                continue;
+            }
             // 이전에 없던 파일이거나, 있었어도 BOM 이 없던 파일만.
             let before_had_bom = file.had_before()
                 && file.before_bytes_in(&self.workspace).map_or(true, |b| b.starts_with(BOM));
             let body = body.to_vec();
             if before_had_bom || std::str::from_utf8(&body).is_err() {
+                continue;
+            }
+            // 같은 명령이 이 파일의 해시를 구해 두었으면 그 해시와 어긋난다(`shell_text` 가 알린다).
+            if crate::shell_text::hash_or_time_used(command_lower, &name) {
                 continue;
             }
             if crate::storage::write_user_file(&crate::tools::resolve(&self.workspace, &rel), &body).is_ok() {
@@ -1979,9 +2442,9 @@ impl UndoManager {
         }
     }
 
-    fn record_bash_changes(&mut self, pre: &WorkspacePreSnapshot) -> usize {
+    fn record_bash_changes(&mut self, pre: &WorkspacePreSnapshot, users: &crate::user_changes::UserChanges) -> usize {
         if let Some(ref git_pre) = pre.git_fast {
-            return self.record_bash_diff_git(pre, git_pre);
+            return self.record_bash_diff_git(pre, git_pre, users);
         }
         let mut post = Vec::new();
         let complete =
@@ -2046,12 +2509,7 @@ impl UndoManager {
             .files
             .iter()
             .filter(|(rel, _)| !seen.contains(*rel))
-            .filter(|(rel, _)| {
-                matches!(
-                    std::fs::symlink_metadata(crate::tools::resolve(&self.workspace, rel)),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
-                )
-            })
+            .filter(|(rel, _)| no_file_at(&crate::tools::resolve(&self.workspace, rel)))
             .collect();
 
         let total = created.len() + modified.len() + deleted.len();
@@ -2067,29 +2525,35 @@ impl UndoManager {
         // 새로 보이는 파일 — 이 명령이 만든 것 또는 이름 바꾸기의 짝만 삭제 대상으로 남긴다.
         let mut paired: HashSet<&String> = HashSet::new();
         let mut moved_in: Vec<String> = Vec::new();
+        let old_files: HashSet<String> = created.iter().filter(|e| !born_after(&e.path, pre.started)).map(|e| e.rel.clone()).collect();
+        let earlier = self.earlier_names(pre, old_files.iter());
         for e in created {
-            if !born_after(&e.path, pre.started) {
-                let partner = deleted.iter().find(|(rel, p)| {
-                    !paired.contains(*rel)
-                        && p.len == e.len
-                        && p.mtime_nanos == e.mtime_nanos
-                        && p.bytes.is_some()
-                        && std::fs::read(&e.path).ok() == p.bytes
-                });
-                match partner {
-                    Some((rel, _)) => {
-                        paired.insert(*rel);
-                    }
+            if old_files.contains(&e.rel) {
+                let renamed = match &earlier {
+                    Some(names) => names.get(&e.rel).and_then(|old| pre.files.get(old)).is_some_and(|p| p.bytes.is_some()),
+                    // 번호를 모르면 내용 · 크기 · 수정 시각이 모두 같은 것만 짝으로 본다.
                     None => {
-                        moved_in.push(e.rel);
-                        continue;
+                        let partner = deleted.iter().find(|(rel, p)| {
+                            !paired.contains(*rel)
+                                && p.len == e.len
+                                && p.mtime_nanos == e.mtime_nanos
+                                && p.bytes.is_some()
+                                && std::fs::read(&e.path).ok() == p.bytes
+                        });
+                        partner.is_some_and(|(rel, _)| paired.insert(*rel))
                     }
+                };
+                if !renamed {
+                    moved_in.push(e.rel);
+                    continue;
                 }
             }
             let after = read_snapshot_side_in(&e.path, &self.workspace);
             self.put_shell_change(&e.rel, SnapshotSideData::absent(), after);
             recorded += 1;
         }
+        // 사용자가 앱에서 옮겨 온 것은 알릴 일이 아니다.
+        moved_in.retain(|rel| !users.latest(rel).is_some_and(|c| c.matches(&crate::tools::resolve(&self.workspace, rel))));
         if !moved_in.is_empty() {
             self.notices.push(crate::i18n::tr(&format!("Undo 안내: 다른 위치에서 옮겨 온 것으로 보이는 파일 {}개({})는 Undo 가 삭제하지 않습니다.", moved_in.len(), sample_paths(&moved_in)), &format!("Undo note: {} file(s) ({}) appear to have been moved in from elsewhere; Undo will not delete them.", moved_in.len(), sample_paths(&moved_in))));
         }
@@ -2107,10 +2571,7 @@ impl UndoManager {
             .map(|(e, _)| e.rel.clone())
             .collect();
         if !damaged.is_empty() {
-            self.notices.push(format!(
-                "인코딩 손상 의심: 이 셸 명령이 {}에 깨진 글자(U+FFFD)를 남겼습니다. 원래 내용은 Undo 로 되돌릴 수 있습니다.",
-                sample_paths(&damaged)
-            ));
+            self.notices.push(damaged_notice(&damaged));
         }
 
         for (e, current) in modified {
@@ -2142,7 +2603,12 @@ impl UndoManager {
 
     /// plan/02 §3 A.2: Git 저장소 고속 변경 추적 diff 기록.
     /// clean 상태였던 tracked 파일은 `git show HEAD:<rel>` 로 실행 전 바이트를 복원한다.
-    fn record_bash_diff_git(&mut self, pre: &WorkspacePreSnapshot, git_pre: &GitPreSnapshot) -> usize {
+    fn record_bash_diff_git(
+        &mut self,
+        pre: &WorkspacePreSnapshot,
+        git_pre: &GitPreSnapshot,
+        users: &crate::user_changes::UserChanges,
+    ) -> usize {
         let Some((post_head, post_entries)) = git_fast_status(&self.workspace) else {
             return 0;
         };
@@ -2165,7 +2631,8 @@ impl UndoManager {
         let mut post_map: std::collections::BTreeMap<String, [u8; 2]> = std::collections::BTreeMap::new();
         for (rel, xy) in post_entries {
             // `.gitignore` 대상 폴더 항목(`dir/`)은 파일이 아니다.
-            if !rel.starts_with(".connect-code/") && !rel.ends_with('/') {
+            let generated = matches!(&xy, b"??" | b"!!") && in_skip_dir(&rel);
+            if !rel.starts_with(".connect-code/") && !rel.ends_with('/') && !generated {
                 post_map.insert(rel, xy);
             }
         }
@@ -2179,6 +2646,8 @@ impl UndoManager {
         let mut recorded = 0usize;
         let mut damaged: Vec<String> = Vec::new();
         let mut moved_in: Vec<String> = Vec::new();
+        // 실행 전 내용을 HEAD 에서 만들어 기록한 파일.
+        let mut head_known: HashSet<String> = HashSet::new();
         let mut unrestorable: Vec<String> = Vec::new();
         let mut inexact: Vec<String> = Vec::new();
         let git = crate::safe_git::SafeGit::new(&self.workspace);
@@ -2240,7 +2709,7 @@ impl UndoManager {
                         self.put_shell_change(rel, before, after);
                         recorded += 1;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    _ if no_file_at(&abs) => {
                         let before = match &prev.bytes {
                             Some(b) => encode_side_bytes_in(&self.workspace, b.clone()),
                             None => {
@@ -2272,6 +2741,9 @@ impl UndoManager {
                     inexact.push(rel.clone());
                 }
                 let head_bytes = restored.map(|(bytes, _)| bytes);
+                if head_bytes.is_some() {
+                    head_known.insert(rel.clone());
+                }
                 let before = match &head_bytes {
                     Some(b) => encode_side_bytes_in(&self.workspace, b.clone()),
                     None => {
@@ -2280,7 +2752,8 @@ impl UndoManager {
                     }
                 };
                 match std::fs::symlink_metadata(&abs) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // 하위 모듈의 폴더는 원래 폴더다 — 파일이었다고 확인된 것만.
+                    _ if no_file_at(&abs) && (head_bytes.is_some() || !abs.is_dir()) => {
                         self.put_shell_change(rel, before, SnapshotSideData::absent());
                         recorded += 1;
                     }
@@ -2317,7 +2790,7 @@ impl UndoManager {
                 }
             };
             match std::fs::symlink_metadata(&abs) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                _ if no_file_at(&abs) => {
                     self.put_shell_change(rel, before, SnapshotSideData::absent());
                     recorded += 1;
                 }
@@ -2330,14 +2803,31 @@ impl UndoManager {
             }
         }
 
+        // 49차 BUG-089: 셸의 이름 바꾸기(Move-Item · ren)는 만든 시각이 옛날이다. 되돌릴 때 옛 이름을 살리므로 새 이름은 지운다.
+        // 기록 한도에 닿았으면 옛 이름이 기록됐는지 알 수 없어 지우지 않는다.
+        let earlier = if recorded < pre.limits.record_files { self.earlier_names(pre, &moved_in) } else { None };
+        let changed: HashSet<String> = self.last_shell_changes.iter().cloned().collect();
+        moved_in.retain(|rel| {
+            let abs = crate::tools::resolve(&self.workspace, rel);
+            let kept = |old: &String| {
+                let stored = pre.files.get(old).map_or(head_known.contains(old), |prev| prev.bytes.is_some());
+                if changed.contains(old) { stored } else { crate::tools::resolve(&self.workspace, old).is_file() }
+            };
+            if !earlier.as_ref().and_then(|names| names.get(rel)).is_some_and(kept) {
+                // 사용자가 앱에서 옮겨 온 것은 알릴 일이 아니다.
+                return !users.latest(rel).is_some_and(|c| c.matches(&abs));
+            }
+            let after = read_snapshot_side_in(&abs, &self.workspace);
+            self.put_shell_change(rel, SnapshotSideData::absent(), after);
+            recorded += 1;
+            false
+        });
+
         if !moved_in.is_empty() {
             self.notices.push(crate::i18n::tr(&format!("Undo 안내: 다른 위치에서 옮겨 온 것으로 보이는 파일 {}개({})는 Undo 가 삭제하지 않습니다.", moved_in.len(), sample_paths(&moved_in)), &format!("Undo note: {} file(s) ({}) appear to have been moved in from elsewhere; Undo will not delete them.", moved_in.len(), sample_paths(&moved_in))));
         }
         if !damaged.is_empty() {
-            self.notices.push(format!(
-                "인코딩 손상 의심: 이 셸 명령이 {}에 깨진 글자(U+FFFD)를 남겼습니다. 원래 내용은 Undo 로 되돌릴 수 있습니다.",
-                sample_paths(&damaged)
-            ));
+            self.notices.push(damaged_notice(&damaged));
         }
         if !unrestorable.is_empty() {
             self.notices.push(crate::i18n::tr(&format!("Undo 안내: 이전 내용을 보관하지 못한 파일 {}개({})는 Undo 로 되돌릴 수 없습니다.", unrestorable.len(), sample_paths(&unrestorable)), &format!("Undo note: the previous content of {} file(s) ({}) was not kept, so Undo cannot restore them.", unrestorable.len(), sample_paths(&unrestorable))));
@@ -2354,6 +2844,14 @@ impl UndoManager {
         recorded
     }
 
+    /// 명령 뒤에 나타난 옛 파일 가운데 명령 전부터 작업 폴더에 있던 것(이름을 바꾸거나 옮긴 것)의 새 경로 → 예전 경로.
+    /// 파일 번호를 모르면 `None`.
+    fn earlier_names<'a>(&self, pre: &WorkspacePreSnapshot, appeared: impl IntoIterator<Item = &'a String>) -> Option<std::collections::HashMap<String, String>> {
+        let ids = pre.ids.as_ref()?;
+        let now = crate::file_ids::of_files(&self.workspace, appeared.into_iter().map(String::as_str))?;
+        Some(now.into_iter().filter_map(|(rel, id)| Some((rel, ids.get(&id)?.clone()))).collect())
+    }
+
     fn open_checkpoint(&self) -> Option<&Checkpoint> {
         let open = crate::p19_undo::UndoStatus::Open.as_str();
         self.checkpoints.last().filter(|c| c.status == open)
@@ -2362,6 +2860,7 @@ impl UndoManager {
     /// 셸에서 관찰한 변경 하나를 마지막 체크포인트에 넣는다. 이미 있는 파일은 after 만 갱신한다.
     fn put_shell_change(&mut self, rel: &str, before: SnapshotSideData, after: SnapshotSideData) {
         self.last_shell_changes.push(rel.to_string());
+        self.note_after(rel);
         let Some(cp) = self.checkpoints.last_mut() else {
             return;
         };
@@ -2400,7 +2899,7 @@ impl UndoManager {
                             f.path.clone(),
                             f.unreadable_reason
                                 .clone()
-                                .unwrap_or_else(|| "파일이 너무 커서(10MB 초과) Undo 스냅샷을 저장할 수 없습니다.".to_string()),
+                                .unwrap_or_else(|| crate::i18n::tr("파일이 너무 커서(10MB 초과) Undo 스냅샷을 저장할 수 없습니다.", "The file is too large (over 10MB) to keep an undo snapshot.")),
                         )
                     })
                     .collect()
@@ -2422,18 +2921,35 @@ impl UndoManager {
         if !changed.is_empty() {
             self.dirty = true;
         }
+        let users = crate::user_changes::UserChanges::since(&self.workspace, pre.started);
         let open = crate::p19_undo::UndoStatus::Open.as_str();
         let Some(cp) = self.checkpoints.last_mut().filter(|c| c.status == open) else {
             return;
         };
+        let mut recorded: Vec<String> = Vec::new();
         for f in &mut cp.files {
             if !changed.contains(&f.path) {
                 continue;
             }
             let abs = crate::tools::resolve(&self.workspace, &f.path);
+            if let Some(change) = users.latest(&workspace_rel(&self.workspace, &f.path)) {
+                // 사용자가 저장한 것은 AI 의 결과로 삼지 않는다 — after 를 두면 되돌릴 때 그 저장본이 지켜진다.
+                if change.matches(&abs) {
+                    continue;
+                }
+                if let Some(version) = change.version(&self.workspace) {
+                    f.set_before(user_side(&self.workspace, version));
+                }
+            }
             f.set_after(read_snapshot_side_in(&abs, &self.workspace));
             f.shell = true;
+            recorded.push(f.path.clone());
         }
+        for path in recorded {
+            self.note_after(&path);
+        }
+        self.settle_step();
+        self.bound_open_step();
     }
 
     /// `id` 체크포인트를 커밋한다(실행 끝) — 원본 상태 전이.
@@ -2487,6 +3003,9 @@ impl UndoManager {
                 "conflictedFiles": [],
             }));
         }
+        if self.drop_stale_generated("undo", session_id) {
+            return Ok(vec![]);
+        }
         let Some(target) = self.select_target("undo", session_id) else {
             return Ok(vec![]);
         };
@@ -2527,14 +3046,14 @@ impl UndoManager {
             .filter(|f| conflicted_files.contains(&f.path))
             .map(|f| {
                 self.file_block_reason(f, "undo")
-                    .unwrap_or_else(|| format!("되돌릴 수 없습니다: {}", f.path))
+                    .unwrap_or_else(|| crate::i18n::tr(&format!("되돌릴 수 없습니다: {}", f.path), &format!("Cannot undo: {}", f.path)))
             })
             .collect();
         let (restored, failed) = self.restore_before(&clean_files);
         let done = if restored.is_empty() {
-            "아무 파일도 되돌리지 못했습니다 (nothing was rewound; conflicted files remain)."
+            crate::i18n::tr("아무 파일도 되돌리지 못했습니다.", "No file was undone.")
         } else {
-            "일부 파일만 되돌렸습니다 (partially rewound clean files; conflicted files remain)."
+            crate::i18n::tr("일부 파일만 되돌렸습니다.", "Only some of the files were undone.")
         };
         let reason = format!("{done} {}", sample_paths(&causes));
         let pos = self.checkpoints.iter().position(|c| c.id == target_id).unwrap();
@@ -2564,7 +3083,60 @@ impl UndoManager {
             Some(cid) => self.checkpoints.iter().find(|c| c.id == cid),
             None => self.select_target("undo", None),
         };
-        target.map(|cp| self.restore_block_reason(cp, "undo").is_some()).unwrap_or(false)
+        target.is_some_and(|cp| self.blocks_skip(cp, "undo"))
+    }
+
+    /// 다음 `redo_last` 가 충돌로 막혀 있는가.
+    fn redo_is_blocked(&self) -> bool {
+        self.next_redo_index(None).is_some_and(|i| self.blocks_skip(&self.redo_stack[i], "redo"))
+    }
+
+    /// 다시 만들어지는 파일 말고도 막는 것이 있는가 — `--skip` 이 기록을 버려야 하는가.
+    fn blocks_skip(&self, cp: &Checkpoint, action: &str) -> bool {
+        cp.files.iter().any(|f| !f.is_disposable() && self.file_block_reason(f, action).is_some())
+    }
+
+    /// 다시 만들어지는 파일(캐시 · 빌드 산출물)이 기록 뒤에 또 바뀌었으면 지금 내용을 두고 그 기록에서 뺀다 —
+    /// 그런 파일 하나가 되돌리기 · 다시 적용을 막지 않게 (49차 BUG-041). 기록이 비어 없앴으면 `true`.
+    fn set_aside_generated(&mut self, id: &str, action: &str) -> bool {
+        let list = if action == "undo" { &self.checkpoints } else { &self.redo_stack };
+        let Some(pos) = list.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        let stale: Vec<String> = list[pos]
+            .files
+            .iter()
+            .filter(|f| f.is_disposable() && self.file_block_reason(f, action).is_some())
+            .map(|f| f.path.clone())
+            .collect();
+        if stale.is_empty() {
+            return false;
+        }
+        self.push_undo_notice(generated_note(&stale));
+        self.dirty = true;
+        let list = if action == "undo" { &mut self.checkpoints } else { &mut self.redo_stack };
+        list[pos].files.retain(|f| !stale.contains(&f.path));
+        if !list[pos].files.is_empty() {
+            return false;
+        }
+        list.remove(pos);
+        self.removed_ids.insert(id.to_string());
+        self.set_aside_only = true;
+        self.push_undo_notice(crate::i18n::tr(
+            "그 기록에는 이 파일들뿐이라 여기서 멈춥니다. 한 번 더 실행하면 그 앞의 변경으로 갑니다.",
+            "That record held only these, so it stops here. Run it once more to go on to the change before it.",
+        ));
+        true
+    }
+
+    /// 대상을 고르기 전에 — 대상에 다시 만들어지는 파일뿐이면 걷어내고 `true`. 한 번의 되돌리기는 거기서
+    /// 멈추고 더 오래된 실행으로 넘어가지 않는다 (49차 BUG-041).
+    fn drop_stale_generated(&mut self, action: &str, session_id: Option<&str>) -> bool {
+        let next = match action {
+            "undo" => self.select_target("undo", session_id).map(|c| c.id.clone()),
+            _ => self.next_redo_index(session_id).map(|i| self.redo_stack[i].id.clone()),
+        };
+        next.is_some_and(|id| self.set_aside_generated(&id, action))
     }
 
     /// 충돌 경고로 막힌 체크포인트를 강제로 되돌리거나(`force=true`), 건너뛰어(`skip=true`)
@@ -2588,6 +3160,13 @@ impl UndoManager {
         force: bool,
         skip: bool,
     ) -> Result<(Vec<String>, Option<String>), Value> {
+        let emptied = match checkpoint_id.filter(|s| !s.trim().is_empty()) {
+            Some(cid) => self.set_aside_generated(cid, "undo"),
+            None => self.drop_stale_generated("undo", None),
+        };
+        if emptied {
+            return Ok((vec![], None));
+        }
         let idx = if let Some(cid) = checkpoint_id.filter(|s| !s.trim().is_empty()) {
             self.checkpoints.iter().position(|c| c.id == cid)
         } else {
@@ -2616,6 +3195,7 @@ impl UndoManager {
         let mut backup_rel: Option<String> = None;
         // 강제 되돌리기는 아래에서 `after` 를 고친다 — 복원이 전부 실패하면 고치기 전 기록을 되돌려 놓는다.
         let original = cp.clone();
+        let mut unbacked_by_force: Vec<String> = Vec::new();
         if force {
             let (_, conflicted) = self.partition_conflicts(&cp, "undo");
             if !conflicted.is_empty() {
@@ -2623,6 +3203,8 @@ impl UndoManager {
                 let bak_root = crate::storage::root(&self.workspace).join("undo-conflict-backup").join(ts.to_string());
                 let rel_dir = bak_root.to_string_lossy().to_string();
                 let mut backed_any = false;
+                // 지금 내용을 보관하지 못한 파일은 덮어쓰지 않는다.
+                let mut unsaved: Vec<String> = Vec::new();
                 for f in &mut cp.files {
                     if !conflicted.contains(&f.path) {
                         continue;
@@ -2637,6 +3219,9 @@ impl UndoManager {
                         }
                         if std::fs::write(&bak_file, &cur_bytes).is_ok() {
                             backed_any = true;
+                        } else {
+                            unsaved.push(f.path.clone());
+                            continue;
                         }
                     }
                     // Redo 시 강제 덮어쓰기 직전의 사용자 수정본을 되살릴 수 있게 after 를 갱신한다.
@@ -2650,14 +3235,17 @@ impl UndoManager {
                 if backed_any {
                     backup_rel = Some(rel_dir);
                 }
+                unbacked_by_force = unsaved;
             }
         }
-        let (restored, failed) = self.restore_before(&cp.files);
+        let attempt: Vec<FileSnapshot> = cp.files.iter().filter(|f| !unbacked_by_force.contains(&f.path)).cloned().collect();
+        let (restored, mut failed) = self.restore_before(&attempt);
+        if !unbacked_by_force.is_empty() {
+            self.push_undo_notice(unbacked_note(&unbacked_by_force));
+            failed.extend(unbacked_by_force);
+        }
         if skip && !failed.is_empty() {
-            self.push_undo_notice(crate::i18n::tr(
-                &format!("되돌리지 못해 건너뛰고 되돌리기 기록에서 뺀 파일: {}.", sample_paths(&failed)),
-                &format!("Skipped and dropped from the undo history (could not be restored): {}.", sample_paths(&failed)),
-            ));
+            self.push_undo_notice(skipped_note(&failed));
             if restored.is_empty() {
                 self.removed_ids.insert(cp.id);
                 return Ok((vec![], None));
@@ -2682,11 +3270,10 @@ impl UndoManager {
 
     /// 되감은 마지막을 되살린다 — after 로 복원 (`/redo`).
     pub fn redo_last(&mut self, session_id: Option<&str>) -> Result<Vec<String>, Value> {
-        // 되돌린 순서의 반대로 되살린다. 시각은 같은 초에 겹칠 수 있어 쌓인 순서를 그대로 쓴다.
-        let Some(idx) = self.redo_stack.iter().rposition(|c| {
-            session_id.map_or(true, |s| c.session_id == s)
-                && crate::p19_undo::UndoStatus::from_str(&c.status) == crate::p19_undo::UndoStatus::Undone
-        }) else {
+        if self.drop_stale_generated("redo", session_id) {
+            return Ok(vec![]);
+        }
+        let Some(idx) = self.next_redo_index(session_id) else {
             return Ok(vec![]);
         };
         let target_id = self.redo_stack[idx].id.clone();
@@ -2711,6 +3298,45 @@ impl UndoManager {
             self.redo_stack.insert(idx, cp);
         }
         Ok(restored)
+    }
+
+    /// 되돌린 순서의 반대로 되살린다. 시각은 같은 초에 겹칠 수 있어 쌓인 순서를 그대로 쓴다.
+    fn next_redo_index(&self, session_id: Option<&str>) -> Option<usize> {
+        self.redo_stack.iter().rposition(|c| {
+            session_id.map_or(true, |s| c.session_id == s)
+                && crate::p19_undo::UndoStatus::from_str(&c.status) == crate::p19_undo::UndoStatus::Undone
+        })
+    }
+
+    /// `/redo --skip` — `/undo --skip` 과 같은 규칙: 충돌로 막힌 기록은 redo 에서 버리고, 막히지 않았으면
+    /// 적용하되 쓰지 못한 파일은 기록에서 뺀다. `(적용한 파일, 버린 것이 있는가)`.
+    pub fn redo_skipping(&mut self) -> (Vec<String>, bool) {
+        if self.drop_stale_generated("redo", None) {
+            return (Vec::new(), false);
+        }
+        let Some(idx) = self.next_redo_index(None) else {
+            return (Vec::new(), false);
+        };
+        let blocked = self.redo_is_blocked();
+        let mut cp = self.redo_stack.remove(idx);
+        self.dirty = true;
+        if blocked {
+            self.removed_ids.insert(cp.id);
+            return (Vec::new(), true);
+        }
+        self.note_left_outside(&cp.files, SnapshotSide::After);
+        let (restored, failed) = self.apply_snapshots(&cp.files, SnapshotSide::After);
+        if !failed.is_empty() {
+            self.push_undo_notice(skipped_note(&failed));
+            if restored.is_empty() {
+                self.removed_ids.insert(cp.id);
+                return (restored, true);
+            }
+            cp.files.retain(|f| !failed.contains(&f.path));
+        }
+        cp.status = crate::p19_undo::UndoStatus::Redone.as_str().to_string();
+        self.checkpoints.push(cp);
+        (restored, !failed.is_empty())
     }
 
     /// 원본 `selectTarget` — p19 규칙 (undo: committed/redone/중단 중 최신). redo 는 `redo_last` 가 쌓인 순서로 고른다.
@@ -2745,6 +3371,15 @@ impl UndoManager {
             .find(|c| c.id == picked.id)
     }
 
+    /// 지금 파일의 지문(없으면 `None`). 있는데 읽지 못하면(다른 프로그램이 잠금 등) `Err` — "바뀌었다" 가
+    /// 아니라 지금은 알 수 없는 것이므로 충돌로 보지 않고, 복원을 시도해 잠겼다고 알린다 (49차 BUG-087).
+    fn current_fingerprint(&self, path: &str) -> Result<Option<String>, ()> {
+        if let Some(hash) = crate::tools::file_fingerprint(&self.workspace, path) {
+            return Ok(Some(hash));
+        }
+        if no_file_at(&crate::tools::resolve(&self.workspace, path)) { Ok(None) } else { Err(()) }
+    }
+
     fn partition_conflicts(&self, cp: &Checkpoint, action: &str) -> (Vec<FileSnapshot>, Vec<String>) {
         let mut clean = Vec::new();
         let mut conflicted = Vec::new();
@@ -2757,7 +3392,10 @@ impl UndoManager {
                 "undo" => (f.after_bytes_in(&self.workspace), f.had_after(), f.before_bytes_in(&self.workspace)),
                 _ => (f.before_bytes_in(&self.workspace), f.had_before(), f.after_bytes_in(&self.workspace)),
             };
-            let current = crate::tools::file_fingerprint(&self.workspace, &f.path);
+            let Ok(current) = self.current_fingerprint(&f.path) else {
+                clean.push(f.clone());
+                continue;
+            };
             if action == "undo" && target_bytes.is_none() && f.before_existed.is_none() && current.is_some() {
                 conflicted.push(f.path.clone());
                 continue;
@@ -2794,10 +3432,12 @@ impl UndoManager {
     /// 파일 하나를 되돌릴 수 없는 이유. 되돌릴 수 있으면 `None`.
     fn file_block_reason(&self, f: &FileSnapshot, action: &str) -> Option<String> {
         if f.unreadable {
-            let why = f.unreadable_reason.as_deref().unwrap_or("파일이 너무 크거나(10MB 초과) 읽을 수 없음");
-            return Some(format!(
-                "{why} — 되돌릴 수 없습니다 (cannot {action}): {}",
-                f.path
+            let why = f.unreadable_reason.clone().unwrap_or_else(|| {
+                crate::i18n::tr("파일이 너무 크거나(10MB 초과) 읽을 수 없음", "The file is too large (over 10MB) or could not be read")
+            });
+            return Some(crate::i18n::tr(
+                &format!("{why} — 되돌릴 수 없습니다: {}", f.path),
+                &format!("{why} — cannot {action}: {}", f.path),
             ));
         }
         let (expected_bytes, expected_existed, target_bytes) = match action {
@@ -2807,16 +3447,18 @@ impl UndoManager {
         // 되돌릴 쪽 내용이 외부 blob 에 있다고 적혀 있는데 blob 파일이 없다 — 복원을 조용히 건너뛰고 체크포인트만 쓰지 않게 막는다(plan/43 R-08).
         let target_blob = if action == "undo" { &f.before_blob } else { &f.after_blob };
         if target_bytes.is_none() && target_blob.is_some() {
-            return Some(format!(
-                "보관해 둔 파일 내용(스냅샷)을 찾을 수 없어 되돌릴 수 없습니다 — 현재 내용을 그대로 둡니다 (cannot {action} — the saved snapshot is missing): {}",
-                f.path
+            return Some(crate::i18n::tr(
+                &format!("보관해 둔 파일 내용(스냅샷)을 찾을 수 없어 되돌릴 수 없습니다 — 현재 내용을 그대로 둡니다: {}", f.path),
+                &format!("Cannot {action}: the saved snapshot is missing, so the current content is kept: {}", f.path),
             ));
         }
-        let current = crate::tools::file_fingerprint(&self.workspace, &f.path);
+        let Ok(current) = self.current_fingerprint(&f.path) else {
+            return None;
+        };
         if action == "undo" && target_bytes.is_none() && f.before_existed.is_none() && current.is_some() {
-            return Some(format!(
-                "이전 버전 스냅샷에 원본 존재 여부가 없어 안전을 위해 파일을 삭제하지 않습니다 (cannot {action}): {}",
-                f.path
+            return Some(crate::i18n::tr(
+                &format!("이전 버전 스냅샷에 원본 존재 여부가 없어 안전을 위해 파일을 삭제하지 않습니다: {}", f.path),
+                &format!("Cannot {action}: an older snapshot does not say whether the file existed, so it is not deleted: {}", f.path),
             ));
         }
         let target_hash = bytes_sha(target_bytes.as_deref());
@@ -2835,9 +3477,9 @@ impl UndoManager {
         ) {
             // 원인을 단정하지 않는다 — 뒤의 AI 작업이 바꿨을 수도, 사람이 고쳤을 수도 있다. 예전 문구는 늘
             // "외부에서 변경" 이라 앱이 바꾼 경우에도 남 탓을 했다 (36차 QA BUG-129-004).
-            return Some(format!(
-                "이 실행 뒤에 파일이 다시 바뀌어(이후 작업 또는 직접 수정) 되돌릴 수 없습니다 — 현재 내용을 그대로 둡니다 (cannot {action} — the file changed after this run; the current content is kept): {}",
-                f.path
+            return Some(crate::i18n::tr(
+                &format!("이 실행 뒤에 파일이 다시 바뀌어(이후 작업 또는 직접 수정) 되돌릴 수 없습니다 — 현재 내용을 그대로 둡니다: {}", f.path),
+                &format!("Cannot {action}: the file changed after this run (later work or an edit), so the current content is kept: {}", f.path),
             ));
         }
         None
@@ -2860,6 +3502,7 @@ impl UndoManager {
         // 원래 되돌리지 않는 대상(작업 폴더 밖·링크)은 `kept_back`, 지금 보관하지 못한 것은 `unbacked` — 뒤의 것만 실패로 센다 (T9).
         let mut kept_back: Vec<String> = Vec::new();
         let mut unbacked: Vec<String> = Vec::new();
+        let mut locked: Vec<String> = Vec::new();
         let mut apply: Vec<FileSnapshot> = Vec::new();
         for f in files {
             if !f.shell || f.unreadable {
@@ -2873,10 +3516,10 @@ impl UndoManager {
             }
             let current = match std::fs::read(&abs) {
                 Ok(bytes) => Some(bytes),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                // 읽을 수 없으면 보관할 수 없다 — 건드리지 않는다.
+                Err(_) if no_file_at(&abs) => None,
+                // 읽을 수 없으면(다른 프로그램이 잠금) 보관할 수 없다 — 건드리지 않고 잠긴 파일로 알린다.
                 Err(_) => {
-                    unbacked.push(f.path.clone());
+                    locked.push(f.path.clone());
                     continue;
                 }
             };
@@ -2904,6 +3547,7 @@ impl UndoManager {
             apply.push(f.clone());
         }
         let (restored, mut failed) = self.apply_snapshots(&apply, SnapshotSide::Before);
+        failed.extend(locked);
         let left_from = apply;
         // 실제로 되돌린 것만 "되돌렸습니다" 라고 한다 — 증명되지 않은 바깥 파일은 아래에서 그대로 두었다고 알린다.
         shell_files.retain(|path| restored.contains(path));
@@ -2912,17 +3556,21 @@ impl UndoManager {
             notes.push(restore_failed_note(&failed));
         }
         if !shell_files.is_empty() {
-            let mut note = format!(
-                "셸 명령 실행 중에 바뀐 파일 {}개({})를 되돌렸습니다.",
-                shell_files.len(),
-                sample_paths(&shell_files)
+            let (count, names) = (shell_files.len(), sample_paths(&shell_files));
+            let mut note = crate::i18n::tr(
+                &format!("셸 명령 실행 중에 바뀐 파일 {count}개({names})를 되돌렸습니다."),
+                &format!("Undid {count} file(s) changed by shell commands ({names})."),
             );
             if backup_root.is_dir() {
-                note.push_str(&format!(
-                    " 되돌리기 전 내용은 {rel_dir} 에 보관했습니다 — 그 사이에 직접 수정한 파일이 섞였다면 거기에서 찾거나 Redo 하세요."
+                note.push_str(&crate::i18n::tr(
+                    &format!(" 되돌리기 전 내용은 {rel_dir} 에 보관했습니다 — 그 사이에 직접 수정한 파일이 섞였다면 거기에서 찾거나 Redo 하세요."),
+                    &format!(" Their content before the undo is kept in {rel_dir} - look there or use Redo if you had edited one of them yourself."),
                 ));
             }
-            note.push_str(" node_modules·target·dist 같은 제외 폴더의 변경은 되돌리지 않습니다.");
+            note.push_str(&crate::i18n::tr(
+                " node_modules·target·dist 같은 제외 폴더의 변경은 되돌리지 않습니다.",
+                " Changes in excluded folders such as node_modules, target and dist are not undone.",
+            ));
             notes.push(note);
             prune_shell_backups(&crate::storage::root(&self.workspace).join("undo-backup"));
         }
@@ -2933,7 +3581,7 @@ impl UndoManager {
             notes.push(left_outside_note(&kept_back));
         }
         if !notes.is_empty() {
-            self.undo_notice = Some(notes.join(" "));
+            self.push_undo_notice(notes.join(" "));
         }
         self.note_left_outside(&left_from, SnapshotSide::Before);
         failed.extend(unbacked);
@@ -2944,11 +3592,17 @@ impl UndoManager {
     /// `before_existed == Some(false)` 인 새 파일만 삭제하며, 기존(비UTF-8 포함) 또는
     /// `before_existed == None` 인 레거시 기록 파일은 절대 삭제하지 않는다 (BUG-001 · R-12).
     ///
+    /// 지울 것을 먼저 지우고 쓴다 — 폴더 `a` 가 파일 `a` 로 바뀐 것을 되돌리려면 파일이 먼저 사라져야 `a/b` 를 쓸 수 있다.
+    ///
     /// 반환: `(바꾼 파일, 쓰거나 지우지 못한 파일)` — 실패를 조용히 넘기지 않는다 (`TOOL-03`).
     fn apply_snapshots(&self, files: &[FileSnapshot], side: SnapshotSide) -> (Vec<String>, Vec<String>) {
+        let (writes, deletions): (Vec<&FileSnapshot>, Vec<&FileSnapshot>) = files.iter().partition(|f| match side {
+            SnapshotSide::Before => f.had_before(),
+            SnapshotSide::After => f.had_after(),
+        });
         let mut restored = Vec::new();
         let mut failed = Vec::new();
-        for f in files {
+        for f in deletions.into_iter().chain(writes) {
             if f.unreadable {
                 continue;
             }
@@ -2960,20 +3614,28 @@ impl UndoManager {
                 SnapshotSide::Before => (f.before_bytes_in(&self.workspace), f.before_existed),
                 SnapshotSide::After => (f.after_bytes_in(&self.workspace), f.after_existed),
             };
+            let current = std::fs::read(&abs);
+            // 지금 내용을 읽지 못하는 파일은 덮어쓰지도 지우지도 않는다 (49차 BUG-087).
+            if current.is_err() && !no_file_at(&abs) && (bytes_opt.is_some() || existed_opt == Some(false)) {
+                failed.push(f.path.clone());
+                continue;
+            }
             if let Some(ref target_bytes) = bytes_opt {
-                if std::fs::read(&abs).ok().as_deref() == Some(target_bytes.as_slice()) {
+                if current.ok().as_deref() == Some(target_bytes.as_slice()) {
                     continue;
                 }
                 if let Some(parent) = abs.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                match crate::storage::write_user_file(&abs, target_bytes) {
+                let folder = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir());
+                let cleared = if folder { clear_empty_folder(&abs) } else { Ok(()) };
+                match cleared.and_then(|()| crate::storage::write_user_file(&abs, target_bytes)) {
                     Ok(()) => restored.push(f.path.clone()),
                     Err(_) => failed.push(f.path.clone()),
                 }
             } else {
                 // existed_opt == Some(false) 일 때만 새로 만든 파일을 삭제한다 (`None` 은 안전을 위해 삭제 금지, R-12).
-                if matches!(existed_opt, Some(false)) {
+                if matches!(existed_opt, Some(false)) && !no_file_at(&abs) {
                     match std::fs::remove_file(&abs) {
                         Ok(()) => restored.push(f.path.clone()),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -3001,6 +3663,8 @@ impl UndoManager {
 
     /// G-08 (p9) — run 경계 커밋: 실제로 바이트가 바뀐 파일만 남기고 커밋으로 넘긴다.
     pub fn commit_open(&mut self) {
+        // 중지돼 끝까지 가지 못한 단계 — 바꾸지 않은 파일은 단계 전의 기록으로.
+        self.settle_step();
         let open = crate::p19_undo::UndoStatus::Open.as_str();
         let committed = crate::p19_undo::UndoStatus::Committed.as_str();
         let mut committed_any = false;
@@ -3023,6 +3687,10 @@ impl UndoManager {
         }
         self.checkpoints
             .retain(|cp| !(cp.status == open && cp.files.is_empty()));
+        if committed_any {
+            self.drop_over_cap();
+        }
+        crate::user_changes::run_ended(&self.workspace);
     }
 
     /// 중지되지 않고 끝난 실행의 경계 커밋. 파일을 바꾸지 않았어도 이제 "직전 요청"은
@@ -3123,6 +3791,8 @@ impl UndoManager {
         let mut referenced = blob_refs(self.checkpoints.iter().filter(|c| c.status == open));
         referenced.extend(disk_open_refs);
         referenced.extend(refs.iter().cloned());
+        // 지금 단계가 끝나면 되돌려 놓을 수 있는 기록의 것.
+        referenced.extend(self.step_prior.iter().flat_map(|(f, _)| [&f.before_blob, &f.after_blob]).flatten().cloned());
         collect_orphan_blobs(workspace, &referenced, &dropped);
         *saved = stamp.map(|stamp| SavedUndo {
             path,
@@ -3269,6 +3939,24 @@ fn now() -> String {
 
 #[cfg(test)]
 mod tests {
+    /// 49차 BUG-042: 0바이트 `undo.json` 은 "되돌릴 것 없음" 이 아니라 잃은 기록이다.
+    #[test]
+    fn an_empty_undo_file_is_reported() {
+        let root = std::env::temp_dir().join(format!("connect-undo-blank-root-{}", uuid::Uuid::new_v4()));
+        let _root = crate::session::TestRootGuard::set(&root);
+        let ws = std::env::temp_dir().join(format!("connect-undo-blank-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let path = crate::storage::path(&ws, "undo.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        let _ = UndoManager::load(&ws);
+        let shown = path.display().to_string();
+        assert!(crate::storage::damage_notices_seen().iter().any(|m| m.contains(&shown)));
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::*;
 
     /// M-1: 절대·드라이브·`..` 경로가 백업 폴더 밖(=원본 파일)을 가리키지 않는다.
@@ -3454,10 +4142,11 @@ mod tests {
         let blocked = um.rewind_last(None).unwrap_err();
         let reason = blocked["reason"].as_str().unwrap();
         assert_eq!(blocked["partialRestored"], json!([]), "{blocked}");
-        assert!(reason.contains("a.txt") && !reason.contains("일부 파일만"), "{blocked}");
+        assert!(reason.contains("a.txt") && !reason.contains("일부 파일만") && !reason.contains("Only some"), "{blocked}");
         assert!(um.take_undo_notice().expect("the locked file is named").contains("b.txt"));
         set_readonly(&dir.join("b.txt"), false);
-        assert!(um.rewind_last(None).unwrap_err()["reason"].as_str().unwrap().contains("일부 파일만"));
+        let partly = um.rewind_last(None).unwrap_err()["reason"].as_str().unwrap().to_string();
+        assert!(partly.contains("일부 파일만") || partly.contains("Only some"), "{partly}");
         assert_eq!(contents(&dir, &["a.txt", "b.txt"]), ["typed by the user", "b0"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3768,6 +4457,13 @@ mod tests {
         id
     }
 
+    /// `undo.json` 안에서 큰 기록 하나. 큰 본문은 blob 으로 빠지므로(49차 BUG-086) 기록에 남는 글(`bulk`)로 크기를 만든다.
+    fn add_large_record(um: &mut UndoManager, dir: &Path, file: &str, content: &str, bulk: String) -> String {
+        let id = add_change(um, dir, file, content);
+        um.checkpoints.last_mut().unwrap().files[0].unreadable_reason = Some(bulk);
+        id
+    }
+
     fn save_test_dir(tag: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("connect-undo-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3834,7 +4530,7 @@ mod tests {
         let (dir, file) = save_test_dir("size");
         let mut um = UndoManager::new(&dir);
         // 한 번에 400KB × 2(전·후) — 12개면 9MB 를 넘고 16개면 10MB 상한을 넘는다. 이스케이프로 길이가 달라지는 글자도 섞는다.
-        let ids: Vec<String> = (0..16).map(|i| add_change(&mut um, &dir, "big.txt", &format!("{i}\"\n한{}", "y".repeat(400_000)))).collect();
+        let ids: Vec<String> = (0..16).map(|i| add_large_record(&mut um, &dir, "big.txt", &format!("{i}"), format!("{i}\"\n한{}", "y".repeat(800_000)))).collect();
         um.save(&dir).unwrap();
         let len = file.metadata().unwrap().len() as usize;
         assert!(len <= MAX_UNDO_JSON_BYTES && len + 820_000 > MAX_UNDO_JSON_BYTES, "kept as many as fit: {len}");
@@ -3861,7 +4557,7 @@ mod tests {
         assert!(um.checkpoints.len() <= MAX_CHECKPOINTS_KEPT + 1, "{}", um.checkpoints.len());
         // 크기 상한 — 앞뒤 본문을 합쳐 한 건이 약 1MB 라 파일에는 열 건이 못 들어간다.
         for i in 0..20 {
-            add_change(&mut um, &dir, "big.txt", &format!("{i:02}").repeat(250 * 1024));
+            add_large_record(&mut um, &dir, "big.txt", &format!("{i:02}"), "y".repeat(1_000_000));
             um.save(&dir).unwrap();
         }
         let on_disk = saved_ids(&dir);
@@ -4399,7 +5095,7 @@ mod tests {
         let pre = um.capture_workspace_snapshot("k.csv");
         std::fs::write(dir.join("k.csv"), "\u{fffd}\u{fffd},1").unwrap();
         um.record_bash_diff(&pre);
-        assert!(um.take_notices().iter().any(|n| n.contains("인코딩 손상")));
+        assert!(um.take_notices().iter().any(|n| n.contains("인코딩 손상") || n.contains("U+FFFD")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4925,6 +5621,624 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "ORIGINAL_OUTSIDE");
         let _ = std::fs::remove_dir_all(&base);
     }
+    // ── 49차 QA ─────────────────────────────────────────────────────────────
+
+    fn git_repo(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let dir = temp_ws(tag);
+        git_in(&dir, &["init"]);
+        git_in(&dir, &["config", "user.email", "qa@test.local"]);
+        git_in(&dir, &["config", "user.name", "QA"]);
+        git_in(&dir, &["config", "core.autocrlf", "false"]);
+        for (name, body) in files {
+            write_file(&dir, name, body.as_bytes());
+        }
+        git_in(&dir, &["add", "."]);
+        git_in(&dir, &["commit", "-m", "init"]);
+        dir
+    }
+
+    fn write_file(dir: &Path, rel: &str, body: &[u8]) {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    /// 사용자가 앱에서 저장한 것처럼.
+    fn user_saves(dir: &Path, rel: &str, body: &str) {
+        write_file(dir, rel, body.as_bytes());
+        crate::user_changes::record_saved(dir, &dir.join(rel));
+    }
+
+    /// 셸 명령 하나가 도는 동안 `during` 이 일어난 실행.
+    fn shell_run(um: &mut UndoManager, command: &str, during: impl FnOnce()) {
+        um.start_prompt();
+        let pre = um.capture_workspace_snapshot(command);
+        during();
+        um.record_bash_diff(&pre);
+        um.refresh_after_for_open_files(&pre);
+        um.commit_open();
+    }
+
+    /// 셸 명령이 폴더를 파일로, 파일을 폴더로 바꿔도 되돌리고 다시 실행한다.
+    #[test]
+    fn a_command_that_swaps_a_folder_and_a_file_can_be_undone() {
+        let tracked = [("cfg/a.txt", "a\n"), ("data", "file\n")];
+        for with_git in [false, true] {
+            let dir = if with_git { git_repo("swap-git", &tracked) } else { temp_ws("swap") };
+            for (name, body) in tracked {
+                write_file(&dir, name, body.as_bytes());
+            }
+            let mut um = UndoManager::new(&dir);
+            shell_run(&mut um, "swap", || {
+                std::fs::remove_dir_all(dir.join("cfg")).unwrap();
+                write_file(&dir, "cfg", b"now a file\n");
+                std::fs::remove_file(dir.join("data")).unwrap();
+                write_file(&dir, "data/x.txt", b"now a folder\n");
+            });
+            let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+            um.rewind_last(None).unwrap();
+            assert_eq!((text("cfg/a.txt"), text("data")), ("a\n".into(), "file\n".into()), "git={with_git}");
+            um.redo_last(None).unwrap();
+            assert_eq!((text("cfg"), text("data/x.txt")), ("now a file\n".into(), "now a folder\n".into()), "git={with_git}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn undo_leaves_what_the_user_saved_or_deleted_in_the_app_during_a_command() {
+        for with_git in [false, true] {
+            let tracked = [("notes.txt", "old notes\n"), ("drop.txt", "to be deleted by the user\n")];
+            let dir = if with_git {
+                git_repo("user-during-git", &tracked)
+            } else {
+                let dir = temp_ws("user-during");
+                for (name, body) in tracked {
+                    write_file(&dir, name, body.as_bytes());
+                }
+                dir
+            };
+            let mut um = UndoManager::new(&dir);
+            shell_run(&mut um, "generate", || {
+                write_file(&dir, "made.txt", b"made by the command\n");
+                user_saves(&dir, "notes.txt", "typed by the user\n");
+                user_saves(&dir, "mine.txt", "a new file of the user\n");
+                std::fs::remove_file(dir.join("drop.txt")).unwrap();
+                crate::user_changes::record_removed(&dir, &dir.join("drop.txt"), false);
+            });
+            assert!(um.take_notices().iter().any(|n| n.contains("notes.txt")), "git={with_git}: the user is told");
+            assert_eq!(um.rewind_last(None).unwrap(), vec!["made.txt".to_string()], "git={with_git}");
+            assert_eq!(std::fs::read_to_string(dir.join("notes.txt")).unwrap(), "typed by the user\n");
+            assert_eq!(std::fs::read_to_string(dir.join("mine.txt")).unwrap(), "a new file of the user\n");
+            assert!(!dir.join("drop.txt").exists(), "git={with_git}: the user's delete stays");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn undo_goes_back_to_the_users_version_when_the_command_changed_it_afterwards() {
+        let dir = temp_ws("user-then-command");
+        write_file(&dir, "notes.txt", b"original\n");
+        let mut um = UndoManager::new(&dir);
+        shell_run(&mut um, "append notes.txt", || {
+            user_saves(&dir, "notes.txt", "typed by the user\n");
+            write_file(&dir, "notes.txt", b"typed by the user\nappended by the command\n");
+        });
+        um.rewind_last(None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("notes.txt")).unwrap(), "typed by the user\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_keeps_what_the_user_saved_between_two_ai_edits() {
+        let dir = temp_ws("user-between");
+        write_file(&dir, "notes.txt", b"original\n");
+        let mut um = UndoManager::new(&dir);
+        let id = um.start_prompt();
+        um.record_before("notes.txt");
+        write_file(&dir, "notes.txt", b"first AI edit\n");
+        um.record_after("notes.txt");
+        user_saves(&dir, "notes.txt", "first AI edit\nand the user's line\n");
+        um.record_before("notes.txt");
+        write_file(&dir, "notes.txt", b"second AI edit\n");
+        um.record_after("notes.txt");
+        um.commit(&id);
+        um.rewind_last(None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("notes.txt")).unwrap(), "first AI edit\nand the user's line\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 실행 도중의 셸 명령 하나.
+    fn shell_step(um: &mut UndoManager, command: &str, during: impl FnOnce()) {
+        let pre = um.capture_workspace_snapshot(command);
+        during();
+        um.record_bash_diff(&pre);
+        um.refresh_after_for_open_files(&pre);
+    }
+
+    /// 실행 도중의 파일 도구 하나.
+    fn ai_write(um: &mut UndoManager, dir: &Path, rel: &str, body: &str) {
+        um.record_before(rel);
+        write_file(dir, rel, body.as_bytes());
+        um.record_after(rel);
+    }
+
+    fn append(dir: &Path, rel: &str, line: &str) {
+        let body = std::fs::read_to_string(dir.join(rel)).unwrap_or_default();
+        write_file(dir, rel, format!("{body}{line}\n").as_bytes());
+    }
+
+    fn read_text(dir: &Path, rel: &str) -> Option<String> {
+        std::fs::read_to_string(dir.join(rel)).ok()
+    }
+
+    fn folder(with_git: bool, tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        if with_git {
+            return git_repo(&format!("{tag}-git"), files);
+        }
+        let dir = temp_ws(tag);
+        for (name, body) in files {
+            write_file(&dir, name, body.as_bytes());
+        }
+        dir
+    }
+
+    /// 49차 BUG-017: AI 단계 사이의 저장은, 뒤의 셸 명령이 같은 파일을 바꿔도 Undo 뒤에 남는다.
+    #[test]
+    fn a_save_between_two_steps_survives_a_later_command() {
+        for with_git in [false, true] {
+            // AI 쓰기 → 저장 → 명령이 덧붙임. 있던 파일과 AI 가 만든 새 파일.
+            for existed in [true, false] {
+                let files: &[(&str, &str)] = if existed { &[("notes.txt", "original\n")] } else { &[("other.txt", "x\n")] };
+                let dir = folder(with_git, "save-write-cmd", files);
+                let mut um = UndoManager::new(&dir);
+                um.start_prompt();
+                ai_write(&mut um, &dir, "notes.txt", "AI first\n");
+                user_saves(&dir, "notes.txt", "AI first\nuser line\n");
+                shell_step(&mut um, "append notes.txt", || append(&dir, "notes.txt", "by command"));
+                um.commit_open();
+                assert_eq!(um.rewind_last(None).unwrap(), vec!["notes.txt".to_string()], "git={with_git} existed={existed}");
+                assert_eq!(read_text(&dir, "notes.txt").as_deref(), Some("AI first\nuser line\n"), "git={with_git} existed={existed}");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            // 명령 → 저장 → 명령. 두 번 저장해도 마지막 저장이 자리다.
+            let dir = folder(with_git, "save-cmd-cmd", &[("notes.txt", "original\n")]);
+            let mut um = UndoManager::new(&dir);
+            um.start_prompt();
+            shell_step(&mut um, "append notes.txt", || append(&dir, "notes.txt", "from command 1"));
+            user_saves(&dir, "notes.txt", "original\nfrom command 1\nuser line\n");
+            shell_step(&mut um, "append notes.txt", || append(&dir, "notes.txt", "from command 2"));
+            user_saves(&dir, "notes.txt", "original\nfrom command 1\nuser line\nfrom command 2\nsecond user line\n");
+            shell_step(&mut um, "append notes.txt", || append(&dir, "notes.txt", "from command 3"));
+            um.commit_open();
+            um.rewind_last(None).unwrap();
+            assert_eq!(read_text(&dir, "notes.txt").unwrap(), "original\nfrom command 1\nuser line\nfrom command 2\nsecond user line\n", "git={with_git}");
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // 저장 → 명령이 지움 · 이름을 바꿈.
+            for rename in [false, true] {
+                let dir = folder(with_git, "save-cmd-gone", &[("notes.txt", "original\n")]);
+                let mut um = UndoManager::new(&dir);
+                um.start_prompt();
+                ai_write(&mut um, &dir, "notes.txt", "AI first\n");
+                user_saves(&dir, "notes.txt", "AI first\nuser line\n");
+                shell_step(&mut um, "mv notes.txt renamed.txt", || {
+                    if rename {
+                        std::fs::rename(dir.join("notes.txt"), dir.join("renamed.txt")).unwrap();
+                    } else {
+                        std::fs::remove_file(dir.join("notes.txt")).unwrap();
+                    }
+                });
+                um.commit_open();
+                um.rewind_last(None).unwrap();
+                assert_eq!(read_text(&dir, "notes.txt").as_deref(), Some("AI first\nuser line\n"), "git={with_git} rename={rename}");
+                assert!(!dir.join("renamed.txt").exists(), "git={with_git} rename={rename}");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            // 사용자의 저장 뒤에 다른 프로그램이 또 고친 것도 함께 남는다.
+            let dir = folder(with_git, "save-outside-cmd", &[("notes.txt", "original\n")]);
+            let mut um = UndoManager::new(&dir);
+            um.start_prompt();
+            ai_write(&mut um, &dir, "notes.txt", "AI first\n");
+            user_saves(&dir, "notes.txt", "AI first\nuser line\n");
+            append(&dir, "notes.txt", "from another editor");
+            shell_step(&mut um, "append notes.txt", || append(&dir, "notes.txt", "by command"));
+            um.commit_open();
+            um.rewind_last(None).unwrap();
+            assert_eq!(read_text(&dir, "notes.txt").unwrap(), "AI first\nuser line\nfrom another editor\n", "git={with_git}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// 49차 BUG-017: 저장 뒤의 단계가 그 파일을 바꾸지 않으면, Undo 는 "할 것 없음" 이 아니라 까닭을 말하고
+    /// 사용자의 내용을 둔다. `--force` 는 백업하고 실행 전으로 간다.
+    #[test]
+    fn a_step_that_left_the_saved_file_alone_keeps_the_record_and_reports_the_conflict() {
+        for step in ["refused write", "command elsewhere"] {
+            let dir = folder(false, "save-then-nothing", &[("notes.txt", "original\n")]);
+            let mut um = UndoManager::new(&dir);
+            um.start_prompt();
+            ai_write(&mut um, &dir, "notes.txt", "AI first\n");
+            user_saves(&dir, "notes.txt", "AI first\nuser line\n");
+            if step == "refused write" {
+                um.record_before("notes.txt");
+                um.record_after("notes.txt");
+                um.discard_file_if_unchanged("notes.txt");
+            } else {
+                shell_step(&mut um, "generate", || write_file(&dir, "made.txt", b"made\n"));
+            }
+            um.commit_open();
+            let blocked = um.rewind_last(None).expect_err("the file changed after the run");
+            assert!(blocked["reason"].as_str().is_some_and(|r| r.contains("notes.txt")), "{step}: {blocked}");
+            assert_eq!(read_text(&dir, "notes.txt").unwrap(), "AI first\nuser line\n", "{step}");
+            um.rewind_with_override_detail(None, true, false).unwrap();
+            assert_eq!(read_text(&dir, "notes.txt").unwrap(), "original\n", "{step}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// 거절된 쓰기는 다른 프로그램이 고친 지금 내용을 AI 의 결과로 삼지 않는다 — 삼으면 Undo 가 말없이 지운다.
+    #[test]
+    fn a_refused_write_does_not_adopt_an_outside_edit() {
+        let dir = folder(false, "refused-outside", &[("notes.txt", "original\n")]);
+        let mut um = UndoManager::new(&dir);
+        um.start_prompt();
+        ai_write(&mut um, &dir, "notes.txt", "AI first\n");
+        write_file(&dir, "notes.txt", b"edited in another program\n");
+        um.record_before("notes.txt");
+        um.record_after("notes.txt");
+        um.discard_file_if_unchanged("notes.txt");
+        um.commit_open();
+        assert!(um.rewind_last(None).is_err());
+        assert_eq!(read_text(&dir, "notes.txt").unwrap(), "edited in another program\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 덮어 저장을 이미 반영한 뒤에 AI 가 쓴 파일은, 옛 저장 기록 때문에 되돌릴 자리를 다시 옮기지 않는다.
+    #[test]
+    fn an_old_save_does_not_move_the_base_again_after_the_ai_wrote_over_it() {
+        let dir = folder(false, "old-save", &[("notes.txt", "original\n")]);
+        let mut um = UndoManager::new(&dir);
+        um.start_prompt();
+        ai_write(&mut um, &dir, "notes.txt", "AI first\n");
+        user_saves(&dir, "notes.txt", "user\n");
+        std::thread::sleep(Duration::from_millis(20));
+        ai_write(&mut um, &dir, "notes.txt", "AI second\n");
+        // 도구 뒤의 포맷터처럼 기록 밖에서 바뀐 것.
+        std::thread::sleep(Duration::from_millis(20));
+        write_file(&dir, "notes.txt", b"AI second formatted\n");
+        shell_step(&mut um, "append notes.txt", || append(&dir, "notes.txt", "by command"));
+        um.commit_open();
+        um.rewind_last(None).unwrap();
+        assert_eq!(read_text(&dir, "notes.txt").unwrap(), "user\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_secret_file_saved_while_a_command_changed_it_is_named_as_not_kept() {
+        let dir = folder(false, "secret-during", &[(".env", "A=1\n")]);
+        let mut um = UndoManager::new(&dir);
+        shell_run(&mut um, "append .env", || {
+            user_saves(&dir, ".env", "A=1\nB=dummy\n");
+            append(&dir, ".env", "C=3");
+        });
+        let blocked = um.rewind_last(None).expect_err("the user's version is not kept");
+        let reason = blocked["reason"].as_str().unwrap_or_default();
+        assert!(reason.contains(".env") && (reason.contains("secret") || reason.contains("비밀")), "{reason}");
+        assert_eq!(read_text(&dir, ".env").unwrap(), "A=1\nB=dummy\nC=3\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-041: 다시 만들어지는 파일뿐인 기록을 걷어낸 그 한 번은 더 오래된 실행을 되돌리지 않는다.
+    #[test]
+    fn one_undo_does_not_go_past_a_record_it_emptied() {
+        for how in ["plain", "skip"] {
+            let dir = temp_ws("set-aside-stop");
+            let mut um = UndoManager::new(&dir);
+            let id = um.start_prompt();
+            ai_write(&mut um, &dir, "keep.txt", "older run\n");
+            um.commit(&id);
+            std::thread::sleep(Duration::from_millis(1100));
+            shell_run(&mut um, "python build.py", || write_file(&dir, "lone.pyc", b"one"));
+            write_file(&dir, "lone.pyc", b"two, written again");
+
+            let restored = match how {
+                "plain" => um.rewind_last(None).unwrap(),
+                _ => um.rewind_with_override_detail(None, false, true).unwrap().0,
+            };
+            assert!(restored.is_empty(), "{how}: {restored:?}");
+            assert!(um.take_set_aside_only(), "{how}");
+            assert!(um.take_undo_notice().is_some_and(|n| n.contains("lone.pyc")), "{how}");
+            assert_eq!(read_text(&dir, "keep.txt").as_deref(), Some("older run\n"), "{how}: the older run stays");
+            assert_eq!(um.rewind_last(None).unwrap(), vec!["keep.txt".to_string()], "{how}: the next press goes further");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn generated_files_unknown_to_git_are_not_recorded() {
+        let dir = git_repo("generated", &[("src/app.py", "print(1)\n")]);
+        let mut um = UndoManager::new(&dir);
+        shell_run(&mut um, "python src/app.py", || {
+            write_file(&dir, "src/__pycache__/app.cpython-312.pyc", b"\0cache");
+            write_file(&dir, "node_modules/pkg/index.js", b"module");
+            write_file(&dir, "out.txt", b"1\n");
+        });
+        let paths: Vec<&str> = um.checkpoints.last().unwrap().files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["out.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 1.4.10 이 저장해 둔 캐시 파일 기록.
+    fn stored_cache_record(dir: &Path) -> UndoManager {
+        write_file(dir, "a.txt", b"a0\n");
+        write_file(dir, "__pycache__/m.pyc", b"\0v0");
+        write_file(dir, "lone.pyc", b"\0v0");
+        let mut um = UndoManager::new(dir);
+        write_turn(&mut um, dir, &[("a.txt", "a1\n"), ("__pycache__/m.pyc", "v1"), ("lone.pyc", "v1")]);
+        for f in &mut um.checkpoints.last_mut().unwrap().files {
+            f.shell = f.path.ends_with("pyc");
+        }
+        um
+    }
+
+    #[test]
+    fn a_rebuilt_cache_file_does_not_block_undo_or_redo() {
+        let dir = temp_ws("cache-undo");
+        let mut um = stored_cache_record(&dir);
+        write_file(&dir, "__pycache__/m.pyc", b"\0v2");
+        write_file(&dir, "lone.pyc", b"\0v2");
+        assert!(!um.target_is_blocked(None));
+        assert_eq!(um.rewind_last(None).unwrap(), vec!["a.txt".to_string()]);
+        assert_eq!(std::fs::read(dir.join("lone.pyc")).unwrap(), b"\0v2", "left as it is");
+        assert!(um.take_undo_notice().unwrap().contains("lone.pyc"));
+        assert_eq!(um.redo_last(None).unwrap(), vec!["a.txt".to_string()]);
+        // 다시 적용할 때 또 바뀌어 있어도 마찬가지다.
+        let mut um = stored_cache_record(&dir);
+        um.rewind_last(None).unwrap();
+        write_file(&dir, "lone.pyc", b"\0v3");
+        assert_eq!(um.redo_last(None).unwrap().len(), 2);
+        assert_eq!(std::fs::read(dir.join("lone.pyc")).unwrap(), b"\0v3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shell_rename_in_a_git_folder_is_undone_completely() {
+        let dir = git_repo("rename", &[("tracked.txt", "tracked content\n"), ("sub/in.txt", "inside\n")]);
+        write_file(&dir, "untracked.txt", b"untracked content\n");
+        // 방금 만든 파일은 새 파일로 보인다 — 만든 시각이 명령보다 앞서게 한다.
+        std::thread::sleep(BIRTH_SLACK + Duration::from_millis(300));
+        let mut um = UndoManager::new(&dir);
+        shell_run(&mut um, "Move-Item tracked.txt renamed.txt; ren untracked.txt other.txt; ren sub moved", || {
+            std::fs::rename(dir.join("tracked.txt"), dir.join("renamed.txt")).unwrap();
+            std::fs::rename(dir.join("untracked.txt"), dir.join("other.txt")).unwrap();
+            std::fs::rename(dir.join("sub"), dir.join("moved")).unwrap();
+        });
+        um.rewind_last(None).unwrap();
+        for old in ["tracked.txt", "untracked.txt", "sub/in.txt"] {
+            assert!(dir.join(old).is_file(), "{old} comes back");
+        }
+        for new in ["renamed.txt", "other.txt", "moved/in.txt"] {
+            assert!(!dir.join(new).exists(), "{new} is gone");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-089: 작업 폴더의 파일을 지우고 밖에서 같은 내용 · 같은 만든 시각의 파일을 옮겨 왔다 — 사용자의 것이라 남긴다.
+    /// 옛 이름으로 새 파일을 쓴 이름 바꾸기(`Move-Item a a.bak; Set-Content a`)는 백업까지 완전히 되돌린다.
+    #[test]
+    fn undo_tells_a_renamed_file_from_one_moved_in_from_outside() {
+        for with_git in [false, true] {
+            let files = [("a.txt", "same\n"), ("b.txt", "second\n"), ("c.txt", "same\n")];
+            let dir = if with_git { git_repo("moved-in", &files) } else { temp_ws("moved-in") };
+            files.iter().for_each(|(name, text)| write_file(&dir, name, text.as_bytes()));
+            let outside = temp_ws("outside");
+            write_file(&outside, "a.txt", b"same\n");
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileTimesExt;
+                let meta = std::fs::metadata(dir.join("a.txt")).unwrap();
+                let times = std::fs::FileTimes::new().set_created(meta.created().unwrap()).set_modified(meta.modified().unwrap());
+                std::fs::OpenOptions::new().write(true).open(outside.join("a.txt")).unwrap().set_times(times).unwrap();
+            }
+            std::thread::sleep(BIRTH_SLACK + Duration::from_millis(300));
+            let mut um = UndoManager::new(&dir);
+            shell_run(&mut um, "Remove-Item a.txt; Move-Item ../o/a.txt a.old.txt; Move-Item b.txt b.bak; Set-Content b.txt new; Move-Item c.txt c2.txt; Add-Content c2.txt more", || {
+                std::fs::remove_file(dir.join("a.txt")).unwrap();
+                std::fs::rename(outside.join("a.txt"), dir.join("a.old.txt")).unwrap();
+                std::fs::rename(dir.join("b.txt"), dir.join("b.bak")).unwrap();
+                write_file(&dir, "b.txt", b"new\n");
+                std::fs::rename(dir.join("c.txt"), dir.join("c2.txt")).unwrap();
+                append(&dir, "c2.txt", "more");
+            });
+            let notices = um.take_notices().join("\n");
+            assert!(notices.contains("a.old.txt") && !notices.contains("b.bak") && !notices.contains("c2.txt"), "git={with_git}: {notices}");
+            um.rewind_last(None).unwrap();
+            for (name, text) in files.into_iter().chain([("a.old.txt", "same\n")]) {
+                assert_eq!(read_text(&dir, name).as_deref(), Some(text), "{name}, git={with_git}");
+            }
+            assert!(!dir.join("b.bak").exists() && !dir.join("c2.txt").exists(), "git={with_git}");
+            um.redo_last(None).unwrap();
+            assert_eq!((read_text(&dir, "b.txt").as_deref(), read_text(&dir, "b.bak").as_deref()), (Some("new\n"), Some("second\n")), "git={with_git}");
+            for folder in [&dir, &outside] {
+                let _ = std::fs::remove_dir_all(folder);
+            }
+        }
+    }
+
+    /// 49차 BUG-037: 형식을 맞추지 못한 채 두 인코딩이 섞인 파일은 이름을 들어 알린다.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_left_with_two_encodings_is_announced_once() {
+        let code_page = |text: &str| crate::tools::encode_code_page(text).unwrap().0;
+        if std::str::from_utf8(&code_page("이름")).is_ok() {
+            return;
+        }
+        for with_git in [false, true] {
+            let dir = if with_git { git_repo("two-encodings", &[("x.txt", "x\n")]) } else { temp_ws("two-encodings") };
+            write_file(&dir, "a.txt", &code_page("이름\r\n"));
+            write_file(&dir, "same.txt", &code_page("이름\r\n"));
+            let mut um = UndoManager::new(&dir);
+            for expected in [true, false] {
+                shell_run(&mut um, "gci *.txt | % { '감' >> $_ }", || {
+                    for (name, line) in [("a.txt", "감\r\n".as_bytes()), ("same.txt", &code_page("감\r\n"))] {
+                        let old = std::fs::read(dir.join(name)).unwrap();
+                        write_file(&dir, name, &[&old, line].concat());
+                    }
+                });
+                let notices = um.take_notices().join("\n");
+                assert_eq!(notices.contains("a.txt"), expected, "git={with_git}: {notices}");
+                assert!(!notices.contains("same.txt"), "git={with_git}: {notices}");
+                assert!(!notices.contains("Check the encoding") && !notices.contains("인코딩 확인"), "git={with_git}: {notices}");
+            }
+            // 이름만 바꾼 파일은 이 명령이 섞은 것이 아니다.
+            shell_run(&mut um, "Rename-Item a.txt b.txt; 'ok' >> log.txt", || {
+                std::fs::rename(dir.join("a.txt"), dir.join("b.txt")).unwrap();
+                write_file(&dir, "log.txt", b"ok\r\n");
+            });
+            let notices = um.take_notices().join("\n");
+            assert!(notices.contains("b.txt") && (notices.contains("Check the encoding") || notices.contains("인코딩 확인")), "git={with_git}: {notices}");
+            assert!(!notices.contains("Mixed encodings") && !notices.contains("이 셸 명령이"), "git={with_git}: {notices}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// 49차 BUG-089: 이름을 바꾼 뒤 같은 명령이 내용까지 고쳤다 — 새 이름이 남으면 안 된다.
+    #[test]
+    fn a_file_renamed_and_edited_by_one_command_is_undone_completely() {
+        for with_git in [false, true] {
+            let files = [("a.txt", "first\n"), ("b.txt", "second\n"), ("sub/c.txt", "third\n")];
+            let dir = if with_git { git_repo("rename-edit", &files) } else { temp_ws("rename-edit") };
+            for (name, text) in files {
+                if !with_git {
+                    std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+                    write_file(&dir, name, text.as_bytes());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            write_file(&dir, "extra.txt", b"not in git\n");
+            std::thread::sleep(BIRTH_SLACK + Duration::from_millis(300));
+            let mut um = UndoManager::new(&dir);
+            shell_run(&mut um, "Move-Item a.txt a2.txt; Add-Content a2.txt more; Move-Item b.txt b2.txt; Move-Item extra.txt extra2.txt; Add-Content extra2.txt more", || {
+                for (old, new) in [("a.txt", "a2.txt"), ("b.txt", "b2.txt"), ("extra.txt", "extra2.txt")] {
+                    std::fs::rename(dir.join(old), dir.join(new)).unwrap();
+                }
+                append(&dir, "a2.txt", "more");
+                append(&dir, "extra2.txt", "more");
+            });
+            assert!(um.take_notices().is_empty(), "git={with_git}");
+            um.rewind_last(None).unwrap();
+            assert_eq!(read_text(&dir, "a.txt").as_deref().map(str::trim_end), Some("first"), "git={with_git}");
+            assert_eq!(read_text(&dir, "extra.txt").as_deref(), Some("not in git\n"), "git={with_git}");
+            for new in ["a2.txt", "b2.txt", "extra2.txt"] {
+                assert!(!dir.join(new).exists(), "{new} is gone, git={with_git}");
+            }
+            um.redo_last(None).unwrap();
+            assert!(read_text(&dir, "a2.txt").is_some_and(|t| t.contains("more")) && !dir.join("a.txt").exists(), "git={with_git}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_by_another_program_is_reported_as_locked_not_changed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_ws("locked");
+        write_file(&dir, "a.txt", b"original\n");
+        let mut um = UndoManager::new(&dir);
+        write_turn(&mut um, &dir, &[("a.txt", "changed\n")]);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("a.txt")).unwrap();
+        for force in [false, true] {
+            let err = match force {
+                false => um.rewind_last(None).expect_err("locked"),
+                true => um.rewind_with_override_detail(None, true, false).expect_err("locked"),
+            };
+            assert_eq!(err["restoreFailed"], true, "{err}");
+        }
+        assert!(!um.target_is_blocked(None), "a lock is not a conflict");
+        drop(held);
+        assert_eq!(um.rewind_last(None).unwrap(), vec!["a.txt".to_string()]);
+        // 다시 적용도 같다.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("a.txt")).unwrap();
+        assert_eq!(um.redo_last(None).expect_err("locked")["restoreFailed"], true);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redo_skip_passes_a_blocked_redo() {
+        let (dir, mut um) = two_turns("redo-skip");
+        um.rewind_last(None).unwrap();
+        um.rewind_last(None).unwrap();
+        write_file(&dir, "x.txt", b"edited by hand\n");
+        assert!(um.redo_last(None).is_err());
+        assert_eq!(um.redo_skipping(), (Vec::new(), true));
+        assert_eq!(std::fs::read_to_string(dir.join("x.txt")).unwrap(), "edited by hand\n");
+        assert_eq!(um.redo_skipping().0.len(), 2, "the next redo is reachable");
+        assert_eq!(contents(&dir, &["a.txt", "b.txt"]), ["a1", "b1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 파일 여러 개를 `bytes` 크기로 고친 실행.
+    fn large_turn(um: &mut UndoManager, dir: &Path, prefix: &str, files: usize, bytes: usize) {
+        um.start_prompt();
+        for i in 0..files {
+            let name = format!("{prefix}{i}.txt");
+            write_file(dir, &name, format!("{prefix}{i} before\n").repeat(bytes / 16).as_bytes());
+            um.record_before(&name);
+            write_file(dir, &name, format!("{prefix}{i} after!\n").repeat(bytes / 16).as_bytes());
+            um.record_after(&name);
+        }
+        um.commit_completed();
+    }
+
+    #[test]
+    fn a_large_change_keeps_the_older_steps_and_can_be_redone() {
+        let dir = temp_ws("large-step");
+        write_file(&dir, "small.txt", b"s0\n");
+        let mut um = UndoManager::new(&dir);
+        write_turn(&mut um, &dir, &[("small.txt", "s1\n")]);
+        um.save(&dir).unwrap();
+        large_turn(&mut um, &dir, "big", 16, 400 * 1024);
+        um.save(&dir).unwrap();
+        assert!(std::fs::metadata(crate::storage::path(&dir, "undo.json")).unwrap().len() < 1024 * 1024);
+        let mut um = UndoManager::load(&dir);
+        assert_eq!(um.rewind_last(None).unwrap().len(), 16);
+        um.save(&dir).unwrap();
+        let mut um = UndoManager::load(&dir);
+        assert_eq!(um.redo_last(None).unwrap().len(), 16, "the large step can be redone");
+        um.rewind_last(None).unwrap();
+        assert_eq!(um.rewind_last(None).unwrap(), vec!["small.txt".to_string()], "the older step is still there");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_undo_store_has_a_ceiling_and_says_what_it_drops() {
+        let dir = temp_ws("ceiling");
+        let mut um = UndoManager::new(&dir);
+        um.blob_cap = 4 * 1024 * 1024;
+        large_turn(&mut um, &dir, "first", 1, 600 * 1024);
+        large_turn(&mut um, &dir, "second", 1, 600 * 1024);
+        assert!(um.take_notices().is_empty());
+        large_turn(&mut um, &dir, "third", 1, 900 * 1024);
+        large_turn(&mut um, &dir, "fourth", 1, 900 * 1024);
+        let notices = um.take_notices();
+        assert!(notices.iter().any(|n| n.contains("4MB")), "{notices:?}");
+        assert!(um.checkpoints.len() < 4);
+
+        // 실행 하나가 제 몫(절반)을 넘으면 넘는 파일은 그때 알린다.
+        um.start_prompt();
+        for name in ["x.txt", "y.txt"] {
+            write_file(&dir, name, format!("{name} before\n").repeat(75 * 1024).as_bytes());
+            um.record_before(name);
+            write_file(&dir, name, format!("{name} after!\n").repeat(75 * 1024).as_bytes());
+            um.record_after(name);
+        }
+        let skipped: Vec<String> = um.open_unreadable_files().into_iter().map(|(path, _)| path).collect();
+        assert_eq!(skipped, ["y.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -4945,4 +6259,5 @@ mod plan32_tests {
         assert_eq!(read_within_snapshot_cap(&dir.join("small.txt")).unwrap(), b"ok");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 }

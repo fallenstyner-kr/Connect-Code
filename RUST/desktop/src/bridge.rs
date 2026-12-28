@@ -176,6 +176,8 @@ pub fn run_bridge(ctx: &Ctx, ipc_inbox: IpcInbox, host: IdeHost) {
         }
     }
 
+    // 여기에는 나눠 쓰는 화면 프로세스가 없다 — 바로 작업에 들어가 띄우는 것이 함께 끝나게 한다.
+    let _job_guard = attach_kill_on_close_job();
     start_host_threads(ctx, &proxy, ipc_inbox);
 
     let page = PageInbox::new(ctx, proxy.clone());

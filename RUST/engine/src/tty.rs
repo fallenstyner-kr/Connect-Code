@@ -72,10 +72,17 @@ pub fn arbitrate_steer(line: &str) -> SteerAction {
     }
 }
 
+fn permission_text(tool: &str, reason: &str, keys: &str) -> String {
+    crate::i18n::tr(
+        &format!("[권한] {tool} — {reason}\n  승인? {keys} "),
+        &format!("[permission] {tool} — {reason}\n  Allow? {keys} "),
+    )
+}
+
 /// 터미널 권한 질문 — 원본 `CliPermissionPrompter`.
 /// `read_line` 로 한 줄 읽고 `arbitrate` 로 판정. `None` 은 중단/EOF.
 pub fn prompt_permission(read_line: &mut dyn FnMut() -> Option<String>, tool: &str, reason: &str) -> Option<bool> {
-    eprint!("[권한] {tool} — {reason}\n  승인? [y/N] ");
+    eprint!("{}", permission_text(tool, reason, "[y/N]"));
     let _ = std::io::Write::flush(&mut std::io::stderr());
     loop {
         let line = read_line()?;
@@ -85,7 +92,7 @@ pub fn prompt_permission(read_line: &mut dyn FnMut() -> Option<String>, tool: &s
                 // /cancel — 거부로 처리.
                 return Some(false);
             }
-            _ => eprintln!("  y 또는 n 으로 답해 주세요."),
+            _ => eprintln!("  {}", crate::i18n::tr("y 또는 n 으로 답해 주세요.", "Please answer y or n.")),
         }
     }
 }
@@ -105,8 +112,8 @@ pub fn prompt_tool_permission(
     reason: &str,
     can_remember: bool,
 ) -> Option<ToolApproval> {
-    let keys = if can_remember { "[y=이번만 / a=항상 허용 / N]" } else { "[y/N]" };
-    eprint!("[권한] {tool} — {reason}\n  승인? {keys} ");
+    let keys = if can_remember { crate::i18n::tr("[y=이번만 / a=항상 허용 / N]", "[y=this time / a=always / N]") } else { "[y/N]".to_string() };
+    eprint!("{}", permission_text(tool, reason, &keys));
     let _ = std::io::Write::flush(&mut std::io::stderr());
     loop {
         let line = read_line()?;
@@ -117,7 +124,8 @@ pub fn prompt_tool_permission(
             StdinLine::Permission(true) => return Some(ToolApproval::Once),
             // `/cancel` — 거부로 처리.
             StdinLine::Permission(false) | StdinLine::Steer(_) => return Some(ToolApproval::Deny),
-            _ => eprintln!("  {} 중 하나로 답해 주세요.", if can_remember { "y · a · n" } else { "y · n" }),
+            _ if can_remember => eprintln!("  {}", crate::i18n::tr("y · a · n 중 하나로 답해 주세요.", "Please answer y, a or n.")),
+            _ => eprintln!("  {}", crate::i18n::tr("y 또는 n 으로 답해 주세요.", "Please answer y or n.")),
         }
     }
 }
@@ -127,14 +135,15 @@ pub fn prompt_tool_permission(
 /// RC-14(실행 QA 4차 2026-12-03): 예전 형식 문자열 `" {}\n  {}. {c}"` 가 번호를 두 번 찍어
 /// `[질문] Q? 1 / 1. a 2 / 2. b` 처럼 보였다.
 pub fn format_question_prompt(question: &str, choices: &[String], default: &str) -> String {
-    let mut out = format!("[질문] {question}");
+    let mut out = crate::i18n::tr(&format!("[질문] {question}"), &format!("[question] {question}"));
+    let default = crate::i18n::tr(&format!("[기본: {default}]"), &format!("[default: {default}]"));
     for (i, c) in choices.iter().enumerate() {
         out.push_str(&format!("\n  {}. {c}", i + 1));
     }
     if choices.is_empty() {
-        out.push_str(&format!(" [기본: {default}] "));
+        out.push_str(&format!(" {default} "));
     } else {
-        out.push_str(&format!("\n  [기본: {default}] "));
+        out.push_str(&format!("\n  {default} "));
     }
     out
 }
@@ -190,13 +199,13 @@ pub fn format_tool_error(message: &str, result: &Value) -> String {
     for line in stderr.lines().take(8) {
         // -EncodedCommand <base64> 가림.
         if line.contains("-EncodedCommand") {
-            out.push_str("  -EncodedCommand <가림>\n");
+            out.push_str(&format!("  -EncodedCommand <{}>\n", crate::i18n::tr("가림", "hidden")));
         } else {
             out.push_str(&format!("  {line}\n"));
         }
     }
     if stderr.lines().count() > 8 {
-        out.push_str("  …(이하 생략)\n");
+        out.push_str(&crate::i18n::tr("  …(이하 생략)\n", "  …(rest omitted)\n"));
     }
     out
 }
@@ -211,9 +220,10 @@ pub fn format_tool_error(message: &str, result: &Value) -> String {
 /// 조향 폴링(`read_steer`)과 권한/질문 프롬프트(`stdin_lines`)는 **같은** 채널에서만
 /// 받는다 — 그래야 실제 stdin 핸들을 두 번 열어 서로 입력을 빼앗지 않는다. 채널은
 /// 무제한 버퍼라 여러 줄을 한꺼번에 붙여넣어도 하나도 사라지지 않고 순서대로 쌓인다.
+static STEER_RX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Receiver<String>>> = std::sync::OnceLock::new();
+
 fn steer_channel() -> &'static std::sync::Mutex<std::sync::mpsc::Receiver<String>> {
-    static RX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Receiver<String>>> = std::sync::OnceLock::new();
-    RX.get_or_init(|| {
+    STEER_RX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             use std::io::BufRead;
@@ -233,12 +243,126 @@ fn steer_channel() -> &'static std::sync::Mutex<std::sync::mpsc::Receiver<String
     })
 }
 
+/// 질문이 보이기 전에 친 줄 (49차 BUG-023). 답으로 쓰지 않는다 — 지시였을 수 있어 턴 끝의 조향으로 남긴다.
+static TYPED_AHEAD: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// 질문 전에 친 줄들 — 턴이 끝날 때 모두 조향으로 읽는다.
+pub fn take_typed_ahead() -> Vec<String> {
+    TYPED_AHEAD.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+}
+
+/// 먼저 친 줄을 `held` 로 옮긴다. 중지(`/cancel` · `/stop`)는 옮기지 않고 돌려준다 — 예전처럼 그 질문이 읽는다.
+fn set_aside(
+    typed: impl IntoIterator<Item = String>,
+    held: &mut std::collections::VecDeque<String>,
+) -> std::collections::VecDeque<String> {
+    let (stops, rest): (Vec<String>, Vec<String>) =
+        typed.into_iter().partition(|line| arbitrate_steer(line) == SteerAction::Abort);
+    held.extend(rest);
+    stops.into()
+}
+
+/// 질문을 내기 직전에 부른다 — 아직 안 보이는 질문에 대한 `y` 가 답이 되지 않게. 콘솔에서 치는 때만이다:
+/// 파이프로 넣은 답은 그대로 쓴다. 돌려주는 줄은 질문이 먼저 읽는다.
+fn discard_typed_ahead() -> std::collections::VecDeque<String> {
+    if !is_terminal() {
+        return Default::default();
+    }
+    let mut typed = Vec::new();
+    // 첫 질문 전에는 읽기 스레드가 없다 — Enter 까지 친 줄은 여기서 읽는다(버리면 지시 · `/cancel` 이 사라진다).
+    if STEER_RX.get().is_none() {
+        read_complete_lines(&mut typed);
+    }
+    // Enter 를 치지 않은 입력은 버리고, 읽기 스레드가 방금 가져간 줄이 채널에 닿기를 잠깐 기다린다.
+    flush_console_input();
+    let rx = steer_channel().lock().unwrap_or_else(|e| e.into_inner());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    typed.extend(rx.try_iter());
+    set_aside(typed, &mut TYPED_AHEAD.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// 콘솔에 Enter 까지 쳐 둔 줄을 읽는다 — 그만큼만 읽어 기다리지 않는다.
+#[cfg(windows)]
+fn read_complete_lines(out: &mut Vec<String>) {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct InputRecord {
+        kind: u16,
+        // `KEY_EVENT_RECORD` — 다른 사건도 이 크기를 넘지 않는다.
+        key_down: i32,
+        repeat: u16,
+        virtual_key: u16,
+        scan: u16,
+        character: u16,
+        modifiers: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        fn PeekConsoleInputW(handle: *mut std::ffi::c_void, buffer: *mut InputRecord, length: u32, read: *mut u32) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const KEY_EVENT: u16 = 1;
+    const VK_RETURN: u16 = 13;
+    let mut records = vec![InputRecord::default(); 4096];
+    let mut read = 0u32;
+    // SAFETY: 버퍼 길이를 함께 넘기고, 돌려받은 개수까지만 읽는다. 콘솔이 아니면 실패만 돌려준다.
+    let peeked = unsafe { PeekConsoleInputW(GetStdHandle(STD_INPUT_HANDLE), records.as_mut_ptr(), records.len() as u32, &mut read) };
+    if peeked == 0 {
+        return;
+    }
+    let lines = records[..read as usize]
+        .iter()
+        .filter(|r| r.kind == KEY_EVENT && r.key_down != 0 && r.virtual_key == VK_RETURN)
+        .count();
+    for _ in 0..lines {
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        out.push(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+}
+
+#[cfg(not(windows))]
+fn read_complete_lines(_out: &mut Vec<String>) {}
+
+#[cfg(windows)]
+fn flush_console_input() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        fn FlushConsoleInputBuffer(handle: *mut std::ffi::c_void) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    // SAFETY: 표준 입력 핸들을 받아 그대로 넘긴다. 콘솔이 아니면 실패만 돌려준다.
+    unsafe {
+        FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
+    }
+}
+
+#[cfg(unix)]
+fn flush_console_input() {
+    extern "C" {
+        fn tcflush(fd: i32, queue: i32) -> i32;
+    }
+    const TCIFLUSH: i32 = if cfg!(target_os = "linux") { 0 } else { 1 };
+    // SAFETY: 파일 설명자 0 의 읽지 않은 입력을 버린다. 터미널이 아니면 실패만 돌려준다.
+    unsafe {
+        tcflush(0, TCIFLUSH);
+    }
+}
+
 /// stdin 을 줄 단위로 읽는 클로저 — `prompt_permission`/`prompt_question` 가 받는 그대로.
 /// 상주 리더 스레드의 공유 채널에서 받는다(새 `BufReader` 를 열지 않음) — `read_steer`
 /// 와 같은 스트림을 보게 해 서로 입력을 빼앗지 않는다. 답이 올 때까지(또는 EOF 까지)
 /// 그대로 블로킹한다 — 권한/질문 대기는 원래도 사용자 응답을 기다리는 자리다.
 pub fn stdin_lines() -> impl FnMut() -> Option<String> {
+    let mut first = discard_typed_ahead();
     move || {
+        if let Some(line) = first.pop_front() {
+            return Some(line);
+        }
         let rx = steer_channel().lock().unwrap_or_else(|e| e.into_inner());
         rx.recv().ok()
     }
@@ -252,10 +376,14 @@ pub fn stdin_lines_until(
     is_cancelled: impl Fn() -> bool,
     timeout: std::time::Duration,
 ) -> impl FnMut() -> Option<String> {
+    let mut first = discard_typed_ahead();
     let deadline = std::time::Instant::now() + timeout;
     move || loop {
         if is_cancelled() || std::time::Instant::now() >= deadline {
             return None;
+        }
+        if let Some(line) = first.pop_front() {
+            return Some(line);
         }
         let rx = steer_channel().lock().unwrap_or_else(|e| e.into_inner());
         match rx.recv_timeout(std::time::Duration::from_millis(100)) {
@@ -306,6 +434,16 @@ mod tests {
         assert_eq!(read(), None);
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    }
+
+    /// 49차 BUG-023: 질문 전에 친 줄은 답이 아니라 조향 쪽으로 가고, 중지만 그 질문이 읽는다.
+    #[test]
+    fn lines_typed_before_a_question_are_not_its_answer_but_stop_words_are() {
+        let typed = ["y", "use tabs", "/cancel", "/stop", "cancel the build"].map(String::from);
+        let mut held = std::collections::VecDeque::new();
+        let stops = set_aside(typed, &mut held);
+        assert_eq!(stops, ["/cancel", "/stop"], "a stop typed early still answers the question");
+        assert_eq!(held, ["y", "use tabs", "cancel the build"]);
     }
 
     #[test]
@@ -364,10 +502,12 @@ mod tests {
     #[test]
     fn rc14_question_prompt_numbers_each_choice_once() {
         let s = format_question_prompt("Q?", &["a".into(), "b".into()], "a");
-        assert_eq!(s, "[질문] Q?\n  1. a\n  2. b\n  [기본: a] ");
+        // 이름표는 UI 언어를 따른다 — 어느 언어든 같은 모양이다.
+        assert!(s.starts_with('[') && s.contains("] Q?\n  1. a\n  2. b\n  [") && s.ends_with(": a] "), "{s:?}");
         assert_eq!(s.matches("1.").count(), 1);
         assert!(!s.contains("1\n"), "a bare number must not precede the numbered line: {s:?}");
-        assert_eq!(format_question_prompt("q?", &[], "x"), "[질문] q? [기본: x] ");
+        let free = format_question_prompt("q?", &[], "x");
+        assert!(free.contains("] q? [") && free.ends_with(": x] ") && !free.contains('\n'), "{free:?}");
     }
 
     #[test]
@@ -383,7 +523,7 @@ mod tests {
         let r = json!({ "command": "Get-Item", "exitCode": 1, "stderr": "line1\n-EncodedCommand ABC123\nline2" });
         let out = format_tool_error("err", &r);
         assert!(out.contains("exit 1 — Get-Item"));
-        assert!(out.contains("-EncodedCommand <가림>"));
+        assert!(out.contains("-EncodedCommand <"), "{out}");
         assert!(!out.contains("ABC123"));
     }
 

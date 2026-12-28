@@ -1,6 +1,25 @@
 """Shared utilities for skill-creator scripts."""
 
+# Modified by Connect Code: does not start programs from the current folder.
+
+import os
+import sys
 from pathlib import Path
+
+
+def find_claude() -> str:
+    """claude from an absolute folder on PATH.
+
+    Windows also runs programs lying in the current folder, so neither a bare
+    name nor a "." entry on PATH is safe.
+    """
+    name = "claude.exe" if sys.platform == "win32" else "claude"
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip('"')
+        candidate = os.path.join(folder, name)
+        if os.path.isabs(folder) and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise FileNotFoundError("claude was not found on PATH.")
 
 
 

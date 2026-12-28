@@ -502,7 +502,11 @@ pub const MAX_SKILL_FILE_BYTES: u64 = 1024 * 1024;
 pub fn read_skill_text(path: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > MAX_SKILL_FILE_BYTES {
-        return Err(format!("file is larger than {} KB", MAX_SKILL_FILE_BYTES / 1024));
+        let kb = MAX_SKILL_FILE_BYTES / 1024;
+        return Err(crate::i18n::tr(
+            &format!("파일이 {kb} KB 보다 큽니다. 내용을 줄여 주세요."),
+            &format!("file is larger than {kb} KB; make it shorter"),
+        ));
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     crate::tools::decode_file_bytes(&bytes).map_err(|e| e.to_string())

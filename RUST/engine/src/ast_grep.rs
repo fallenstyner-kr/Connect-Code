@@ -331,6 +331,35 @@ pub fn ast_grep_preview(input: &Value, cwd: &Path) -> (bool, Value) {
     (ok, v)
 }
 
+/// 폴더를 찾은 결과에서 키 · 비밀번호 파일의 내용은 빼고 이름만 남긴다(`grep` 과 같은 규칙, 49차 BUG-018).
+/// `paths` 로 그 파일을 지정한 호출은 이미 승인을 받은 것이라 그대로 둔다.
+pub fn withhold_secret_files(result: &mut Value, input: &Value, cwd: &Path) {
+    let named: Vec<PathBuf> =
+        input["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).map(|p| crate::tools::resolve(cwd, p)).collect();
+    let mut withheld = std::collections::BTreeSet::new();
+    let Some(matches) = result["matches"].as_array_mut() else { return };
+    matches.retain(|found| {
+        let file = found["file"].as_str().unwrap_or("");
+        let keep = named.contains(&crate::tools::resolve(cwd, file)) || !crate::permissions::names_secret_file(file, cwd, &[]);
+        if !keep {
+            withheld.insert(file.replace('\\', "/"));
+        }
+        keep
+    });
+    let left = matches.len();
+    if withheld.is_empty() {
+        return;
+    }
+    result["totalMatches"] = json!(left);
+    let shown: Vec<&String> = withheld.iter().take(20).collect();
+    result["warning"] = json!(format!(
+        "matches in {} sensitive file(s) (keys, passwords) are NOT shown: {} — pass one in `paths` to search it (the user is asked first)",
+        withheld.len(),
+        shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+    ));
+    result["skippedSensitiveFiles"] = json!(shown);
+}
+
 /// `ast_grep_replace` — 치환 적용.
 pub fn ast_grep_replace(input: &Value, cwd: &Path) -> (bool, Value) {
     let opts = opts_from_input(input);
@@ -375,6 +404,22 @@ mod tests {
         let out = run(&found.to_string_lossy(), &[], &dir, Duration::from_secs(10)).unwrap();
         assert_eq!(out.trim(), "cmd-shim");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-018: 폴더 검색은 비밀값 파일의 내용을 싣지 않고 이름만 알린다. 지정한 파일은 승인을 받은 것이다.
+    #[test]
+    fn matches_in_secret_files_are_withheld_unless_the_file_was_named() {
+        let dir = std::env::temp_dir();
+        let found = || json!({ "matches": [{ "file": "src/a.json", "text": "1" }, { "file": "conf/secrets.json", "text": "\"dummy\"" }], "totalMatches": 2 });
+        let mut whole = found();
+        withhold_secret_files(&mut whole, &json!({ "pattern": "$A" }), &dir);
+        assert_eq!(whole["totalMatches"], 1);
+        assert!(!whole["matches"].to_string().contains("dummy"), "{whole}");
+        assert_eq!(whole["skippedSensitiveFiles"], json!(["conf/secrets.json"]));
+        let mut named = found();
+        withhold_secret_files(&mut named, &json!({ "pattern": "$A", "paths": ["conf/secrets.json"] }), &dir);
+        assert_eq!(named["matches"].as_array().unwrap().len(), 2, "{named}");
+        assert!(named.get("warning").is_none());
     }
 
     #[test]

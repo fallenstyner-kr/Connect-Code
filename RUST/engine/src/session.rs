@@ -178,8 +178,11 @@ pub fn shared_secrets_path() -> PathBuf {
 /// 개발자가 지정해 둔 실제 폴더에 시험이 쓰지 않게 한다 (`N-07`). 경로를 **쓰는** 곳은
 /// 변수를 직접 읽지 말고 이 함수들을 거친다.
 fn dir_override(var: &str) -> Option<PathBuf> {
-    let v = std::env::var(var).ok()?;
-    let p = PathBuf::from(v.trim());
+    usable_dir(&std::env::var(var).ok()?)
+}
+
+fn usable_dir(value: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(value.trim());
     if !p.is_absolute() || (is_cargo_test_process() && !is_under_temp_dir(&p)) {
         return None;
     }
@@ -195,9 +198,12 @@ pub(crate) fn data_dir_override() -> Option<PathBuf> {
     dir_override(DATA_DIR_VAR)
 }
 
-/// `CONNECT_CODE_LOG_DIR` 재정의.
+/// `CONNECT_CODE_LOG_DIR` 재정의 — 진짜 환경 변수, 없으면 공유 `.env` 에 적은 전체 경로.
 pub(crate) fn log_dir_override() -> Option<PathBuf> {
-    dir_override(LOG_DIR_VAR)
+    dir_override(LOG_DIR_VAR).or_else(|| {
+        let written = crate::env_vars::load_shared_env_file().remove(LOG_DIR_VAR)?;
+        usable_dir(&written)
+    })
 }
 
 /// 모든 호스트가 공유하는 통합 로그 디렉터리(`CONNECT_CODE_LOG_DIR` 우선 → `<data_root>/logs`).
@@ -220,9 +226,12 @@ pub fn ensure_shared_home_layout() -> PathBuf {
             "# Uncomment and edit values as needed. Process environment variables take precedence.\n",
             "# CONNECT_BASE_URL=http://127.0.0.1:8000/v1\n",
             "# CONNECT_MODEL=\n",
-            "# CONNECT_MODE=auto\n",
+            "# CONNECT_MODE=run\n",
             "# CONNECT_PERMISSION_MODE=workspaceWrite\n",
             "# CONNECT_API_KEY=\n",
+            "# CONNECT_CODE_LOG_DIR=   (full path of the log folder)\n",
+            "# The data folder cannot be moved from this file, which lies inside it:\n",
+            "# set CONNECT_CODE_DATA_DIR as a real environment variable instead.\n",
         );
         let _ = std::fs::write(&env_path, template);
     }
@@ -463,11 +472,7 @@ fn corrupt_notice_map() -> &'static std::sync::Mutex<std::collections::HashMap<P
     CORRUPT_NOTICES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn record_corrupt_notice(session_file: &Path, bak: &Path) {
-    let msg = format!(
-        "대화 기록 파일이 손상되어 읽지 못했습니다. 원본은 {} 에 보관했고 새 대화로 시작합니다. 복구하려면 앱을 끈 뒤 그 파일을 고쳐 session.json 으로 되돌리세요.",
-        bak.display()
-    );
+fn record_corrupt_notice(session_file: &Path, msg: String) {
     if let Ok(mut map) = corrupt_notice_map().lock() {
         map.insert(session_file.to_path_buf(), msg.clone());
         if let Ok(canon) = std::fs::canonicalize(session_file) {
@@ -478,6 +483,16 @@ fn record_corrupt_notice(session_file: &Path, bak: &Path) {
 
 /// 손상 세션 백업 시 기록된 사용자 안내 문구를 1회 꺼낸다 (`BUG-034` / `R-17`).
 pub fn take_corrupt_notice(session_file: &Path) -> Option<String> {
+    let msg = take_recorded_notice(session_file)?;
+    // 빈 파일은 보관할 것이 없다 — 알린 뒤 빈 저장소로 바꿔 다시 알리지 않게 한다 (49차 BUG-042).
+    let _lock = SessionFileLock::acquire_blocking(session_file);
+    if std::fs::read(session_file).is_ok_and(|bytes| crate::storage::is_blank_state(&bytes)) {
+        let _ = write_store(session_file, &json!({ "conversations": [] }));
+    }
+    Some(msg)
+}
+
+fn take_recorded_notice(session_file: &Path) -> Option<String> {
     let mut map = corrupt_notice_map().lock().ok()?;
     if let Some(msg) = map.remove(session_file) {
         if let Ok(canon) = std::fs::canonicalize(session_file) {
@@ -494,6 +509,32 @@ pub fn take_corrupt_notice(session_file: &Path) -> Option<String> {
 /// 중단 Fallback 등에서 대화 턴 `(user, assistant)` 를 세션에 안전히 추가한다 (`R-02`).
 pub fn append_aborted_turn(session_file: &Path, user_prompt: &str, assistant_text: &str) -> std::io::Result<()> {
     append_aborted_turn_in(session_file, None, user_prompt, assistant_text)
+}
+
+/// 화면의 되돌리기 · 다시 적용 버튼을 터미널의 `/undo` · `/redo` 와 같은 두 줄로 활성 대화에 남긴다 — 그래야
+/// 모델이 파일이 되돌아간 것을 안다 (49차 BUG-028). 대화가 비었으면 남기지 않는다. 다른 실행이 이 대화를 쓰는
+/// 중이라 끼워 넣지 못했으면 `false`.
+pub fn append_command_turn(session_file: &Path, command: &str, result: &str) -> std::io::Result<bool> {
+    if any_turn_in_flight(session_file) {
+        return Ok(false);
+    }
+    // 답 없이 끝난 앞 턴 뒤에 그대로 붙이면 `user,user` 가 되어 엄격한 서버가 거절한다.
+    close_unfinished_turn(session_file);
+    let _lock = SessionFileLock::acquire_blocking(session_file);
+    let mut store = read_store(session_file);
+    let Some(idx) = active_index(&store) else {
+        return Ok(true);
+    };
+    let conv = &mut store["conversations"][idx];
+    let Some(msgs) = conv["messages"].as_array_mut().filter(|m| m.iter().any(|m| m["role"] != "system")) else {
+        return Ok(true);
+    };
+    msgs.push(json!({ "role": "user", "content": command }));
+    msgs.push(json!({ "role": "assistant", "content": result }));
+    conv["updatedAt"] = json!(epoch_secs().to_string());
+    write_store(session_file, &store)?;
+    let _ = mirror_to_original(session_file);
+    Ok(true)
 }
 
 /// `conversation` 이 있으면 그 대화, 없거나 사라졌으면 활성 대화(없으면 새로 만든다). `messages` 는 배열이다.
@@ -609,6 +650,43 @@ fn started_tools(messages: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// 사용자가 지운 대화의 id 몇 개를 적어 두는가 — 지울 때 켜져 있던 실행만 보면 되므로 적은 수로 충분하다.
+const DELETED_CHATS_KEPT: usize = 20;
+
+/// 사용자가 지운 대화인가 — 파일이 손상돼 사라진 대화와는 다르다. 같은 id 로 다시 생긴 대화(실행이 제 id 로 만든다)는 아니다.
+pub(crate) fn is_deleted(store: &Value, chat: &str) -> bool {
+    store["deletedChats"].as_array().is_some_and(|ids| ids.iter().any(|id| id == chat))
+        && !store["conversations"].as_array().is_some_and(|list| list.iter().any(|c| c["id"] == chat))
+}
+
+pub fn was_deleted(session_file: &Path, chat: &str) -> bool {
+    is_deleted(&read_store(session_file), chat)
+}
+
+fn note_deleted(store: &mut Value, chat: &str) {
+    let mut ids = store["deletedChats"].as_array().cloned().unwrap_or_default();
+    ids.push(json!(chat));
+    let extra = ids.len().saturating_sub(DELETED_CHATS_KEPT);
+    store["deletedChats"] = json!(ids[extra..]);
+}
+
+/// 지운 대화에 넣으려고 기다리던 문답을 버린다 — 켜져 있는 다른 프로세스(뒤에서 하위 에이전트가 일하는 엔진)의 것도.
+fn forget_kept_turns_of(session_file: &Path, chat: &str) {
+    let (Some(prefix), Some(dir)) = (inflight_prefix(session_file), session_file.parent()) else {
+        return;
+    };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) || !name.ends_with(".json") {
+            continue;
+        }
+        let trace = std::fs::read(entry.path()).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok()).unwrap_or(Value::Null);
+        if trace["finished"] == true && trace["conversation"] == chat {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// 끊긴 턴의 메시지(지시 · 도구 호출 · 결과)를 그대로 이력에 넣고 `[중단됨]` 으로 닫는다.
 fn append_interrupted_messages(
     session_file: &Path,
@@ -616,9 +694,22 @@ fn append_interrupted_messages(
     turn: &[Value],
     partial: &str,
     unknown_reason: Option<&str>,
+    finished: bool,
+    kept: Option<&str>,
 ) -> std::io::Result<()> {
-    let _lock = SessionFileLock::acquire_blocking(session_file);
-    let mut store = read_store(session_file);
+    let _lock = SessionFileLock::acquire_blocking(session_file).require()?;
+    let mut store = read_store_for_write(session_file)?;
+    // 지운 대화에서 끊긴 턴은 버린다. 다 받은 답은 지울 때 이미 버렸으므로(`forget_kept_turns_of`) 지금 있는 것은 그
+    // 뒤에 받은 것이다 — 지금 열린 대화에 넣는다.
+    if !finished && conversation.is_some_and(|id| is_deleted(&store, id)) {
+        return Ok(());
+    }
+    // 저장까지 하고 흔적을 지우기 전에 끊겼다 — 이미 들어간 답을 한 번 더 넣지 않는다.
+    if let Some(turn_id) = kept {
+        if store["conversations"].as_array().is_some_and(|list| list.iter().any(|c| c["keptTurn"] == turn_id)) {
+            return Ok(());
+        }
+    }
     let now = epoch_secs().to_string();
     let idx = conversation_index(&mut store, conversation, &now);
     let conv = &mut store["conversations"][idx];
@@ -641,6 +732,17 @@ fn append_interrupted_messages(
     }
     clamp_archive_coverage(conv, msgs.len());
     msgs.extend(turn.iter().filter(|m| m["role"] != "system").cloned());
+    // 끝까지 받은 답인데 저장만 못 한 턴 — `[중단됨]` 을 붙이지 않고 그대로 넣는다.
+    if finished {
+        conv["messages"] = Value::Array(msgs);
+        conv["updatedAt"] = json!(now);
+        if let Some(turn_id) = kept {
+            conv["keptTurn"] = json!(turn_id);
+        }
+        write_store(session_file, &store)?;
+        let _ = mirror_to_original(session_file);
+        return Ok(());
+    }
     let mut msgs = close_tool_calls(msgs, unknown_reason);
     let mut closing = partial.trim_end().to_string();
     if !closing.is_empty() {
@@ -666,7 +768,7 @@ fn append_interrupted_messages(
     Ok(())
 }
 
-/// `conversation` 이 있으면 그 대화에, 없거나 사라졌으면 활성 대화에 넣는다.
+/// `conversation` 이 있으면 그 대화에, 없거나 사라졌으면 활성 대화에 넣는다. 사용자가 지운 대화의 것은 버린다.
 fn append_aborted_turn_in(
     session_file: &Path,
     conversation: Option<&str>,
@@ -677,8 +779,11 @@ fn append_aborted_turn_in(
     if user_t.is_empty() {
         return Ok(());
     }
-    let _lock = SessionFileLock::acquire_blocking(session_file);
-    let mut store = read_store(session_file);
+    let _lock = SessionFileLock::acquire_blocking(session_file).require()?;
+    let mut store = read_store_for_write(session_file)?;
+    if conversation.is_some_and(|id| is_deleted(&store, id)) {
+        return Ok(());
+    }
     let now = epoch_secs().to_string();
     let idx = conversation_index(&mut store, conversation, &now);
     let conv = &mut store["conversations"][idx];
@@ -748,8 +853,23 @@ fn inflight_doc(session_file: &Path, path: &Path) -> Value {
 }
 
 /// 쓰다가 죽어도 이전 내용이 남게 임시 파일을 거쳐 바꾼다.
-fn write_inflight(path: &Path, doc: &Value) {
-    let _ = crate::storage::atomic_write(path, doc.to_string().as_bytes());
+fn write_inflight(path: &Path, doc: &Value) -> std::io::Result<()> {
+    crate::storage::atomic_write(path, doc.to_string().as_bytes())
+}
+
+/// 흔적은 이 실행이 들고 있는 대화로 돌아가야 한다 — 현재 대화는 다른 실행의 것일 수 있다.
+fn follow_bound(session_file: &Path, doc: &mut Value) {
+    if let Some(id) = bound_chat(session_file) {
+        doc["conversation"] = json!(id);
+    }
+}
+
+/// 흔적에 새 내용을 더한다 — 앞서 "다 받았다"고 적은 표시와 번호는 새 내용에는 맞지 않는다.
+fn reopen_trace(doc: &mut Value) {
+    if let Some(o) = doc.as_object_mut() {
+        o.remove("finished");
+        o.remove("turn");
+    }
 }
 
 /// 모델에게 보내기 직전의 사용자 지시를 적어 둔다. 실패해도 실행은 계속한다.
@@ -758,13 +878,15 @@ pub fn mark_turn_in_flight(session_file: &Path, prompt: &str) {
         return;
     };
     let mut doc = inflight_doc(session_file, &path);
+    reopen_trace(&mut doc);
     if let Some(list) = doc["prompts"].as_array_mut() {
         list.push(json!(prompt));
     }
     if let Some(list) = doc["messages"].as_array_mut() {
         list.push(json!({ "role": "user", "content": prompt }));
     }
-    write_inflight(&path, &doc);
+    follow_bound(session_file, &mut doc);
+    let _ = write_inflight(&path, &doc);
 }
 
 /// 아직 세션에 넣지 않은 메시지(지시 · 도구 호출 · 결과)를 적어 둔다 — 죽으면 그대로 이력에 넣는다.
@@ -776,8 +898,10 @@ pub fn save_turn_progress(session_file: &Path, unsaved: &[Value]) {
         return;
     };
     let mut doc = inflight_doc(session_file, &path);
+    reopen_trace(&mut doc);
     doc["messages"] = json!(unsaved);
-    write_inflight(&path, &doc);
+    follow_bound(session_file, &mut doc);
+    let _ = write_inflight(&path, &doc);
     // 지금까지의 답은 위 메시지에 들어 있다.
     let _ = std::fs::remove_file(partial_path(&path));
 }
@@ -790,6 +914,54 @@ pub fn save_turn_partial(session_file: &Path, text: &str) {
     if path.is_file() {
         let _ = crate::storage::atomic_write(&partial_path(&path), text.as_bytes());
     }
+}
+
+/// 끝까지 받았지만 대화 파일에 아직 넣지 못한 턴을 적어 둔다 — 다음에 저장하거나 다음 시작 때 넣는다.
+/// 돌려주는 번호는 저장할 때 대화에 함께 적는다(같은 턴을 두 번 넣지 않게). 적지 못하면 `Err`.
+pub fn keep_unsaved_turn(session_file: &Path, unsaved: &[Value]) -> std::io::Result<String> {
+    let Some(path) = inflight_path(session_file, std::process::id()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let mut doc = inflight_doc(session_file, &path);
+    let turn_id = uuid::Uuid::new_v4().simple().to_string();
+    doc["messages"] = json!(unsaved);
+    doc["finished"] = json!(true);
+    doc["turn"] = json!(turn_id);
+    follow_bound(session_file, &mut doc);
+    write_inflight(&path, &doc)?;
+    let _ = std::fs::remove_file(partial_path(&path));
+    Ok(turn_id)
+}
+
+/// 이 프로세스가 저장하지 못한 턴이 있으면 지금 넣는다. 남아 있으면 `false`.
+pub fn flush_unsaved_turn(session_file: &Path) -> bool {
+    let Some(path) = inflight_path(session_file, std::process::id()) else {
+        return true;
+    };
+    let Some(doc) = std::fs::read_to_string(&path).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
+        return true;
+    };
+    let Some(turn) = doc["messages"].as_array().filter(|_| doc["finished"] == true) else {
+        return true;
+    };
+    let saved = append_interrupted_messages(session_file, doc["conversation"].as_str(), turn, "", None, true, doc["turn"].as_str()).is_ok();
+    if saved {
+        let _ = std::fs::remove_file(path);
+    }
+    saved
+}
+
+/// 다 받았지만 아직 대화 파일에 넣지 못한 턴이 있는가 — 어느 프로세스의 것이든. 그것을 빼고 화면을 다시 그리면 답이 사라져 보인다.
+pub fn has_kept_turn(session_file: &Path) -> bool {
+    let (Some(prefix), Some(dir)) = (inflight_prefix(session_file), session_file.parent()) else {
+        return false;
+    };
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        name.starts_with(&prefix)
+            && name.ends_with(".json")
+            && std::fs::read(entry.path()).is_ok_and(|raw| serde_json::from_slice::<Value>(&raw).is_ok_and(|doc| doc["finished"] == true))
+    })
 }
 
 /// 이 프로세스의 턴이 세션 파일에 반영됐다.
@@ -863,10 +1035,14 @@ fn recover_interrupted_turns_with_reason(session_file: &Path, alive: impl Fn(u32
         let partial_file = partial_path(&entry.path());
         let partial = std::fs::read_to_string(&partial_file).unwrap_or_default();
         let prompts: Vec<&str> = doc["prompts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let mut failed = false;
         match doc["messages"].as_array().filter(|m| !m.is_empty()) {
             Some(turn) => {
-                if append_interrupted_messages(session_file, conversation, turn, &partial, unknown_reason).is_ok() {
+                let finished = doc["finished"] == true;
+                if append_interrupted_messages(session_file, conversation, turn, &partial, unknown_reason, finished, doc["turn"].as_str()).is_ok() {
                     recovered += prompts.len().max(1);
+                } else {
+                    failed = true;
                 }
             }
             None => {
@@ -875,14 +1051,45 @@ fn recover_interrupted_turns_with_reason(session_file: &Path, alive: impl Fn(u32
                     let partial = if i + 1 == prompts.len() { partial.as_str() } else { "" };
                     if append_aborted_turn_in(session_file, conversation, prompt, partial).is_ok() {
                         recovered += 1;
+                    } else {
+                        failed = true;
                     }
                 }
             }
+        }
+        // 대화 파일에 넣지 못했으면 흔적을 남겨 다음에 다시 넣는다.
+        if failed {
+            let _ = std::fs::rename(&claimed, entry.path());
+            continue;
         }
         let _ = std::fs::remove_file(partial_file);
         let _ = std::fs::remove_file(claimed);
     }
     recovered
+}
+
+/// 현재 대화를 바꾸거나 지우기 전에 부른다 — 아직 대화에 넣지 못한 턴의 자리를 지금 정한다. 파일이 잡혀 있는 동안
+/// 적은 흔적에는 어느 대화인지가 비어 있어, 그대로 두면 새로 연 대화에 들어간다.
+fn settle_unsaved_turns(session_file: &Path) {
+    recover_interrupted_turns(session_file);
+    flush_unsaved_turn(session_file);
+    let (Some(prefix), Some(dir)) = (inflight_prefix(session_file), session_file.parent()) else {
+        return;
+    };
+    // 남은 것은 실행 중인 프로세스의 흔적이다 — 비어 있는 자리에 지금 대화를 적어 준다.
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) || !name.ends_with(".json") {
+            continue;
+        }
+        let trace = std::fs::read_to_string(entry.path()).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        if let (Some(mut doc), Some(active)) = (trace.filter(|doc| doc["conversation"].is_null()), active_id(session_file)) {
+            if doc.is_object() {
+                doc["conversation"] = json!(active);
+                let _ = write_inflight(&entry.path(), &doc);
+            }
+        }
+    }
 }
 
 /// 다른 프로세스가 아직 이 세션으로 실행 중인가 — 그 프로세스의 흔적 파일이 남아 있다.
@@ -990,7 +1197,15 @@ fn existing_backup(session_file: &Path, raw: &str) -> Option<PathBuf> {
 /// 있으면 새로 만들지 않는다 — 읽기 경로와 저장 경로가 같은 파일을 각각 백업해 같은 내용이 두 벌 생겼다
 /// (36차 QA BUG-129-006). 빈 내용은 보관하지 않는다.
 pub(crate) fn back_up_corrupt_session(session_file: &Path, raw: &str) {
-    if raw.trim_start_matches('\u{feff}').trim().is_empty() {
+    if crate::storage::is_blank_state(raw.as_bytes()) {
+        let path = session_file.display();
+        record_corrupt_notice(
+            session_file,
+            crate::i18n::tr(
+                &format!("대화 기록 파일이 비어 있습니다(저장이 중간에 끊긴 것으로 보입니다). 이 작업 폴더의 이전 대화는 복구할 수 없어 새 대화로 시작합니다. 파일: {path}"),
+                &format!("The conversation file is empty (a save was probably interrupted). The earlier chats of this work folder cannot be recovered, so a new chat starts. File: {path}"),
+            ),
+        );
         return;
     }
     let ts = std::time::SystemTime::now()
@@ -1001,11 +1216,29 @@ pub(crate) fn back_up_corrupt_session(session_file: &Path, raw: &str) {
         Some(existing) => (existing, false),
         None => {
             let bak = session_file.with_extension(format!("corrupt-{ts}.bak"));
-            let _ = std::fs::write(&bak, raw);
+            if let Err(e) = std::fs::write(&bak, raw) {
+                // 없는 백업을 말하지 않는다 (49차 BUG-083).
+                let path = session_file.display();
+                record_corrupt_notice(
+                    session_file,
+                    crate::i18n::tr(
+                        &format!("대화 기록 파일이 손상되어 읽지 못했고, 원본도 따로 보관하지 못했습니다({e}). 저장되기 전에 이 파일을 다른 곳에 복사해 두세요: {path}"),
+                        &format!("The conversation file is damaged and no copy of it could be kept ({e}). Copy this file elsewhere before it is overwritten: {path}"),
+                    ),
+                );
+                return;
+            }
             (bak, true)
         }
     };
-    record_corrupt_notice(session_file, &bak);
+    let kept = bak.display();
+    record_corrupt_notice(
+        session_file,
+        crate::i18n::tr(
+            &format!("대화 기록 파일이 손상되어 읽지 못했습니다. 원본은 {kept} 에 보관했고 새 대화로 시작합니다. 복구하려면 앱을 끈 뒤 그 파일을 고쳐 session.json 으로 되돌리세요."),
+            &format!("The conversation file is damaged and could not be read. The original was kept as {kept} and a new chat starts. To recover it, close the app, repair that file and put it back as session.json."),
+        ),
+    );
     if created_new {
         eprintln!(
             "[session] backed up non-object or unparsable session file to {}",
@@ -1015,36 +1248,164 @@ pub(crate) fn back_up_corrupt_session(session_file: &Path, raw: &str) {
 }
 
 pub(crate) fn read_store(session_file: &Path) -> Value {
-    // 어댑터 경유 (storage::StorageAdapter::read) — 파일이 손상되었을 때만 백업 후 초기화 (`BUG-034`).
-    if let Ok(raw) = read_to_string_retrying(session_file) {
-        if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-            if v.is_object() && v["conversations"].is_array() {
-                return v;
-            }
-        }
-        back_up_corrupt_session(session_file, &raw);
-        return json!({ "conversations": [] });
+    read_store_for_write(session_file).unwrap_or_else(|e| {
+        report_unreadable_once(session_file, &e);
+        json!({ "conversations": [] })
+    })
+}
+
+/// 읽어서 다시 쓰는 곳용 — 파일이 있는데 못 읽으면 `Err`. 빈 저장소로 여기고 쓰면 대화가 통째로 사라진다
+/// (DL-04 · 49차 BUG-083). 손상·빈 파일은 안내를 남기고 빈 저장소를 준다.
+pub(crate) fn read_store_for_write(session_file: &Path) -> std::io::Result<Value> {
+    if !session_file.exists() {
+        return Ok(json!({ "conversations": [] }));
     }
-    // DL-04: 재시도 끝에도 못 읽었다 — 파일이 존재한다면 "파일이 없어서 새로 만든다"가
-    // 아니라 "있는데 못 읽는다"다. 내용을 모르니 그대로 덮어쓰면 안 되지만, 호출자는
-    // `Value`를 받아야 하므로 원본 바이트를 그대로(디코드 없이) 백업해 적어도 복구
-    // 가능하게 남기고, 빈 스토어 대신 호출자가 알아챌 수 있게 경고를 남긴다.
-    if session_file.is_file() {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let bak = session_file.with_extension(format!("unreadable-{ts}.bak"));
-        if std::fs::copy(session_file, &bak).is_ok() {
-            record_corrupt_notice(session_file, &bak);
+    let raw = read_to_string_retrying(session_file).or_else(|e| match e.kind() {
+        // 글자가 아닌 바이트 — 잠긴 것이 아니라 손상이다.
+        std::io::ErrorKind::InvalidData => std::fs::read(session_file).map(|b| String::from_utf8_lossy(&b).into_owned()),
+        std::io::ErrorKind::NotFound => Ok(String::from("{\"conversations\":[]}")),
+        _ => Err(e),
+    })?;
+    if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+        if v.is_object() && v["conversations"].is_array() {
+            return Ok(v);
         }
+    }
+    back_up_corrupt_session(session_file, &raw);
+    Ok(json!({ "conversations": [] }))
+}
+
+/// 못 읽는 대화 파일을 파일마다 한 번 알린다. 다시 읽히면 [`is_readable`] 이 기록을 지운다.
+fn report_unreadable_once(session_file: &Path, e: &std::io::Error) {
+    let first = unreadable_reported().lock().map(|mut set| set.insert(session_file.to_path_buf())).unwrap_or(true);
+    if first {
+        let path = session_file.display();
         eprintln!(
-            "[session] could not read existing session file {} after retries; backed up raw bytes to {} and returned an empty store for this call",
-            session_file.display(),
-            bak.display()
+            "[session] {}",
+            crate::i18n::tr(
+                &format!("대화 기록 파일을 읽지 못했습니다. 다른 프로그램이 잠그고 있는지 확인하세요. 파일은 바꾸지 않았습니다: {path} ({e})"),
+                &format!("Could not read the conversation file. Check whether another program is holding it. The file was not changed: {path} ({e})"),
+            )
         );
     }
-    json!({ "conversations": [] })
+}
+
+fn unreadable_reported() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
+
+/// 다른 프로그램이 대화 파일을 잡고 있을 때 저장을 포기하기 전에 기다리는 시간 (49차 BUG-083).
+pub const LOCKED_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 20 });
+
+/// 지금 읽을 수 있는가(없는 파일은 읽을 수 있는 것으로 본다).
+pub fn is_readable(session_file: &Path) -> bool {
+    match std::fs::File::open(session_file).and_then(|mut f| std::io::Read::read(&mut f, &mut [0u8; 1])) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => false,
+        _ => {
+            if let Ok(mut set) = unreadable_reported().lock() {
+                set.remove(session_file);
+            }
+            true
+        }
+    }
+}
+
+/// 읽기·쓰기가 막힌 까닭.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Blocked {
+    /// 다른 프로그램(백신·편집기·동기화)이 잡고 있다 — 기다리면 풀린다.
+    Held,
+    /// 접근이 거부됐는데 잡은 쪽이 보이지 않는다 — 몇 번만 더 해 본다.
+    Unsure,
+    /// 읽기 전용·권한 없음처럼 기다려도 같은 것.
+    Permanent,
+}
+
+/// 파일을 잡고 있어 난 공유 위반 — Windows 에만 있다.
+fn is_sharing_violation(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+/// 이름을 바꿔 치울 수 있게(삭제 권한으로) 열어 본다. 잡혀 있으면 공유 위반이 난다.
+#[cfg(windows)]
+fn probe_replace(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    std::fs::OpenOptions::new().access_mode(DELETE).share_mode(7).open(path).map(|_| ())
+}
+
+#[cfg(not(windows))]
+fn probe_replace(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+pub fn why_blocked(session_file: &Path, e: &std::io::Error) -> Blocked {
+    if is_sharing_violation(e) {
+        return Blocked::Held;
+    }
+    // unix 는 열린 파일도 바꿔 치우므로 접근 거부는 권한 문제다.
+    if !cfg!(windows) || e.kind() != std::io::ErrorKind::PermissionDenied {
+        return Blocked::Permanent;
+    }
+    if std::fs::metadata(session_file).is_ok_and(|m| m.permissions().readonly()) {
+        return Blocked::Permanent;
+    }
+    match probe_replace(session_file) {
+        // 잡힌 파일로 이름 바꾸기는 공유 위반이 아니라 접근 거부(5)로 온다.
+        Err(p) if is_sharing_violation(&p) => Blocked::Held,
+        Err(p) if p.kind() != std::io::ErrorKind::NotFound => Blocked::Permanent,
+        _ => Blocked::Unsure,
+    }
+}
+
+/// 지금 다른 프로그램이 잡고 있어 읽을 수 없는가 — 이때만 기다린다.
+pub fn is_held_now(session_file: &Path) -> bool {
+    !is_readable(session_file) && std::fs::File::open(session_file).is_err_and(|e| is_sharing_violation(&e))
+}
+
+/// 대화 파일을 바꾸지 못한 까닭이 다른 프로그램이 잡고 있어서면 그렇게 말하는 글 — 읽을 수는 있어도 바꿔 치우지 못하게
+/// 잡은 것도 그렇다.
+pub fn held_reason(session_file: &Path, error: &std::io::Error) -> Option<String> {
+    (is_held_now(session_file) || matches!(why_blocked(session_file, error), Blocked::Held)).then(|| {
+        crate::i18n::tr(
+            "다른 프로그램(백업 · 백신 등)이 대화 기록 파일을 잡고 있습니다. 바뀐 것은 없습니다. 잠시 뒤 다시 하세요.",
+            "Another program (a backup or antivirus, for example) is holding the conversation file. Nothing was changed. Try again in a moment.",
+        )
+    })
+}
+
+/// 다른 창이 갈라져 나가며 현재 대화를 바꾼 것인가 — `chat` 을 들고 있는 쪽의 대화는 그대로다.
+/// 사용자가 대화를 고르면 표시가 지워진다.
+pub fn moved_by_fork(session_file: &Path, chat: &str) -> bool {
+    let store = read_store(session_file);
+    let mark = &store["forkedActive"];
+    mark["from"] == chat && mark["chat"] == store["active"]
+}
+
+/// 이 프로세스가 메모리에 들고 있는 대화 — 세션 파일 → 대화 id. 저장은 현재 대화가 아니라 이 대화로 간다:
+/// 그 사이 다른 실행이 대화를 바꾸거나(`sessions new`) 따로 저장하게 돼도 섞이지 않는다 (49차 BUG-030).
+fn bound_chats() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, String>> {
+    static BOUND: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, String>>> = std::sync::OnceLock::new();
+    BOUND.get_or_init(Default::default)
+}
+
+pub fn bind_chat(session_file: &Path, chat: Option<&str>) {
+    if let Ok(mut map) = bound_chats().lock() {
+        match chat {
+            Some(id) => map.insert(session_file.to_path_buf(), id.to_string()),
+            None => map.remove(session_file),
+        };
+    }
+}
+
+/// 지금의 현재 대화를 들고 있다고 적는다.
+pub fn bind_active_chat(session_file: &Path) {
+    bind_chat(session_file, active_id(session_file).as_deref());
+}
+
+pub fn bound_chat(session_file: &Path) -> Option<String> {
+    bound_chats().lock().ok()?.get(session_file).cloned()
 }
 
 /// AGG-001: 크로스 프로세스 세션 파일 락 (RAII — Drop 시 자동 해제). 세션 파일을 읽고 다시 쓰는 곳은
@@ -1058,10 +1419,10 @@ pub struct SessionFileLock {
     owner: Option<String>,
 }
 
-/// 잠근 프로세스가 끝났다고 확실히 말할 수 있는가. `/proc` 이 없는 unix(macOS)는 알 수 없어 시간 규칙만 쓴다.
+/// 잠근 프로세스가 끝났다고 확실히 말할 수 있는가.
 fn lock_holder_is_dead(content: &str) -> bool {
     let pid = content.split_whitespace().next().and_then(|p| p.parse::<u32>().ok());
-    cfg!(any(windows, target_os = "linux")) && pid.is_some_and(|pid| !crate::p18_compact::is_os_pid_alive(pid))
+    pid.is_some_and(|pid| !crate::p18_compact::is_os_pid_alive(pid))
 }
 
 impl SessionFileLock {
@@ -1097,6 +1458,30 @@ impl SessionFileLock {
         (path, std::time::Instant::now() + std::time::Duration::from_secs(5))
     }
 
+    /// 한 번만 해 본다 — 저장은 잠금 없이 하지 않으므로, 못 잡으면 부른 쪽이 쉬었다 다시 온다.
+    pub fn try_now(session_file: &Path) -> Option<Self> {
+        let (path, _) = Self::prepare(session_file);
+        Self::try_take(&path).map(|owner| Self { path, owner: Some(owner) })
+    }
+
+    /// 다른 저장이 잠금을 쥐고 있는가(잠금 파일이 있다).
+    pub fn is_taken(session_file: &Path) -> bool {
+        session_file.with_extension("json.lock").exists()
+    }
+
+    /// `acquire` 가 끝내 못 잡았으면 `false`.
+    pub fn held(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    fn require(self) -> std::io::Result<Self> {
+        if self.held() {
+            Ok(self)
+        } else {
+            Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "the conversation file is being saved by another run"))
+        }
+    }
+
     /// 비동기 경로용 — 기다리는 동안 tokio 워커를 양보한다(plan/01 §3.3).
     pub async fn acquire(session_file: &Path) -> Self {
         let (path, deadline) = Self::prepare(session_file);
@@ -1107,6 +1492,11 @@ impl SessionFileLock {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    /// 잠금을 실제로 잡았는가 — 5초 안에 못 잡으면 `false`.
+    pub fn is_held(&self) -> bool {
+        self.owner.is_some()
     }
 
     pub fn acquire_blocking(session_file: &Path) -> Self {
@@ -1178,6 +1568,8 @@ pub(crate) fn is_internal_synthetic_prompt(text: &str) -> bool {
         "[Iteration limit reached]",
         "[Completion Verification Failed]",
         "[Context: ",
+        // `/goal` 이 다음 반복에 넣는 안내.
+        "[/goal 반복 ",
         "편집 실패",
     ];
     let text = text.trim_start();
@@ -1400,6 +1792,26 @@ fn without_compaction_preamble(text: &str) -> Option<&str> {
     (!rest.is_empty()).then_some(rest)
 }
 
+/// `/goal` 같은 워크플로는 모델에게 줄 지시문으로 바뀌어 저장된다 — 화면 · 제목 · 내보내기에는 사용자가 친 명령으로 보인다.
+fn workflow_as_typed(text: &str) -> Option<String> {
+    let (name, rest) = text.strip_prefix("[워크플로 /")?.split_once("] 목표: ")?;
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    // 지시문은 글의 끝에 붙는다 — 끝에서부터 찾는다. 사용자가 쓴 글에도 "실행 단계: …" 같은 줄이 있을 수 있다.
+    // (지시문의 마지막 줄, 그 앞에 함께 붙는 줄)
+    const INSTRUCTIONS: [(&str, Option<&str>); 4] = [
+        ("\n위 단계를 순서대로", Some("\n실행 단계: ")),
+        ("\nPLAN 모드이므로 실행하지 말고", Some("\n계획 단계: ")),
+        ("\n불필요한 변경을 피하고", None),
+        ("\n도구를 사용해 작업을 실행하고", None),
+    ];
+    let (last, before) = INSTRUCTIONS.iter().filter_map(|(line, before)| Some((rest.rfind(line)?, *before))).max_by_key(|(at, _)| *at)?;
+    let before = before.or_else(|| matches!(name, "multi-edit" | "ultrawork").then_some("\n서로 다른 파일에서 독립된 부분은"));
+    let end = before.and_then(|line| rest[..last].rfind(line)).unwrap_or(last);
+    Some(format!("/{name} {}", rest[..end].trim()).trim_end().to_string())
+}
+
 /// 화면에 보일 답의 `[중단됨]` 표식을 UI 언어에 맞춘다 (저장 값은 바꾸지 않는다).
 pub(crate) fn localize_interrupt_marker(text: &str, korean: bool) -> String {
     if korean { text.to_string() } else { text.replace("[중단됨]", "[Interrupted]") }
@@ -1444,9 +1856,7 @@ fn display_messages_of(conv: &Value) -> Vec<Value> {
         if role == "user" && is_internal_synthetic_prompt(text) {
             continue;
         }
-        let readable = (role == "assistant")
-            .then(|| readable_command_result(text))
-            .flatten();
+        let readable = if role == "assistant" { readable_command_result(text) } else { workflow_as_typed(text) };
         if continuing && role == "assistant" {
             if let Some(prev) = shown.last_mut().filter(|p| p["role"] == "assistant") {
                 crate::agent::append_dedup_overlap(&mut last_raw, raw);
@@ -1597,8 +2007,11 @@ pub fn active_display_messages(session_file: &Path) -> Vec<Value> {
 /// 새 대화를 연다 — 지금 대화는 목록에 남는다(보관). 지금 대화가 비어 있으면 그것을 그대로 쓴다
 /// (빈 대화가 목록에 쌓이지 않게).
 pub fn start_new_conversation(session_file: &Path) -> std::io::Result<String> {
+    settle_unsaved_turns(session_file);
     let _lock = SessionFileLock::acquire_blocking(session_file);
-    let mut store = read_store(session_file);
+    let mut store = read_store_for_write(session_file)?;
+    // 사용자가 대화를 골랐다 — 따로 저장하며 남긴 표시는 끝났다.
+    store.as_object_mut().map(|o| o.remove("forkedActive"));
     if let Some(i) = active_index(&store) {
         let conv = &store["conversations"][i];
         if display_messages_of(conv).is_empty() {
@@ -1622,8 +2035,9 @@ pub fn start_new_conversation(session_file: &Path) -> std::io::Result<String> {
 
 /// 고른 대화를 활성으로 올린다. 그런 id 가 없으면 `false` (파일은 그대로).
 pub fn activate_conversation(session_file: &Path, id: &str) -> std::io::Result<bool> {
+    settle_unsaved_turns(session_file);
     let _lock = SessionFileLock::acquire_blocking(session_file);
-    let mut store = read_store(session_file);
+    let mut store = read_store_for_write(session_file)?;
     let found = store["conversations"]
         .as_array()
         .map(|a| a.iter().any(|c| c["id"] == id))
@@ -1631,6 +2045,7 @@ pub fn activate_conversation(session_file: &Path, id: &str) -> std::io::Result<b
     if !found {
         return Ok(false);
     }
+    store.as_object_mut().map(|o| o.remove("forkedActive"));
     store["active"] = json!(id);
     write_store(session_file, &store)?;
     Ok(true)
@@ -1654,8 +2069,26 @@ pub fn active_conversation_title(session_file: &Path) -> Option<String> {
     if t.is_empty() { None } else { Some(t) }
 }
 
+/// 동시에 실행해 따로 저장하는 대화의 제목 — 저장된 다른 대화와 겹치지 않게 번호를 붙인다.
+pub(crate) fn fork_title(original: &Value, stored: &[Value]) -> String {
+    let label = crate::i18n::tr("동시에 실행한 대화", "run at the same time");
+    let title = conversation_title(original);
+    // 갈라진 대화가 또 갈라져도 표시는 하나다.
+    let base: String = title.split(&format!("({label}")).next().unwrap_or("").trim_end().chars().take(90).collect();
+    let taken: Vec<String> = stored.iter().map(conversation_title).collect();
+    let mut number = 1;
+    loop {
+        let mark = if number == 1 { format!("({label})") } else { format!("({label} {number})") };
+        let title = format!("{base} {mark}").trim().to_string();
+        if !taken.contains(&title) {
+            return title;
+        }
+        number += 1;
+    }
+}
+
 /// 대화 제목 계산 — 사용자 지정 `title` 필드가 있으면 최우선, 없으면 첫 사용자 글 앞 60자.
-fn conversation_title(c: &Value) -> String {
+pub(crate) fn conversation_title(c: &Value) -> String {
     if let Some(custom) = c.get("title").and_then(|v| v.as_str()).map(|s| s.trim()) {
         if !custom.is_empty() {
             return custom.chars().take(120).collect();
@@ -1673,7 +2106,7 @@ fn conversation_title(c: &Value) -> String {
 /// 대화 이름 바꾸기 (`ui-session rename <id> b64:<title>` — 원본 `store.renameById`).
 pub fn rename_conversation(session_file: &Path, id: &str, new_title: &str) -> std::io::Result<bool> {
     let _lock = SessionFileLock::acquire_blocking(session_file);
-    let mut store = read_store(session_file);
+    let mut store = read_store_for_write(session_file)?;
     let Some(convs) = store["conversations"].as_array_mut() else {
         return Ok(false);
     };
@@ -1695,8 +2128,9 @@ pub fn rename_conversation(session_file: &Path, id: &str, new_title: &str) -> st
 
 /// 대화 삭제 (`ui-session delete <id>`). 삭제된 대화가 활성이었으면 다음 최신 대화로 자동 전환한다.
 pub fn delete_conversation(session_file: &Path, id: &str) -> std::io::Result<bool> {
+    settle_unsaved_turns(session_file);
     let _lock = SessionFileLock::acquire_blocking(session_file);
-    let mut store = read_store(session_file);
+    let mut store = read_store_for_write(session_file)?;
     let was_active = store["active"].as_str() == Some(id);
     let Some(convs) = store["conversations"].as_array_mut() else {
         return Ok(false);
@@ -1726,7 +2160,9 @@ pub fn delete_conversation(session_file: &Path, id: &str) -> std::io::Result<boo
             }
         }
     }
+    note_deleted(&mut store, id);
     write_store(session_file, &store)?;
+    forget_kept_turns_of(session_file, id);
     let _ = mirror_to_original(session_file);
     Ok(true)
 }
@@ -1734,7 +2170,7 @@ pub fn delete_conversation(session_file: &Path, id: &str) -> std::io::Result<boo
 /// 대화 상단 고정 토글 (`ui-session pin <id>`). 변경된 `pinned` 상태를 반환.
 pub fn toggle_pin_conversation(session_file: &Path, id: &str) -> std::io::Result<Option<bool>> {
     let _lock = SessionFileLock::acquire_blocking(session_file);
-    let mut store = read_store(session_file);
+    let mut store = read_store_for_write(session_file)?;
     let Some(convs) = store["conversations"].as_array_mut() else {
         return Ok(None);
     };
@@ -1901,7 +2337,8 @@ pub fn export_markdown(record: &Value) -> String {
                 continue;
             }
         }
-        body.push(format!("## {role}\n\n{shown}"));
+        let typed = (role == "user").then(|| workflow_as_typed(shown)).flatten();
+        body.push(format!("## {role}\n\n{}", typed.as_deref().unwrap_or(shown)));
     }
     let field = |k: &str| record.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     // BUG-015: updatedAt 이 숫자 문자열(epoch 초)로 저장된 경우도 ISO-8601 로 변환한다.
@@ -1979,7 +2416,200 @@ pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 
 #[cfg(test)]
 mod tests {
+    fn lane_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("connect-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 49차 BUG-042: 0바이트 대화 파일은 "아직 없음" 이 아니라 손상이다 — 한 번 알리고 빈 백업은 만들지 않는다.
+    #[test]
+    fn an_empty_chat_file_is_reported_once_without_a_backup() {
+        let dir = lane_dir("empty-chat");
+        let file = dir.join("session.json");
+        std::fs::write(&file, "  \n").unwrap();
+        assert_eq!(read_store(&file)["conversations"], json!([]));
+        let notice = take_corrupt_notice(&file).expect("told once");
+        assert!(notice.contains("session.json"), "{notice}");
+        assert_eq!(read_store(&file)["conversations"], json!([]));
+        assert!(take_corrupt_notice(&file).is_none(), "not told twice");
+        assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".bak")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-083: 잠긴 대화 파일을 빈 대화로 여기고 쓰지 않는다.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_chat_file_is_not_rewritten_as_empty() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = lane_dir("locked-chat");
+        let file = dir.join("session.json");
+        append_aborted_turn(&file, "keep me", "").unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        assert!(!is_readable(&file));
+        assert!(read_store_for_write(&file).is_err());
+        assert!(start_new_conversation(&file).is_err());
+        assert!(append_aborted_turn(&file, "another", "").is_err());
+        assert!(rename_conversation(&file, "x", "new name").is_err(), "not \"no such chat\"");
+        assert!(activate_conversation(&file, "x").is_err() && delete_conversation(&file, "x").is_err());
+        let error = toggle_pin_conversation(&file, "x").unwrap_err();
+        assert!(held_reason(&file, &error).is_some());
+        assert!(take_corrupt_notice(&file).is_none(), "no backup is claimed");
+        drop(held);
+        assert!(held_reason(&file, &std::io::Error::other("disk full")).is_none());
+        // 읽는 것은 허락하고 바꿔 치우는 것만 막는 프로그램.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        assert!(is_readable(&file));
+        let error = start_new_conversation(&file).unwrap_err();
+        assert!(held_reason(&file, &error).is_some(), "{error}");
+        drop(held);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-083: 파일이 잡힌 동안 받아 둔 답은 어느 대화의 것인지 적혀 있지 않다 — 대화를 바꾸기 전에 그 대화에 넣는다.
+    #[test]
+    fn an_answer_kept_without_a_chat_goes_to_the_chat_open_before_a_switch() {
+        let dir = lane_dir("kept-then-switched");
+        let file = dir.join("session.json");
+        let said = |id: &str| -> Vec<String> {
+            let store = read_store(&file);
+            let chat = store["conversations"].as_array().unwrap().iter().find(|c| c["id"] == id).cloned().unwrap_or_default();
+            chat["messages"].as_array().into_iter().flatten().filter_map(|m| m["content"].as_str().map(String::from)).collect()
+        };
+        let keep = |question: &str, pid: u32| {
+            let turn = [json!({ "role": "user", "content": question }), json!({ "role": "assistant", "content": "late answer" })];
+            let doc = json!({ "conversation": null, "prompts": [question], "messages": turn, "finished": true, "turn": question });
+            write_inflight(&inflight_path(&file, pid).unwrap(), &doc).unwrap();
+        };
+        let store = json!({ "active": "a", "conversations": [
+            { "id": "a", "messages": [{ "role": "user", "content": "first" }, { "role": "assistant", "content": "ok" }] },
+            { "id": "b", "messages": [{ "role": "user", "content": "other" }, { "role": "assistant", "content": "ok" }] },
+        ] });
+        std::fs::write(&file, store.to_string()).unwrap();
+
+        keep("before new", 4_000_000);
+        let new = start_new_conversation(&file).unwrap();
+        assert_eq!(said("a"), ["first", "ok", "before new", "late answer"]);
+        assert!(said(&new).is_empty());
+
+        assert!(activate_conversation(&file, "b").unwrap());
+        // 이 프로세스가 들고 있던 것도 같다.
+        keep("before choosing", std::process::id());
+        assert!(activate_conversation(&file, "a").unwrap());
+        assert_eq!(said("b"), ["other", "ok", "before choosing", "late answer"]);
+        assert_eq!(said("a").len(), 4);
+
+        keep("before deleting", 4_000_000);
+        assert!(delete_conversation(&file, "a").unwrap());
+        assert_eq!(said("b").len(), 4, "it belonged to the deleted chat");
+
+        // 아직 실행 중인 프로세스의 흔적에는 자리만 적어 준다.
+        let open = active_id(&file).unwrap();
+        let live = inflight_path(&file, std::process::id()).unwrap();
+        write_inflight(&live, &json!({ "conversation": null, "prompts": ["running"] })).unwrap();
+        start_new_conversation(&file).unwrap();
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&live).unwrap()).unwrap();
+        assert_eq!(doc["conversation"], open);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 켜져 있는 엔진이 들고 있던 문답은 그 대화를 지우면 함께 사라진다 — 다음에 열린 대화에 들어가 모델에게도 갔다.
+    #[test]
+    fn an_answer_kept_for_a_deleted_chat_goes_into_no_other_chat() {
+        let dir = lane_dir("kept-then-deleted");
+        let file = dir.join("session.json");
+        let chat = |id: &str| json!({ "id": id, "messages": [{ "role": "user", "content": id }, { "role": "assistant", "content": "ok" }] });
+        std::fs::write(&file, json!({ "active": "a", "conversations": [chat("a"), chat("b")] }).to_string()).unwrap();
+        let turn = [json!({ "role": "user", "content": "secret" }), json!({ "role": "assistant", "content": "late" })];
+        let finished = json!({ "conversation": "a", "prompts": ["secret"], "messages": turn, "finished": true, "turn": "t" });
+        // 다른 프로그램이 돌리는 엔진 대신, 늘 켜져 있는 프로세스의 번호를 쓴다.
+        let live = inflight_path(&file, if cfg!(windows) { 4 } else { 1 }).unwrap();
+        write_inflight(&live, &finished).unwrap();
+        assert!(has_kept_turn(&file));
+        assert!(delete_conversation(&file, "a").unwrap());
+        assert!(!live.exists() && !has_kept_turn(&file));
+        // 죽은 실행이 그 대화에서 하던 것도 넣지 않는다.
+        write_inflight(&inflight_path(&file, 4_000_000).unwrap(), &json!({ "conversation": "a", "prompts": ["secret"] })).unwrap();
+        recover_interrupted_turns_with(&file, |_| false);
+        assert!(was_deleted(&file, "a") && !was_deleted(&file, "b"));
+        assert_eq!(read_store(&file)["conversations"], json!([chat("b")]));
+        // 지운 **뒤에** 받은 답은 잃지 않는다 — 엔진이 잠긴 파일을 다시 읽지 못해 아직 지운 대화를 들고 있을 때다.
+        write_inflight(&inflight_path(&file, std::process::id()).unwrap(), &finished).unwrap();
+        assert!(flush_unsaved_turn(&file) && !has_kept_turn(&file));
+        assert_eq!(read_store(&file)["conversations"][0]["messages"][3]["content"], "late");
+        // 같은 id 로 다시 생긴 대화는 지운 대화가 아니다.
+        let mut store = read_store(&file);
+        store["conversations"].as_array_mut().unwrap().push(chat("a"));
+        write_store(&file, &store).unwrap();
+        assert!(!was_deleted(&file, "a"));
+        assert!(delete_conversation(&file, "a").unwrap() && was_deleted(&file, "a"));
+        for n in 0..30 {
+            note_deleted_for_test(&file, &format!("x{n}"));
+        }
+        assert_eq!(read_store(&file)["deletedChats"].as_array().unwrap().len(), DELETED_CHATS_KEPT);
+        assert!(was_deleted(&file, "x29") && !was_deleted(&file, "a"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn note_deleted_for_test(file: &Path, chat: &str) {
+        let mut store = read_store(file);
+        note_deleted(&mut store, chat);
+        write_store(file, &store).unwrap();
+    }
+
+    /// 49차 BUG-083: 저장만 못 한 답은 다음에 `[중단됨]` 표시 없이 넣는다 — 같은 프로세스에서도, 다시 켠 뒤에도.
+    #[test]
+    fn an_answer_that_could_not_be_saved_is_added_later_as_it_was() {
+        let dir = lane_dir("unsaved-turn");
+        let file = dir.join("session.json");
+        let turn = |q: &str| [json!({ "role": "user", "content": q }), json!({ "role": "assistant", "content": "full answer" })];
+        mark_turn_in_flight(&file, "same process");
+        assert!(!has_kept_turn(&file), "아직 답을 받는 중이다");
+        keep_unsaved_turn(&file, &turn("same process")).unwrap();
+        assert!(has_kept_turn(&file));
+        assert!(flush_unsaved_turn(&file));
+        assert!(!has_kept_turn(&file));
+        keep_unsaved_turn(&file, &turn("after restart")).unwrap();
+        let own = inflight_path(&file, std::process::id()).unwrap();
+        std::fs::rename(&own, inflight_path(&file, 999_999).unwrap()).unwrap();
+        assert_eq!(recover_interrupted_turns_with(&file, |_| false), 1);
+        let store = read_store(&file);
+        let said: Vec<&str> = store["conversations"][0]["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_str()).collect();
+        assert_eq!(said, ["same process", "full answer", "after restart", "full answer"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
+
+    /// 따로 적어 두지 못했으면 그렇게 알 수 있어야 한다 — "다음에 넣는다"고 말할 수 없다.
+    #[test]
+    fn keeping_a_turn_reports_a_folder_that_cannot_be_written() {
+        let dir = lane_dir("keep-fails");
+        std::fs::write(dir.join("not-a-folder"), b"x").unwrap();
+        let file = dir.join("not-a-folder").join("session.json");
+        assert!(keep_unsaved_turn(&file, &[json!({ "role": "user", "content": "q" })]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-030: 따로 저장 중인 실행이 죽으면 그 지시는 현재 대화가 아니라 따로 만든 대화에 남는다.
+    #[test]
+    fn a_crash_after_a_fork_is_recovered_into_the_forked_chat() {
+        let dir = lane_dir("fork-trace");
+        let file = dir.join("session.json");
+        let store = json!({ "active": "a", "conversations": [{ "id": "a", "messages": [] }, { "id": "b", "messages": [] }] });
+        std::fs::write(&file, store.to_string()).unwrap();
+        bind_chat(&file, Some("b"));
+        mark_turn_in_flight(&file, "from the second run");
+        let own = inflight_path(&file, std::process::id()).unwrap();
+        std::fs::rename(&own, inflight_path(&file, 999_999).unwrap()).unwrap();
+        assert_eq!(recover_interrupted_turns_with(&file, |_| false), 1);
+        let store = read_store(&file);
+        assert_eq!(store["conversations"][0]["messages"], json!([]));
+        assert_eq!(store["conversations"][1]["messages"][0]["content"], json!("from the second run"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// B-09: 데이터 폴더가 파일이면 실행 전에 사유와 함께 실패하고, 쓸 수 있으면 흔적을 남기지 않는다.
     #[test]
@@ -2384,6 +3014,8 @@ mod tests {
         assert!(root.join("logs").is_dir());
         assert!(root.join("workspaces").is_dir());
         assert!(shared_env_path().is_file());
+        let template = std::fs::read_to_string(shared_env_path()).unwrap();
+        assert!(!template.contains("CONNECT_MODE=auto"), "본보기는 모든 권한을 묻지 않는 모드를 권하지 않는다");
         assert_eq!(shared_config_path(), root.join("config.json"));
         assert_eq!(shared_secrets_path(), root.join("secrets.json"));
         assert_eq!(shared_logs_dir(), root.join("logs"));
@@ -2654,6 +3286,21 @@ mod tests {
     }
 
     #[test]
+    fn a_button_undo_is_written_like_the_typed_command_only_into_a_conversation() {
+        let dir = std::env::temp_dir().join(format!("connect-cmd-turn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        assert!(append_command_turn(&file, "/undo", "done").unwrap());
+        assert!(!file.exists(), "an empty chat gets no note");
+        append_aborted_turn(&file, "make a.txt", "made").unwrap();
+        assert!(append_command_turn(&file, "/undo", "/undo result: restored a.txt").unwrap());
+        let messages = active_display_messages(&file);
+        let tail: Vec<&str> = messages[messages.len() - 2..].iter().filter_map(|m| m["content"].as_str()).collect();
+        assert_eq!(tail, ["/undo", "/undo result: restored a.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn append_aborted_turn_appends_user_and_aborted_marker() {
         let dir = std::env::temp_dir().join(format!("connect-abort-turn-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2898,12 +3545,43 @@ mod qa35_archive_tests {
         let store = json!({ "conversations": [{ "id": "c", "messages": [{ "role": "user", "content": "summary --- the prompt" }], "archivedCovers": 1,
             "archived": [{ "role": "user", "content": "the prompt" }] }] });
         std::fs::write(&file, store.to_string()).unwrap();
-        append_interrupted_messages(&file, None, &[json!({ "role": "user", "content": "the prompt" })], "partial", None).unwrap();
+        append_interrupted_messages(&file, None, &[json!({ "role": "user", "content": "the prompt" })], "partial", None, false, None).unwrap();
         let conv = &read_store(&file)["conversations"][0];
         let shown: Vec<String> = display_messages_of(conv).iter().map(|m| m["content"].as_str().unwrap().to_string()).collect();
         assert_eq!(shown.iter().filter(|t| t.as_str() == "the prompt").count(), 1, "{shown:?}");
         assert!(shown.last().map(|c| c.contains("[중단됨]") || c.contains("[Interrupted]")).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_workflow_prompt_is_shown_as_the_command_the_user_typed() {
+        let conv = json!({ "id": "c1", "messages": [
+            { "role": "user", "content": "[워크플로 /goal] 목표: 로그인 고치기\n둘째 줄\n도구를 사용해 작업을 실행하고 테스트/검증으로 목표 완결을 확인하세요. 목표가 완전히 끝나면 마지막에 GOAL_COMPLETE 를 포함하세요." },
+            { "role": "assistant", "content": "일부 완료" },
+            { "role": "user", "content": "[/goal 반복 2/5] 목표가 아직 완료 표식(GOAL_COMPLETE)에 도달하지 않았습니다. 계속하세요." },
+            { "role": "assistant", "content": "GOAL_COMPLETE" },
+            { "role": "user", "content": "[워크플로 /plan-execute] 목표: a\n실행 단계: 1 → 2\n위 단계를 순서대로 수행하세요." },
+            { "role": "user", "content": "[워크플로 이야기] 는 내가 쓴 글" },
+            { "role": "user", "content": "[워크플로 /goal] 목표: 문서 고치기\n실행 단계: 1 → 2 줄을 지워\n도구를 사용해 작업을 실행하고 라는 줄도\n둘 다\n도구를 사용해 작업을 실행하고 테스트/검증으로 목표 완결을 확인하세요." },
+            { "role": "user", "content": "[워크플로 /plan-execute] 목표: b\n실행 단계: 는 내 글\n실행 단계: 분석 → 구현\n위 단계를 순서대로 실제 도구로 수행·검증하고 최종 결과만 보고하세요." },
+            { "role": "user", "content": "[워크플로 /plan-execute] 목표: c\n계획 단계: 분석\nPLAN 모드이므로 실행하지 말고, 필요한 파일을 읽으세요." },
+            { "role": "user", "content": "[워크플로 /multi-edit] 목표: d\n서로 다른 파일에서 독립된 부분은 부분마다 맡기세요.\n도구를 사용해 작업을 실행하고 확인하세요." },
+        ] });
+        let shown: Vec<String> =
+            display_messages_of(&conv).iter().filter(|m| m["role"] == "user").map(|m| m["content"].as_str().unwrap().to_string()).collect();
+        assert_eq!(shown, [
+            "/goal 로그인 고치기\n둘째 줄",
+            "/plan-execute a",
+            "[워크플로 이야기] 는 내가 쓴 글",
+            "/goal 문서 고치기\n실행 단계: 1 → 2 줄을 지워\n도구를 사용해 작업을 실행하고 라는 줄도\n둘 다",
+            "/plan-execute b\n실행 단계: 는 내 글",
+            "/plan-execute c",
+            "/multi-edit d",
+        ]);
+        assert_eq!(conversation_title(&conv), "/goal 로그인 고치기 둘째 줄");
+        let exported = export_markdown(&conv);
+        assert!(exported.contains("## user\n\n/goal 로그인 고치기\n둘째 줄\n\n"), "{exported}");
+        assert!(!exported.contains("목표 완결을") && !exported.contains("반복 2/5"), "{exported}");
     }
 
     #[test]

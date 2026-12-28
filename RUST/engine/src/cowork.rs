@@ -39,50 +39,6 @@ impl CoworkResult {
 
 // ---------------------------------------------------------------- zip 헬퍼
 
-fn read_zip(path: &Path) -> Result<HashMap<String, String>, String> {
-    // 압축 폭탄만 막는 상한 — 6만 행 시트 하나가 풀면 30MB 쯤이다.
-    const MAX_ZIP_ENTRIES: usize = 20_000;
-    const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
-    const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    if archive.len() > MAX_ZIP_ENTRIES {
-        return Err(format!("archive exceeds max entry count ({MAX_ZIP_ENTRIES})"));
-    }
-    let mut out = HashMap::new();
-    let mut total_bytes = 0u64;
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().to_string();
-        if name.ends_with('/') {
-            continue;
-        }
-        let lower = name.to_ascii_lowercase();
-        if !(lower.ends_with(".xml") || lower.ends_with(".rels")) {
-            continue;
-        }
-        if entry.size() > MAX_ENTRY_BYTES {
-            return Err(format!("archive entry {name} exceeds size limit"));
-        }
-        use std::io::Read;
-        let mut raw = Vec::new();
-        entry
-            .take(MAX_ENTRY_BYTES + 1)
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("unreadable entry {name}: {e}"))?;
-        if raw.len() as u64 > MAX_ENTRY_BYTES {
-            return Err(format!("archive entry {name} exceeds decompressed size limit"));
-        }
-        total_bytes = total_bytes.saturating_add(raw.len() as u64);
-        if total_bytes > MAX_TOTAL_BYTES {
-            return Err("archive exceeds total decompressed size limit".to_string());
-        }
-        let buf = String::from_utf8(raw).map_err(|e| format!("unreadable entry {name}: {e}"))?;
-        out.insert(name, buf);
-    }
-    Ok(out)
-}
-
 fn write_zip(path: &Path, entries: &HashMap<String, String>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -114,11 +70,6 @@ fn refuse_existing(path: &Path) -> Option<CoworkResult> {
         .then(|| CoworkResult::err(format!("file already exists: {} — choose a new name (existing files are never overwritten)", path.display())))
 }
 
-/// XML 엔티티 언이스케이프 — `xml_escape` 의 역.
-fn xml_unescape(s: &str) -> String {
-    crate::xlsx::decode_text(s)
-}
-
 // ---------------------------------------------------------------- docx
 
 /// .docx 생성 — 원본 `cowork/document` 의 docx 생성.
@@ -137,13 +88,10 @@ pub fn docx_create(path: &Path, paragraphs: &[Value]) -> CoworkResult {
     if paras.is_empty() {
         return CoworkResult::err("docx_create requires at least one paragraph");
     }
-    let body: Vec<String> = paras
-        .iter()
-        .map(|p| format!(
-            "<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-            xml_escape(p)
-        ))
-        .collect();
+    if let Err(e) = crate::office::require_extension(path, "docx_create", "docx") {
+        return CoworkResult::err(e);
+    }
+    let body: Vec<String> = paras.iter().map(|p| word_paragraph(p)).collect();
     let document = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
          <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
@@ -170,57 +118,35 @@ pub fn docx_create(path: &Path, paragraphs: &[Value]) -> CoworkResult {
     }
 }
 
-/// .docx 텍스트 읽기 — `word/document.xml` 의 `<w:t>` 추출.
+/// 문단 하나. `w:t` 안의 줄바꿈·탭은 Word 가 빈칸으로 보이므로 요소로 바꿔 쓴다.
+fn word_paragraph(text: &str) -> String {
+    let lines: Vec<String> = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .map(|line| {
+            line.split('\t')
+                .map(|part| format!("<w:t xml:space=\"preserve\">{}</w:t>", xml_escape(part)))
+                .collect::<Vec<_>>()
+                .join("<w:tab/>")
+        })
+        .collect();
+    format!("<w:p><w:r>{}</w:r></w:p>", lines.join("<w:br/>"))
+}
+
+/// .docx 텍스트 읽기 — 문단·표·머리글·각주의 해석은 `ooxml_text`.
 pub fn docx_read(path: &Path) -> CoworkResult {
-    let entries = match read_zip(path) {
+    let entries = match crate::office::read_zip(path) {
         Ok(e) => e,
         Err(e) => return CoworkResult::err(e),
     };
-    let doc = match entries.get("word/document.xml") {
-        Some(d) => d,
-        None => return CoworkResult::err("not a docx: word/document.xml missing"),
-    };
-    let text: Vec<String> = extract_w_t_runs(doc)
-        .into_iter()
-        .map(|s| xml_unescape(&s))
-        .collect();
-    CoworkResult::ok(json!({ "path": path.to_string_lossy(), "paragraphs": text }))
-}
-
-/// `<w:t ...>...</w:t>` 런을 문서 순서대로 뽑는다 — 전체점검 QA(2026-12-04): 예전엔
-/// `xml:space="preserve"` 속성이 **반드시** 있는 여는 태그만 찾아, 그 속성을 꼭 필요할 때만
-/// 붙이는(이 포팅의 `docx_create`는 항상 붙이지만, 그래서 자체 왕복 시험은 늘 통과했다)
-/// python-docx 기본 출력 같은 평범한 `<w:t>해당 없음`을 전부 건너뛰어 본문이 통째로
-/// 빈 걸로 나왔다. 속성 유무·self-closing(빈 런, `<w:t/>`)과 무관하게 잡되, `<w:tbl>`·
-/// `<w:tc>`·`<w:tr>` 같은 다른 "w:t" 로 시작하는 태그는 건드리지 않는다.
-fn extract_w_t_runs(doc: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = doc;
-    loop {
-        let Some(s) = rest.find("<w:t") else { break };
-        let after_prefix = &rest[s + 4..];
-        match after_prefix.chars().next() {
-            Some('>') | Some('/') | Some(' ') | Some('\t') | Some('\n') | Some('\r') => {}
-            _ => {
-                // `<w:tbl>`/`<w:tc>`/`<w:tr>` 등 — 이 시작 지점만 건너뛰고 계속 찾는다.
-                rest = after_prefix;
-                continue;
-            }
+    match crate::ooxml_text::read_word(&entries) {
+        Ok(mut value) => {
+            value["path"] = json!(path.to_string_lossy());
+            CoworkResult::ok(value)
         }
-        let tag_region = &rest[s..];
-        let Some(gt) = tag_region.find('>') else { break };
-        let self_closing = tag_region[..gt].trim_end().ends_with('/');
-        let after_open = &tag_region[gt + 1..];
-        if self_closing {
-            out.push(String::new());
-            rest = after_open;
-            continue;
-        }
-        let Some(close) = after_open.find("</w:t>") else { break };
-        out.push(after_open[..close].to_string());
-        rest = &after_open[close + "</w:t>".len()..];
+        Err(e) => CoworkResult::err(e),
     }
-    out
 }
 
 // ---------------------------------------------------------------- pdf
@@ -232,7 +158,7 @@ const PDF_LINES_PER_PAGE: usize = 46;
 
 /// Helvetica 의 ASCII 32~126 글자 폭 (Adobe AFM, 1000 단위).
 #[rustfmt::skip]
-const HELVETICA_WIDTHS: [u16; 95] = [
+pub(crate) const HELVETICA_WIDTHS: [u16; 95] = [
     278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
     556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
     1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
@@ -574,10 +500,13 @@ fn pdf_create_with_fonts(path: &Path, lines: &[Value], candidates: Vec<std::path
     if raw_lines.is_empty() {
         return CoworkResult::err("pdf_create requires at least one line");
     }
+    if let Err(e) = crate::office::require_extension(path, "pdf_create", "pdf") {
+        return CoworkResult::err(e);
+    }
     // 줄 안의 줄바꿈은 나누고, 탭은 공백으로, 그 밖의 제어 문자는 뺀다.
     let source: Vec<String> = raw_lines
         .iter()
-        .flat_map(|l| l.split('\n'))
+        .flat_map(|l| l.replace("\r\n", "\n").replace('\r', "\n").split('\n').map(str::to_string).collect::<Vec<_>>())
         .map(|l| l.replace('\t', "    ").chars().filter(|c| !c.is_control()).collect())
         .collect();
     let layout = if source.iter().all(|l| l.is_ascii()) {
@@ -615,188 +544,8 @@ fn pdf_create_with_fonts(path: &Path, lines: &[Value], candidates: Vec<std::path
     CoworkResult::ok(result)
 }
 
-/// PDF 객체 하나 — 사전 글과 (압축을 푼) 스트림.
-struct PdfObject {
-    id: u32,
-    dict: String,
-    stream: Option<Vec<u8>>,
-}
-
-fn pdf_objects(raw: &[u8]) -> Vec<PdfObject> {
-    let find = |from: usize, needle: &[u8]| {
-        raw.get(from..)?.windows(needle.len()).position(|w| w == needle).map(|p| from + p)
-    };
-    let header = regex::bytes::Regex::new(r"(?-u)(\d+)\s+\d+\s+obj\b").expect("고정 정규식");
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    while let Some(found) = header.captures_at(raw, at) {
-        let whole = found.get(0).expect("전체 일치");
-        let id = std::str::from_utf8(&found[1]).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let body = whole.end();
-        let end = find(body, b"endobj").unwrap_or(raw.len());
-        match find(body, b"stream").filter(|s| *s < end) {
-            None => {
-                out.push(PdfObject { id, dict: String::from_utf8_lossy(&raw[body..end]).into_owned(), stream: None });
-                at = end;
-            }
-            Some(start) => {
-                let dict = String::from_utf8_lossy(&raw[body..start]).into_owned();
-                let mut data_at = start + b"stream".len();
-                while matches!(raw.get(data_at), Some(b'\r' | b'\n')) {
-                    data_at += 1;
-                }
-                // 길이가 직접 적혀 있으면 그것을, 아니면 끝 표시를 찾는다.
-                let declared = regex::Regex::new(r"/Length\s+(\d+)\s*(?:/|>>)")
-                    .ok()
-                    .and_then(|re| re.captures(&dict).and_then(|c| c[1].parse::<usize>().ok()))
-                    // Y-02: 선언 길이가 `usize::MAX` 근처여도 덧셈이 넘치지 않게 한다(넘치면 release 에서 되감겨 슬라이스가 깨진다).
-                    .and_then(|n| data_at.checked_add(n))
-                    .filter(|end| *end <= raw.len());
-                let data_end = declared
-                    .or_else(|| find(data_at, b"endstream"))
-                    .unwrap_or(raw.len());
-                let data = &raw[data_at..data_end];
-                // 전체점검 QA(2026-12-04): `/Filter`가 배열로 체이닝되면(`[/ASCII85Decode
-                // /FlateDecode]`, reportlab 기본 출력에서 흔함) 예전엔 `/FlateDecode`가
-                // dict 문자열에 있다는 것만 보고 **원본(아직 ASCII85 인) 바이트**를 바로
-                // zlib 해제해 항상 실패했다(`.ok()`가 그 실패를 조용히 삼켜 스트림이
-                // `None`이 되고, 본문 추출이 그 객체를 그냥 건너뛰어 전체 텍스트가 비었는데도
-                // `ok:true`로 돌아갔다). 배열 안의 순서대로 ASCII85 → Flate 를 차례로 푼다.
-                let ascii85_decoded = if dict.contains("/ASCII85Decode") || dict.contains("/A85") {
-                    decode_ascii85(data)
-                } else {
-                    Some(data.to_vec())
-                };
-                let stream = ascii85_decoded.and_then(|bytes| {
-                    if dict.contains("/FlateDecode") {
-                        use std::io::Read;
-                        let mut plain = Vec::new();
-                        flate2::read::ZlibDecoder::new(bytes.as_slice())
-                            .take(64 * 1024 * 1024)
-                            .read_to_end(&mut plain)
-                            .ok()
-                            .map(|_| plain)
-                    } else {
-                        Some(bytes)
-                    }
-                });
-                out.push(PdfObject { id, dict, stream });
-                at = find(data_end, b"endobj").unwrap_or(raw.len());
-            }
-        }
-    }
-    out
-}
-
-/// Adobe ASCII85(Base85) 디코더 — PDF `/ASCII85Decode` 필터. `z`는 4바이트 0 묶음 하나,
-/// `~`(보통 `~>`)는 끝 표시, 앞의 `<~` 시작 표시는(있으면) 건너뛴다. 마지막 불완전한 묶음은
-/// `u`(최댓값)로 채워 디코딩한 뒤 원래 글자 수만큼만 쓴다(표준 규약).
-fn decode_ascii85(data: &[u8]) -> Option<Vec<u8>> {
-    let data = data.strip_prefix(b"<~").unwrap_or(data);
-    let mut out = Vec::new();
-    let mut group = [0u8; 5];
-    let mut group_len = 0usize;
-    for &b in data {
-        if b == b'~' {
-            break;
-        }
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if b == b'z' && group_len == 0 {
-            out.extend_from_slice(&[0, 0, 0, 0]);
-            continue;
-        }
-        if !(b'!'..=b'u').contains(&b) {
-            return None;
-        }
-        group[group_len] = b - b'!';
-        group_len += 1;
-        if group_len == 5 {
-            let value = group.iter().fold(0u32, |acc, &g| acc.wrapping_mul(85).wrapping_add(g as u32));
-            out.extend_from_slice(&value.to_be_bytes());
-            group_len = 0;
-        }
-    }
-    if group_len > 0 {
-        let n = group_len;
-        for g in group.iter_mut().skip(n) {
-            *g = 84; // 'u' - '!' — 남은 자리를 최댓값으로 채운다(표준 규약).
-        }
-        let value = group.iter().fold(0u32, |acc, &g| acc.wrapping_mul(85).wrapping_add(g as u32));
-        out.extend_from_slice(&value.to_be_bytes()[..n - 1]);
-    }
-    Some(out)
-}
-
-fn hex_units(hex: &str) -> Vec<u16> {
-    let clean: Vec<u8> = hex.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
-    clean
-        .chunks(4)
-        .filter_map(|c| u16::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
-        .collect()
-}
-
-/// ToUnicode CMap 의 `bfchar` · `bfrange` → 코드 → 글.
-fn parse_to_unicode(cmap: &str) -> std::collections::HashMap<u16, String> {
-    let mut map = std::collections::HashMap::new();
-    let token = regex::Regex::new(r"<([0-9A-Fa-f\s]*)>").expect("고정 정규식");
-    for (open, close, width) in [("beginbfchar", "endbfchar", 2usize), ("beginbfrange", "endbfrange", 3)] {
-        for block in cmap.split(open).skip(1) {
-            let block = block.split(close).next().unwrap_or("");
-            let tokens: Vec<Vec<u16>> = token.captures_iter(block).map(|c| hex_units(&c[1])).collect();
-            for entry in tokens.chunks(width) {
-                if entry.len() < width || entry[0].is_empty() {
-                    continue;
-                }
-                let target = &entry[width - 1];
-                let first = entry[0][0];
-                let last = if width == 3 { entry[1].first().copied().unwrap_or(first) } else { first };
-                for (step, code) in (first..=last).enumerate().take(4096) {
-                    let mut units = target.clone();
-                    if let Some(tail) = units.last_mut() {
-                        *tail = tail.wrapping_add(step as u16);
-                    }
-                    map.insert(code, String::from_utf16_lossy(&units));
-                }
-            }
-        }
-    }
-    map
-}
-
-/// ToUnicode 가 있는 PDF 의 글 — `Tm` 하나가 한 줄이고, 글꼴마다 다른 표로 해석한다.
 /// 한 번에 읽는 쪽 수 — 이보다 긴 문서는 나눠 읽는다(plan2 P2-26).
 const PDF_PAGES_PER_READ: usize = 20;
-
-/// 쪽 순서대로 각 쪽의 내용 객체 번호. `/Pages` 나무를 따라가고, 뿌리를 못 찾으면 비운다.
-fn pdf_page_contents(objects: &[PdfObject]) -> Vec<Vec<u32>> {
-    let is_tree = regex::Regex::new(r"/Type\s*/Pages\b").expect("고정 정규식");
-    let is_page = regex::Regex::new(r"/Type\s*/Page\b").expect("고정 정규식");
-    let kids = regex::Regex::new(r"/Kids\s*\[([^\]]*)\]").expect("고정 정규식");
-    let contents = regex::Regex::new(r"/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)").expect("고정 정규식");
-    let refs = regex::Regex::new(r"(\d+)\s+\d+\s+R").expect("고정 정규식");
-    let numbers = |text: &str| refs.captures_iter(text).filter_map(|c| c[1].parse::<u32>().ok()).collect::<Vec<_>>();
-    let by_id: std::collections::HashMap<u32, &PdfObject> = objects.iter().map(|o| (o.id, o)).collect();
-    let Some(root) = objects.iter().find(|o| is_tree.is_match(&o.dict) && !o.dict.contains("/Parent")) else {
-        return Vec::new();
-    };
-    let mut pages = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut stack = vec![root.id];
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        let Some(object) = by_id.get(&id) else { continue };
-        if is_page.is_match(&object.dict) {
-            pages.push(contents.captures(&object.dict).map(|c| numbers(&c[1])).unwrap_or_default());
-        } else if let Some(found) = kids.captures(&object.dict) {
-            stack.extend(numbers(&found[1]).into_iter().rev());
-        }
-    }
-    pages
-}
 
 /// `"3"` 또는 `"2-5"` — 1부터 세는 쪽 범위.
 fn parse_page_range(text: &str, total: usize) -> Result<(usize, usize), String> {
@@ -810,71 +559,105 @@ fn parse_page_range(text: &str, total: usize) -> Result<(usize, usize), String> 
     Ok((from, to.min(total).min(from + PDF_PAGES_PER_READ - 1)))
 }
 
-fn extract_mapped_text(objects: &[PdfObject], only: Option<&[u32]>) -> Option<Vec<String>> {
-    let reference = regex::Regex::new(r"/ToUnicode\s+(\d+)\s+\d+\s+R").expect("고정 정규식");
-    let mut tables = std::collections::HashMap::new();
-    for object in objects {
-        let Some(found) = reference.captures(&object.dict) else { continue };
-        let target: u32 = found[1].parse().unwrap_or(0);
-        if let Some(cmap) = objects.iter().find(|o| o.id == target).and_then(|o| o.stream.as_ref()) {
-            tables.insert(object.id, parse_to_unicode(&String::from_utf8_lossy(cmap)));
-        }
-    }
-    if tables.is_empty() {
-        return None;
-    }
-    let fonts = regex::Regex::new(r"/Font\s*<<([^>]*)>>").expect("고정 정규식");
-    let resource = regex::Regex::new(r"/([A-Za-z0-9_.+-]+)\s+(\d+)\s+\d+\s+R").expect("고정 정규식");
-    let mut names = std::collections::HashMap::new();
-    for object in objects {
-        for block in fonts.captures_iter(&object.dict) {
-            for entry in resource.captures_iter(&block[1]) {
-                names.insert(entry[1].to_string(), entry[2].parse::<u32>().unwrap_or(0));
-            }
-        }
-    }
-    let operator = regex::Regex::new(r"/([A-Za-z0-9_.+-]+)\s+[\d.]+\s+Tf|<([0-9A-Fa-f\s]*)>\s*Tj|\sTm\b|\sT[dD]\b|T\*")
-        .expect("고정 정규식");
-    let mut lines = Vec::new();
-    let chosen: Vec<&PdfObject> = match only {
-        Some(ids) => ids.iter().filter_map(|id| objects.iter().find(|o| o.id == *id)).collect(),
-        None => objects.iter().collect(),
-    };
-    for object in chosen {
-        let Some(stream) = &object.stream else { continue };
-        let content = String::from_utf8_lossy(stream);
-        if !content.contains("BT") || content.contains("begincmap") {
-            continue;
-        }
-        let mut font = String::new();
-        let mut line = String::new();
-        for found in operator.captures_iter(&content) {
-            if let Some(name) = found.get(1) {
-                font = name.as_str().to_string();
-            } else if let Some(hex) = found.get(2) {
-                match names.get(&font).and_then(|id| tables.get(id)) {
-                    Some(table) => {
-                        for code in hex_units(hex.as_str()) {
-                            line.push_str(table.get(&code).map(String::as_str).unwrap_or("\u{fffd}"));
-                        }
-                    }
-                    None => line.push_str(&decode_pdf_hex(hex.as_str()).unwrap_or_default()),
-                }
-            } else if !line.is_empty() {
-                lines.push(std::mem::take(&mut line));
-            }
-        }
-        if !line.is_empty() {
-            lines.push(line);
-        }
-    }
-    Some(lines)
-}
-
-/// .pdf 텍스트 읽기 — `%PDF-` 시그니처 검증 후, 글자표(ToUnicode)가 있으면 그것으로, 없으면
-/// `(ascii) Tj` 및 `<utf16be-hex> Tj` 를 읽는다 (`BUG-003` · `BUG-022`).
+/// .pdf 텍스트 읽기 — 해석은 `pdf_text` 가 하고, 여기서는 쪽 범위와 경고를 정한다.
 pub fn pdf_read(path: &Path) -> CoworkResult {
     pdf_read_pages(path, None)
+}
+
+/// 읽은 쪽들의 합.
+#[derive(Default)]
+struct PdfRead {
+    lines: Vec<String>,
+    unreadable: usize,
+    /// 다 읽지 못한 쪽 · 글 없이 그림만 있는 쪽.
+    incomplete: Vec<usize>,
+    scanned: Vec<usize>,
+    guessed: bool,
+    /// 몫이나 시간이 다해 글을 내지 않은 쪽.
+    cut: Vec<usize>,
+    out_of_time: bool,
+}
+
+impl PdfRead {
+    fn add(&mut self, number: usize, page: crate::pdf_text::PageText) {
+        if let Some(why) = page.cut {
+            self.out_of_time |= why == crate::pdf_text::Cut::Time;
+            self.cut.push(number);
+            return;
+        }
+        self.unreadable += page.unreadable;
+        self.guessed |= page.guessed;
+        if page.incomplete {
+            self.incomplete.push(number);
+        }
+        if page.lines.is_empty() && page.images > 0 {
+            self.scanned.push(number);
+        }
+        self.lines.extend(page.lines);
+    }
+
+    /// 사용자에게 알릴 것 — 글이 빠졌거나 틀릴 수 있는 까닭.
+    fn warnings(&self) -> Vec<String> {
+        let list = |pages: &[usize]| {
+            let shown: Vec<String> = pages.iter().take(20).map(usize::to_string).collect();
+            format!("{}{}", shown.join(", "), if pages.len() > 20 { ", …" } else { "" })
+        };
+        let mut out = Vec::new();
+        if !self.cut.is_empty() {
+            let pages = page_ranges(&self.cut);
+            out.push(if self.out_of_time {
+                crate::i18n::tr(
+                    &format!("시간이 다 되어 {pages}쪽은 읽지 못했습니다. `pages` 로 더 적은 쪽을 지정해 다시 읽어 주세요."),
+                    &format!("Time ran out before page(s) {pages} could be read. Read fewer pages at a time with `pages`."),
+                )
+            } else {
+                crate::i18n::tr(
+                    &format!("PDF가 너무 크거나 복잡해 {pages}쪽은 읽지 못했습니다. `pages` 로 더 적은 쪽을 지정해 다시 읽어 주세요."),
+                    &format!("This PDF is too large or complex: page(s) {pages} could not be read. Read fewer pages at a time with `pages`."),
+                )
+            });
+        }
+        if self.unreadable > 0 {
+            out.push(crate::i18n::tr(
+                &format!("PDF에서 글자 {}개를 읽지 못해 \u{fffd} 로 표시했습니다. 숫자와 이름은 원본과 대조해 주세요.", self.unreadable),
+                &format!("{} characters in this PDF could not be read and are shown as \u{fffd}. Check numbers and names against the original.", self.unreadable),
+            ));
+        }
+        if !self.incomplete.is_empty() {
+            let pages = list(&self.incomplete);
+            out.push(crate::i18n::tr(
+                &format!("PDF {pages}쪽은 내용을 다 읽지 못했습니다. 원본을 확인해 주세요."),
+                &format!("Page(s) {pages} of the PDF could not be read completely. Check the original."),
+            ));
+        }
+        if !self.scanned.is_empty() {
+            let pages = list(&self.scanned);
+            out.push(crate::i18n::tr(
+                &format!("PDF {pages}쪽은 글이 아니라 그림(스캔)이라 읽지 못했습니다."),
+                &format!("Page(s) {pages} of the PDF are pictures (scans) with no text to read."),
+            ));
+        }
+        if self.guessed {
+            out.push(crate::i18n::tr(
+                "PDF의 글꼴 정보를 찾지 못해 일부 글이 틀릴 수 있습니다. 원본을 확인해 주세요.",
+                "Some font information in this PDF is missing, so parts of the text may be wrong. Check the original.",
+            ));
+        }
+        out
+    }
+}
+
+/// `1-3, 7` 처럼 이어진 쪽 번호를 묶는다.
+fn page_ranges(pages: &[usize]) -> String {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for &page in pages {
+        match ranges.last_mut() {
+            Some((_, last)) if *last + 1 == page => *last = page,
+            _ => ranges.push((page, page)),
+        }
+    }
+    let shown: Vec<String> = ranges.iter().take(20).map(|&(a, b)| if a == b { a.to_string() } else { format!("{a}-{b}") }).collect();
+    format!("{}{}", shown.join(", "), if ranges.len() > 20 { ", …" } else { "" })
 }
 
 /// `pages` 를 주거나 문서가 20쪽을 넘으면 그 쪽들만 읽는다. 쪽을 가를 수 없는 문서는 전체를 돌려준다.
@@ -895,59 +678,76 @@ pub fn pdf_read_pages(path: &Path, wanted: Option<&str>) -> CoworkResult {
         Ok(r) => r,
         Err(e) => return CoworkResult::err(e.to_string()),
     };
-    let head_check = &raw[..raw.len().min(64)];
+    let head_check = &raw[..raw.len().min(1024)];
     if !head_check.windows(5).any(|w| w == b"%PDF-") {
-        return CoworkResult::err(format!("not a valid PDF file (missing %PDF- header): {}", path.display()));
-    }
-    let objects = pdf_objects(&raw);
-    let by_page = pdf_page_contents(&objects);
-    let mut selected: Option<(usize, usize, Vec<String>)> = None;
-    if !by_page.is_empty() && (wanted.is_some() || by_page.len() > PDF_PAGES_PER_READ) {
-        let (from, to) = match wanted {
-            Some(text) => match parse_page_range(text, by_page.len()) {
-                Ok(range) => range,
-                Err(e) => return CoworkResult::err(e),
-            },
-            None => (1, PDF_PAGES_PER_READ),
+        let hint = match () {
+            _ if raw.starts_with(b"PK") => " — it looks like a ZIP/Office file; use docx_read, excel_read or ppt_read_text",
+            _ if raw.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) => " — it looks like an old or password-protected Office file",
+            _ => "",
         };
-        let ids: Vec<u32> = by_page[from - 1..to].iter().flatten().copied().collect();
-        let lines = extract_mapped_text(&objects, Some(&ids)).unwrap_or_else(|| {
-            ids.iter()
-                .filter_map(|id| objects.iter().find(|o| o.id == *id)?.stream.as_ref())
-                .flat_map(|stream| extract_pdf_text(&String::from_utf8_lossy(stream)))
-                .collect()
-        });
-        // 쪽의 글이 다른 객체(Form)에 있으면 아무것도 안 나온다 — 쪽을 지정하지 않았을 때만 전체를 읽는다.
-        // 일부 쪽만 지정했을 때 전체를 돌려주면 다른 쪽의 글이 그 쪽의 글처럼 보인다(전 쪽 지정은 섞일 것이 없다).
-        let some_pages = wanted.is_some() && (from, to) != (1, by_page.len());
-        if some_pages || lines.iter().any(|line| !line.trim().is_empty()) {
-            selected = Some((from, to, lines));
-        }
+        return CoworkResult::err(format!("not a valid PDF file (missing %PDF- header): {}{hint}", path.display()));
     }
-    let range = selected.as_ref().map(|(from, to, _)| (*from, *to));
-    let lines = selected.map(|(_, _, lines)| lines).or_else(|| extract_mapped_text(&objects, None)).unwrap_or_else(|| {
-        let mut lines = extract_pdf_text(&String::from_utf8_lossy(&raw));
-        // 압축된 스트림은 푼 뒤에 읽는다.
-        for object in objects.iter().filter(|o| o.dict.contains("/FlateDecode")) {
-            if let Some(stream) = &object.stream {
-                lines.extend(extract_pdf_text(&String::from_utf8_lossy(stream)));
-            }
+    // 손상된 파일이 해석기를 멈춰 세워도 실행은 이어 간다.
+    let read = std::panic::catch_unwind(|| read_pdf(&raw, wanted));
+    let Ok(read) = read else {
+        return CoworkResult::err(crate::i18n::tr(
+            "PDF가 손상되었거나 지원하지 않는 구조라서 읽지 못했습니다.",
+            "This PDF is damaged or uses a structure that cannot be read.",
+        ));
+    };
+    match read {
+        Ok(mut result) => {
+            result["path"] = json!(path.to_string_lossy());
+            CoworkResult::ok(result)
         }
-        lines
-    });
-    let page = regex::Regex::new(r"/Type\s*/Page\b").expect("고정 정규식");
-    let pages = objects
-        .iter()
-        .filter(|o| page.is_match(&o.dict))
-        .count()
-        .max(by_page.len())
-        .max(if lines.is_empty() { 0 } else { 1 });
-    let mut result = json!({
-        "path": path.to_string_lossy(),
-        "pages": pages,
-        // plan2 P2-26: 같은 내용을 "lines" 배열로 또 싣던 것을 뺐다 — 매 호출 토큰이 두 배였다.
-        "text": lines.join("\n"),
-    });
+        Err(e) => CoworkResult::err(e),
+    }
+}
+
+fn read_pdf(raw: &[u8], wanted: Option<&str>) -> Result<Value, String> {
+    use crate::pdf_text::{Cut, PdfError};
+    let doc = crate::pdf_text::Document::parse(raw).map_err(|error| match error {
+        PdfError::Encrypted => crate::i18n::tr(
+            "암호가 걸려 있거나 권한이 제한된 PDF라서 글을 읽지 못합니다. 암호를 풀어 다시 저장한 파일을 주세요.",
+            "This PDF is encrypted (password or permission protected), so its text cannot be read. Ask the user for an unprotected copy.",
+        ),
+        // 뒤에 덧붙인 수정본을 놓쳤을 수 있어 한 글자도 내지 않는다.
+        PdfError::TooComplex(Cut::Time) => crate::i18n::tr(
+            "시간 안에 PDF를 끝까지 훑지 못해 글을 읽지 않았습니다(뒤에 덧붙인 수정본을 놓칠 수 있습니다). 잠시 뒤 다시 시도하거나 필요한 쪽만 새 PDF로 저장해 주세요.",
+            "Time ran out before the whole PDF was scanned, so no text is shown (a later revision could be missed). Try again, or save only the needed pages as a new PDF.",
+        ),
+        PdfError::TooComplex(Cut::Size) => crate::i18n::tr(
+            "PDF의 객체가 너무 많거나 구조가 복잡해 끝까지 훑지 못해 글을 읽지 않았습니다. 필요한 쪽만 새 PDF로 저장해(인쇄 → PDF) 주세요.",
+            "This PDF has too many objects or too complex a structure to be scanned completely, so no text is shown. Save only the needed pages as a new PDF (Print to PDF).",
+        ),
+    })?;
+    let total = doc.page_count();
+    let range = if total > 0 && (wanted.is_some() || total > PDF_PAGES_PER_READ) {
+        Some(match wanted {
+            Some(text) => parse_page_range(text, total)?,
+            None => (1, PDF_PAGES_PER_READ),
+        })
+    } else {
+        None
+    };
+    let (first, last) = range.unwrap_or((1, total));
+    let mut read = PdfRead::default();
+    for number in first..=last {
+        read.add(number, doc.page_text(number - 1));
+    }
+    // 쪽에서 아무것도 안 나오면, 문서 전체를 읽는 때에만 내용 객체를 모두 본다.
+    // 일부 쪽만 지정했을 때 그러면 다른 쪽의 글이 그 쪽의 글처럼 보인다.
+    // 쪽이 모두 온전히 읽혔는데 글이 없으면(스캔), 남은 옛 내용 객체를 보이지 않는다.
+    let broken = total == 0 || !read.incomplete.is_empty();
+    if read.lines.is_empty() && (first, last) == (1, total) && broken && !doc.cut_short() {
+        let loose = doc.loose_text();
+        read.unreadable += loose.unreadable;
+        read.guessed |= !loose.lines.is_empty();
+        read.lines = loose.lines;
+    }
+    let pages = if total > 0 { total } else { usize::from(!read.lines.is_empty()) };
+    // plan2 P2-26: 같은 내용을 "lines" 배열로 또 싣던 것을 뺐다 — 매 호출 토큰이 두 배였다.
+    let mut result = json!({ "pages": pages, "text": read.lines.join("\n") });
     match range {
         Some((from, to)) => {
             result["pagesRead"] = json!(format!("{from}-{to}"));
@@ -960,91 +760,47 @@ pub fn pdf_read_pages(path: &Path, wanted: Option<&str>) -> CoworkResult {
         }
         None => {}
     }
+    let mut warnings = read.warnings();
+    // 못 읽은 쪽은 위에서 번호로 알렸다.
+    if doc.pages_missing() || (doc.cut_short() && read.cut.is_empty()) {
+        warnings.insert(0, crate::i18n::tr(
+            "PDF가 너무 크거나 복잡해 일부만 읽었습니다. 쪽 수와 내용이 원본보다 적을 수 있으니 원본을 확인해 주세요.",
+            "This PDF is too large or complex, so only part of it was read. Pages and text may be missing; check the original.",
+        ));
+    }
+    if doc.has_xfa() {
+        warnings.push(crate::i18n::tr(
+            "동적 양식(XFA) PDF라서 양식에 입력한 값은 읽지 못합니다.",
+            "This is a dynamic (XFA) form PDF; values typed into the form cannot be read.",
+        ));
+    }
     // B-06: 글자를 하나도 못 읽었으면 "빈 문서" 로 오해하지 않게 알린다.
-    if lines.iter().all(|line| line.trim().is_empty()) {
-        result["warning"] = json!(match range {
-            Some(_) if wanted.is_some() && by_page.len() <= PDF_PAGES_PER_READ =>
+    // 다 읽지 못해 빈 것은 빈 쪽이나 스캔이 아니다.
+    if read.lines.is_empty() && !doc.cut_short() {
+        warnings.insert(0, match range {
+            Some(_) if wanted.is_some() && total <= PDF_PAGES_PER_READ => crate::i18n::tr(
+                "이 쪽에서 글을 읽지 못했습니다. `pages` 를 빼고 문서 전체를 읽어 보세요.",
                 "no text could be extracted from these pages; omit `pages` to read the whole document",
-            Some(_) if wanted.is_some() =>
-                "no text could be extracted from these pages — they may be blank, scanned images, or keep their text where it cannot be placed on a page",
-            _ => "no text could be extracted — the PDF may be scanned images, encrypted, damaged, or use fonts this reader cannot decode",
+            ),
+            Some(_) if wanted.is_some() => crate::i18n::tr(
+                "이 쪽들에서 글을 읽지 못했습니다. 빈 쪽이거나 스캔한 그림일 수 있습니다.",
+                "no text could be extracted from these pages — they may be blank or scanned images",
+            ),
+            _ => crate::i18n::tr(
+                "PDF에서 글을 읽지 못했습니다. 스캔한 그림이거나 손상되었거나 지원하지 않는 글꼴일 수 있습니다.",
+                "no text could be extracted — the PDF may be scanned images, damaged, or use fonts this reader cannot decode",
+            ),
         });
     }
-    CoworkResult::ok(result)
+    if !warnings.is_empty() {
+        result["warning"] = json!(warnings.join(" "));
+        result["attention"] = json!("The text of this PDF is incomplete or partly unreadable. Never guess missing characters or numbers; tell the user which parts could not be read.");
+    }
+    Ok(result)
 }
 
 fn pdf_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
-}
-
-fn decode_pdf_hex(hex_str: &str) -> Option<String> {
-    let clean: String = hex_str.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if clean.is_empty() || clean.len() % 2 != 0 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let bytes: Option<Vec<u8>> = (0..clean.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).ok())
-        .collect();
-    let bytes = bytes?;
-    if bytes.len() >= 2 && bytes.len() % 2 == 0 {
-        let slice = if bytes.starts_with(&[0xFE, 0xFF]) { &bytes[2..] } else { &bytes[..] };
-        let units: Vec<u16> = slice.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-        if let Ok(s) = String::from_utf16(&units) {
-            return Some(s);
-        }
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-/// PDF 콘텐츠의 `(text) Tj` 및 `<hex> Tj` 에서 텍스트 추출.
-fn extract_pdf_text(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'(' {
-            let start = i + 1;
-            let mut j = start;
-            let mut buf = Vec::new();
-            while j < bytes.len() && bytes[j] != b')' {
-                if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                    buf.push(bytes[j + 1]);
-                    j += 2;
-                    continue;
-                }
-                buf.push(bytes[j]);
-                j += 1;
-            }
-            let after = text.get(j + 1..).unwrap_or("").trim_start();
-            if after.starts_with("Tj") || after.starts_with("TJ") {
-                out.push(String::from_utf8_lossy(&buf).to_string());
-            }
-            i = j + 1;
-        } else if bytes[i] == b'<' && bytes.get(i + 1) != Some(&b'<') {
-            let start = i + 1;
-            if let Some(end_rel) = bytes[start..].iter().position(|&b| b == b'>') {
-                let end = start + end_rel;
-                let inner = String::from_utf8_lossy(&bytes[start..end]);
-                let after = text[end + 1..].trim_start();
-                if (after.starts_with("Tj") || after.starts_with("TJ"))
-                    && inner.chars().all(|c| c.is_ascii_hexdigit() || c.is_ascii_whitespace())
-                {
-                    if let Some(decoded) = decode_pdf_hex(&inner) {
-                        if !decoded.is_empty() {
-                            out.push(decoded);
-                        }
-                    }
-                }
-                i = end + 1;
-            } else {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------- image (PNG)
@@ -1426,6 +1182,18 @@ pub fn run_tool(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_page_cut_off_by_the_clock_says_that_time_ran_out() {
+        let mut read = PdfRead::default();
+        for number in [4, 5, 6, 9] {
+            let page = crate::pdf_text::PageText { cut: Some(crate::pdf_text::Cut::Time), ..Default::default() };
+            read.add(number, page);
+        }
+        let warning = read.warnings().join(" ");
+        assert!(warning.contains("4-6, 9") && warning.contains("`pages`"), "{warning}");
+        assert!(warning.contains("시간") || warning.contains("Time ran out"), "{warning}");
+    }
+
     fn ws() -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("connect-cowork-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
@@ -1604,7 +1372,8 @@ mod tests {
         let r = docx_read(&p);
         assert!(r.ok, "{}", r.message);
         let paras: Vec<&str> = r.value["paragraphs"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-        assert_eq!(paras, vec!["cell one", "first run", " second run ", ""]);
+        // 49차 BUG-010: 표는 행으로, 한 문단의 run 은 이어서.
+        assert_eq!(paras, vec!["| cell one |", "first run second run ", ""]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1626,7 +1395,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 테스트 전용 — 표준 Adobe ASCII85 인코더(위의 `decode_ascii85`과 짝). `z` 생략은 안 쓴다
+    /// 테스트 전용 — 표준 Adobe ASCII85 인코더(`pdf_text` 의 ASCII85 해석과 짝). `z` 생략은 안 쓴다
     /// (디코더 쪽 경로를 더 넓게 타게).
     fn encode_ascii85(data: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -2012,19 +1781,5 @@ mod tests {
         let bad = pdf_read(&fake_pdf);
         assert!(!bad.ok, "non-PDF must be rejected");
         let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
-#[cfg(test)]
-mod pdf_length_tests {
-    use super::*;
-
-    /// Y-02: `/Length` 가 `usize::MAX` 라도 덧셈이 넘치지 않고(release 에서 되감겨 슬라이스가 깨지던 것) 끝 표시로 폴백한다.
-    #[test]
-    fn huge_declared_length_falls_back_to_endstream_without_panicking() {
-        let pdf = b"1 0 obj\n<< /Length 18446744073709551615 >>\nstream\nabc\nendstream\nendobj\n";
-        let objects = pdf_objects(pdf);
-        assert_eq!(objects.len(), 1);
-        assert_eq!(objects[0].stream.as_deref(), Some(&b"abc\n"[..]));
     }
 }

@@ -16,6 +16,12 @@
     for (var i = 0; i < items.length; i++) window.__onMessage(items[i]);
   };
 
+  // 창으로 돌아오면 알린다 — 그사이 다른 창 · 명령줄이 이 대화를 바꿨으면 호스트가 다시 불러온다 (49차 BUG-110).
+  window.addEventListener("focus", function () {
+    var message = JSON.stringify({ type: "desktop:focused" });
+    if (window.ipc && typeof window.ipc.postMessage === "function") window.ipc.postMessage(message);
+  });
+
   // 원본 문구 중 데스크톱에 맞지 않는 것만 바꾼다 (engine 의 심이 읽는다).
   window.__connectI18nOverride = {
     en: {
@@ -286,6 +292,376 @@
     return i;
   }
 
+  // ── 편집 칸 글 바꾸기 ──
+  function newlines(text) {
+    var n = 0;
+    for (var i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) n++;
+    return n;
+  }
+
+  // value 를 통째로 넣으면 Ctrl+Z 기록이 사라진다 — 사람이 입력한 것처럼 넣는다. 다만 insertText 는
+  // 넣는 줄마다 화면을 다시 짜서 큰 파일에서는 수십 초가 걸린다. 그때는 따로 기억한다(아래).
+  function replaceRange(area, start, end, text) {
+    if (start === end && !text) return;
+    area.focus({ preventScroll: true });
+    area.setSelectionRange(start, end);
+    // 되돌리기를 직접 기억하는 칸(ownUndo)은 그 기록에 한 걸음으로 남긴다.
+    if (area.__connectUndo) {
+      area.__connectPut(start, end, text);
+      return;
+    }
+    // 초점이 못 왔으면 execCommand 는 다른 칸에 넣는다.
+    if (newlines(text) * newlines(area.value) <= 100000 && document.activeElement === area &&
+        document.execCommand(text ? "insertText" : "delete", false, text)) return;
+    var history = area.__connectHistory || (area.__connectHistory = { undo: [], redo: [] });
+    var before = area.value;
+    area.setRangeText(text, start, end, "end");
+    history.undo.push({ before: before, after: area.value, start: start, end: end });
+    if (history.undo.length > 10) history.undo.shift();
+    history.redo.length = 0;
+    if (!area.__connectHistoryKey) {
+      area.__connectHistoryKey = true;
+      area.addEventListener("keydown", undoBigEdit);
+    }
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  // 따로 기억한 큰 바꾸기의 Ctrl+Z / Ctrl+Y. 글이 그때 그대로일 때만 — 그 뒤에 친 것은 브라우저가 먼저 되돌린다.
+  function undoBigEdit(ev) {
+    var area = ev.currentTarget, history = area.__connectHistory;
+    if (!history || area.readOnly || !(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
+    var z = ev.code === "KeyZ", back = z && !ev.shiftKey, again = ev.code === "KeyY" || (z && ev.shiftKey);
+    var from = back ? history.undo : again ? history.redo : [];
+    var step = from[from.length - 1];
+    if (!step || area.value !== (back ? step.after : step.before)) return;
+    ev.preventDefault();
+    (back ? history.redo : history.undo).push(from.pop());
+    var top = area.scrollTop;
+    area.value = back ? step.before : step.after;
+    area.setSelectionRange(step.start, back ? step.end : step.start);
+    area.scrollTop = top;
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  // 값을 바꾸고 input 알림을 낸다. 초점이 있는 칸은 친 것처럼 넣는다 — setRangeText 는 화면 전체를 다시 짜
+  // 10만 줄에서 1초가 넘는다. execCommand 는 넣는 줄마다 다시 짜므로 줄이 많으면 한 번에 넣는다.
+  function putText(area, start, end, text) {
+    var before = area.value, next = before.slice(0, start) + text + before.slice(end);
+    if (document.activeElement === area && newlines(text) <= 5) {
+      area.setSelectionRange(start, end);
+      if (document.execCommand(text ? "insertText" : "delete", false, text) && area.value === next) return;
+    }
+    // execCommand 는 선택을 글자 묶음(이모지·결합 문자) 단위로 늘릴 수 있다 — 결과가 다르면 값을 그대로 넣는다.
+    if (area.value === before) area.setRangeText(text, start, end, "end");
+    else area.value = next;
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  // 편집 칸의 되돌리기는 칸마다 직접 기억한다. 브라우저의 기록은 화면 전체가 하나를 함께 써서, 탭을 옮겨
+  // Ctrl+Z 를 누르면 다른 파일의 글이 들어가거나 보던 파일의 기록이 사라졌다. area.value 를 넣은 뒤에 부른다.
+  function ownUndo(area) {
+    var past = [], ahead = [], last = area.value;
+    var busy = false, drag = null;
+
+    function record(ev) {
+      var kind = (ev && ev.inputType) || "";
+      // beforeinput 없이 브라우저 기록이 이 칸을 바꾼 것 — 그대로 두고 그 앞의 것을 마저 되돌린다.
+      if (kind === "historyUndo" || kind === "historyRedo") {
+        ev.stopImmediatePropagation();
+        area.value = last;
+        skipNative(area, kind === "historyRedo");
+        return;
+      }
+      // 조합 중인 글(한글)은 적지 않는다 — 조합이 끝날 때 앞뒤를 한 번 비교한다.
+      if (busy || (ev && ev.isComposing)) return;
+      // 칸 안에서 끌어 옮기면 지우기와 넣기가 따로 온다 — 한 걸음으로 합친다.
+      if (kind === "deleteByDrag" || kind === "insertFromDrop") {
+        if (drag) {
+          if (past[past.length - 1] !== drag.top) past.pop();
+          last = drag.last;
+        } else {
+          drag = { last: last, top: past[past.length - 1] };
+          setTimeout(function () { drag = null; }, 0);
+        }
+      }
+      var now = area.value;
+      if (now === last) return;
+      var max = Math.min(last.length, now.length), head = 0, tail = 0;
+      while (head < max && last.charCodeAt(head) === now.charCodeAt(head)) head++;
+      while (tail < max - head && last.charCodeAt(last.length - 1 - tail) === now.charCodeAt(now.length - 1 - tail)) tail++;
+      // 이모지 같은 두 칸 글자는 반으로 자르지 않는다.
+      if (head && (last.charCodeAt(head - 1) & 0xfc00) === 0xd800) head--;
+      if (tail && (last.charCodeAt(last.length - tail) & 0xfc00) === 0xdc00) tail--;
+      var step = {
+        at: head, cut: last.slice(head, last.length - tail), put: now.slice(head, now.length - tail), time: Date.now(),
+        typed: /^(insertText|insertCompositionText|deleteContentBackward|deleteContentForward)$/.test(kind)
+      };
+      // 같은 글자가 이어진 곳에 넣거나 지우면 앞뒤 비교만으로는 자리가 밀린다 — 커서가 자리를 알려 준다.
+      var caret = area.selectionEnd;
+      if (!step.cut && caret >= step.put.length && caret - step.put.length !== step.at &&
+          now.slice(0, caret - step.put.length) + now.slice(caret) === last) {
+        step.at = caret - step.put.length;
+        step.put = now.slice(step.at, caret);
+      } else if (!step.put && caret !== step.at && last.slice(0, caret) + last.slice(caret + step.cut.length) === now) {
+        step.at = caret;
+        step.cut = last.slice(caret, caret + step.cut.length);
+      }
+      last = now;
+      ahead.length = 0;
+      // 이어 친 글(한글 조합 포함)과 이어 지운 글은 한 번에 되돌린다.
+      var prev = past[past.length - 1];
+      if (prev && prev.typed && step.typed && step.time - prev.time < 1000) {
+        var inside = step.at - prev.at;
+        if (step.put && inside >= 0 && inside + step.cut.length <= prev.put.length &&
+            !(/^\s/.test(step.put) && /\S$/.test(prev.put))) {
+          prev.put = prev.put.slice(0, inside) + step.put + prev.put.slice(inside + step.cut.length);
+          prev.time = step.time;
+          return;
+        }
+        if (!step.put && !prev.put && (step.at + step.cut.length === prev.at || step.at === prev.at)) {
+          prev.cut = step.at === prev.at ? prev.cut + step.cut : step.cut + prev.cut;
+          prev.at = step.at;
+          prev.time = step.time;
+          return;
+        }
+      }
+      past.push(step);
+      var size = past.reduce(function (sum, s) { return sum + s.cut.length + s.put.length; }, 0);
+      while (past.length > 1 && (past.length > 500 || size > 8e6)) {
+        var old = past.shift();
+        size -= old.cut.length + old.put.length;
+      }
+    }
+
+    // 되돌리기·Tab·바꾸기가 넣는 글은 그 input 알림을 적지 않는다.
+    function put(start, end, text) {
+      busy = true;
+      try { putText(area, start, end, text); } finally { busy = false; }
+    }
+
+    function move(back) {
+      record({ inputType: "insertCompositionText" }); // 조합 중이라 아직 안 적은 글
+      var from = back ? past : ahead;
+      if (area.readOnly || !from.length) return;
+      var step = from.pop();
+      var gone = back ? step.put : step.cut, come = back ? step.cut : step.put;
+      var top = area.scrollTop;
+      put(step.at, step.at + gone.length, come);
+      area.scrollTop = top;
+      area.setSelectionRange(back ? step.at : step.at + come.length, step.at + come.length);
+      step.typed = false; // 되살린 것에는 이어 붙이지 않는다
+      (back ? ahead : past).push(step);
+      last = area.value;
+      // 바뀐 곳이 화면 밖이면 가운데로 온다.
+      var height = parseFloat(getComputedStyle(area).lineHeight) || 18.75;
+      var y = newlines(last.slice(0, step.at)) * height;
+      if (y < area.scrollTop || y > area.scrollTop + area.clientHeight - 2 * height) {
+        area.scrollTop = Math.max(0, y - area.clientHeight / 2);
+      }
+    }
+
+    area.addEventListener("input", record, true);
+    area.addEventListener("compositionend", function () { record({ inputType: "insertCompositionText" }); });
+    area.addEventListener("keydown", function (ev) {
+      if (!(ev.ctrlKey || ev.metaKey) || ev.altKey || ev.isComposing) return;
+      var back = ev.code === "KeyZ" && !ev.shiftKey;
+      if (!back && !(ev.code === "KeyY" || (ev.code === "KeyZ" && ev.shiftKey))) return;
+      ev.preventDefault();
+      move(back);
+    });
+    area.__connectUndo = move;
+    area.__connectPut = function (start, end, text) {
+      record(); // 아직 안 적은 글을 먼저
+      put(start, end, text);
+      record(); // 한 걸음 (이어 친 글에 붙지 않는다)
+    };
+  }
+
+  // 편집 칸의 브라우저 기록은 버린다 — 브라우저는 화면에서 뺀 칸의 기록을 지운다. 글과 커서는 그대로 남는다.
+  function skipNative(area, redo) {
+    setTimeout(function () {
+      var top = area.scrollTop, left = area.scrollLeft, hold = document.createTextNode("");
+      area.replaceWith(hold);
+      hold.replaceWith(area);
+      area.scrollTop = top;
+      area.scrollLeft = left;
+      document.execCommand(redo ? "redo" : "undo");
+    }, 0);
+  }
+
+  // 실행 취소 명령(오른쪽 클릭 메뉴 등)은 브라우저 기록 맨 위의 칸으로 간다 — 그대로 두면 편집 칸의 메뉴가
+  // 입력창의 글을 지우고, 입력창의 Ctrl+Z 가 파일을 바꾼다.
+  document.addEventListener("beforeinput", function (ev) {
+    if (ev.inputType !== "historyUndo" && ev.inputType !== "historyRedo") return;
+    var here = document.activeElement, redo = ev.inputType === "historyRedo";
+    if (here && here.__connectUndo) {
+      ev.preventDefault();
+      setTimeout(function () { here.__connectUndo(!redo); }, 0);
+    } else if (ev.target.__connectUndo) {
+      ev.preventDefault();
+      skipNative(ev.target, redo);
+    }
+  }, true);
+
+  // 달라진 가운데만 넣는다 — 큰 파일에서도 빠르고 Ctrl+Z 한 번으로 돌아온다.
+  function replaceText(area, next) {
+    var cur = area.value;
+    var max = Math.min(cur.length, next.length), head = 0, tail = 0;
+    while (head < max && cur.charCodeAt(head) === next.charCodeAt(head)) head++;
+    while (tail < max - head && cur.charCodeAt(cur.length - 1 - tail) === next.charCodeAt(next.length - 1 - tail)) tail++;
+    // 이모지 같은 두 칸 글자는 반으로 자르지 않는다.
+    if (head && (cur.charCodeAt(head - 1) & 0xfc00) === 0xd800) head--;
+    if (tail && (cur.charCodeAt(cur.length - tail) & 0xfc00) === 0xdc00) tail--;
+    var top = area.scrollTop, left = area.scrollLeft;
+    replaceRange(area, head, cur.length - tail, next.slice(head, next.length - tail));
+    area.scrollTop = top;
+    area.scrollLeft = left;
+  }
+
+  // 들여쓰기 한 칸은 그 파일이 쓰는 것을 따른다.
+  function indentUnit(text, name) {
+    if (/(^|[\\/])(GNUmakefile|[Mm]akefile)$|\.(mk|go)$/.test(String(name || ""))) return "\t";
+    var lines = text.split("\n", 3000);
+    var tabbed = 0, spaced = 0, steps = {}, prev = 0, best = 2, seen = 0;
+    for (var i = 0; i < lines.length; i++) {
+      var lead = /^[ \t]*/.exec(lines[i])[0];
+      if (lead.length === lines[i].length) continue;
+      if (lead.charAt(0) === "\t") { tabbed++; continue; }
+      if (lead) spaced++;
+      var step = lead.length - prev;
+      prev = lead.length;
+      if (step >= 2 && step <= 8) steps[step] = (steps[step] || 0) + 1;
+    }
+    if (tabbed > spaced) return "\t";
+    for (var width in steps) if (steps[width] > seen) { seen = steps[width]; best = Number(width); }
+    return new Array(best + 1).join(" ");
+  }
+
+  // Tab / Shift+Tab: 선택이 있으면 그 줄들을 들이거나 내어 쓰고, 없으면 커서에 한 칸을 넣는다 (49차 BUG-016).
+  function editorTab(area, name, outdent) {
+    var val = area.value, start = area.selectionStart, end = area.selectionEnd;
+    var unit = indentUnit(val, name);
+    if (start === end && !outdent) { replaceRange(area, start, end, unit); return; }
+    var from = start ? val.lastIndexOf("\n", start - 1) + 1 : 0;
+    // 다음 줄의 맨 앞까지만 고른 선택은 그 줄을 건드리지 않는다.
+    var to = val.indexOf("\n", end > start && val.charAt(end - 1) === "\n" ? end - 1 : end);
+    if (to < 0) to = val.length;
+    var lines = val.slice(from, to).split("\n");
+    var strip = new RegExp("^(\\t| {1," + (unit === "\t" ? 4 : unit.length) + "})");
+    var changed = lines.map(function (line) {
+      if (outdent) return line.replace(strip, "");
+      return line ? unit + line : line;
+    });
+    var next = changed.join("\n");
+    if (next === val.slice(from, to)) return;
+    var first = changed[0].length - lines[0].length;
+    var newStart = start === from && end > start ? from : Math.max(from, start + first);
+    var newEnd = start === end ? newStart : Math.max(newStart, end + next.length - (to - from));
+    var top = area.scrollTop;
+    replaceRange(area, from, to, next);
+    area.setSelectionRange(newStart, newEnd);
+    area.scrollTop = top;
+  }
+
+  // ── 대화 상자 초점 (49차 BUG-024) ──
+  // 열리면 초점이 안으로 가고, Tab 은 안에서 돌고, 닫히면 연 곳으로 돌아간다. 창마다 넣지 않고
+  // body 를 지켜본다 — 공용 main.js 의 대화 · 설정 창과 "더보기" 메뉴도 여기서 처리한다.
+  function installDialogFocus() {
+    var FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled])," +
+      " textarea:not([disabled]), summary, [tabindex]:not([tabindex='-1'])";
+    var DIALOG = '[role="dialog"][aria-modal="true"]';
+    var open = []; // 열린 순서: { node, title, opener, at }
+    var lastOutside = null;
+    var toggled = new MutationObserver(sync);
+
+    function isToggled(node) {
+      return node.id === "connectEnhMoreMenu" || node.classList.contains("cc-am-backdrop");
+    }
+    function isOpen(node) {
+      if (isToggled(node)) return node.classList.contains("is-open");
+      return node.matches(DIALOG) || Boolean(node.querySelector(":scope > " + DIALOG));
+    }
+    function titleOf(node) {
+      var title = node.querySelector(".session-modal-title");
+      return (title && title.textContent) || node.id || node.className;
+    }
+    function items(node) {
+      return Array.prototype.filter.call(node.querySelectorAll(FOCUSABLE), function (e) {
+        return e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+      });
+    }
+    function focus(node) {
+      try { node.focus({ preventScroll: true }); } catch (_) { /* 초점을 못 옮겨도 창은 그대로다 */ }
+    }
+    // 창을 연 코드가 칸을 골라 두었으면 그대로 둔다.
+    function enter(entry) {
+      if (entry.node.contains(document.activeElement)) return;
+      var list = items(entry.node);
+      var target = list[entry.at] || list.filter(function (e) {
+        return e.matches("textarea, select, input:not([type=checkbox]):not([type=radio]):not([type=button])") && !e.readOnly;
+      })[0] || list[0];
+      if (!target) { entry.node.tabIndex = -1; target = entry.node; }
+      focus(target);
+    }
+    function sync() {
+      var now = Array.prototype.filter.call(document.body.children, function (n) {
+        if (isToggled(n) && !n.__connectWatched) {
+          n.__connectWatched = true;
+          toggled.observe(n, { attributes: true, attributeFilter: ["class"] });
+        }
+        return isOpen(n);
+      });
+      var gone = open.filter(function (e) { return now.indexOf(e.node) < 0; });
+      open = open.filter(function (e) { return now.indexOf(e.node) >= 0; });
+      var added = now.filter(function (n) { return !open.some(function (e) { return e.node === n; }); });
+      added.forEach(function (node) {
+        var title = titleOf(node);
+        var same = gone.filter(function (e) { return e.title === title; })[0]; // 같은 창을 다시 그린 것
+        var from = same || gone[0];
+        var entry = { node: node, title: title, opener: from ? from.opener : lastOutside, at: same ? same.at : -1 };
+        open.push(entry);
+        enter(entry);
+      });
+      if (!gone.length || added.length) return;
+      var closed = gone[gone.length - 1];
+      // 다른 관찰자(실행 이력의 입력 잠금)가 먼저 풀도록 한 박자 늦게 돌려준다.
+      setTimeout(function () {
+        var now = document.activeElement;
+        if (now && now !== document.body && now.isConnected && !closed.node.contains(now)) return;
+        if (open.length) { enter(open[open.length - 1]); return; }
+        var back = closed.opener;
+        if (!back || !back.isConnected || !back.getClientRects().length) back = document.getElementById("input");
+        if (back) focus(back);
+      }, 0);
+    }
+
+    document.addEventListener("focusin", function (ev) {
+      var top = open[open.length - 1];
+      if (top && top.node.contains(ev.target)) top.at = items(top.node).indexOf(ev.target);
+      else if (ev.target.closest && !ev.target.closest(DIALOG + ", .cc-am-backdrop, #connectEnhMoreMenu, .session-modal-backdrop")) {
+        lastOutside = ev.target;
+      }
+    }, true);
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Tab" || ev.ctrlKey || ev.altKey || ev.metaKey || !open.length) return;
+      var node = open[open.length - 1].node;
+      var list = items(node);
+      var i = list.indexOf(document.activeElement);
+      var next = null;
+      if (i < 0) {
+        if (node.contains(document.activeElement) && document.activeElement !== node) return;
+        next = list[ev.shiftKey ? list.length - 1 : 0];
+      } else if (ev.shiftKey && i === 0) next = list[list.length - 1];
+      else if (!ev.shiftKey && i === list.length - 1) next = list[0];
+      if (!next && list.length) return;
+      ev.preventDefault();
+      if (next) focus(next);
+    }, true);
+
+    new MutationObserver(sync).observe(document.body, { childList: true });
+    sync();
+  }
+
   // 데스크톱 창 전용 레이아웃·버튼 크기·모달 CSS (페이지 로드 즉시 주입).
   function ensureStyle() {
     if (document.getElementById("connectDesktopStyle")) return;
@@ -358,7 +734,9 @@
       "color:var(--text,inherit);white-space:nowrap;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;gap:5px}" +
       ".connect-desktop-btn:hover,.connect-desktop-actions button:hover{border-color:var(--accent,#28b6a6);background:var(--surface-hover,rgba(128,128,128,.18))}" +
       ".connect-desktop-btn.primary,.connect-desktop-actions .primary{background:var(--accent,#28b6a6);color:#071817;font-weight:700;border-color:transparent}" +
-      ".connect-desktop-btn.primary:hover,.connect-desktop-actions .primary:hover{filter:brightness(1.08)}" +
+      /* 올려놓아도 주 단추의 바탕은 그대로 — 위의 `button:hover` 가 더 구체적이라 어두운 바탕에 어두운 글이 됐다 (49차 BUG-107). */
+      ".connect-desktop-btn.primary:hover,.connect-desktop-actions .primary:hover{background:var(--accent,#28b6a6);filter:brightness(1.08)}" +
+      ".connect-desktop-btn:disabled,.connect-desktop-actions button:disabled{opacity:.45;cursor:not-allowed;filter:none}" +
       ".connect-desktop-btn.danger,.connect-desktop-actions .danger{border-color:var(--danger,#ff5c6c);color:var(--danger-fg,#ff5c6c)}" +
       ".connect-desktop-banner{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:10px 12px;border-radius:8px;" +
       "background:rgba(40,182,166,.12);border:1px solid var(--accent,#28b6a6)}" +
@@ -372,6 +750,13 @@
       ".connect-desktop-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;" +
       "background:var(--accent,#28b6a6);color:#071817}" +
       ".connect-desktop-badge.is-muted{background:rgba(128,128,128,.25);color:var(--muted,#9ba8b5)}" +
+      /* 글 대비 4.5:1 이상 (49차 BUG-107). 공용 `.session-new-button` 의 흰 글은 2.5:1 이었다. */
+      ".session-new-button{color:#071817}" +
+      "body:not(.vscode-light) .connect-desktop-btn.danger:hover,body:not(.vscode-light) .connect-desktop-actions .danger:hover{color:#ff7d89}" +
+      "body.vscode-light .connect-desktop-btn.danger,body.vscode-light .connect-desktop-actions .danger{color:#a50011}" +
+      "body.vscode-light .connect-desktop-badge.is-muted{color:#444444}" +
+      "body.vscode-light .connect-vsc-nav.is-active{color:#0f5e56}" +
+      "body.vscode-light{--connect-warn:#7c4f00;--connect-err:#a50011}" +
       ".connect-desktop-row-inline{display:flex;align-items:center;gap:8px;width:100%}" +
       ".connect-desktop-row-inline .connect-desktop-input{flex:1 1 auto;min-width:0}" +
       ".connect-desktop-section{border-top:1px solid var(--line,rgba(128,128,128,.3));padding-top:12px;margin-top:2px;display:flex;flex-direction:column;gap:10px}" +
@@ -484,6 +869,7 @@
   function initDesktopUi() {
     ensureStyle();
     syncThemeContrastColors();
+    if (document.body && typeof MutationObserver === "function") installDialogFocus();
     if (document.body && typeof MutationObserver === "function") {
       new MutationObserver(syncThemeContrastColors).observe(document.body, {
         attributes: true,
@@ -654,8 +1040,10 @@
       return spec.optional ? null : (ko ? "비어 있습니다" : "empty");
     }
     if (typeof v !== "number" || !isFinite(v)) return ko ? "숫자가 아닙니다" : "not a number";
-    if (spec.min !== undefined && v < spec.min) return (ko ? "최솟값 " : "min ") + spec.min;
-    if (spec.max !== undefined && v > spec.max) return (ko ? "최댓값 " : "max ") + spec.max;
+    if ((spec.min !== undefined && v < spec.min) || (spec.max !== undefined && v > spec.max)) {
+      if (spec.min !== undefined && spec.max !== undefined) return ko ? spec.min + "에서 " + spec.max + " 사이여야 합니다" : "must be " + spec.min + " to " + spec.max;
+      return spec.min !== undefined && v < spec.min ? (ko ? "최솟값 " : "min ") + spec.min : (ko ? "최댓값 " : "max ") + spec.max;
+    }
     if (Number.isInteger(spec.step) && !Number.isInteger(v)) return ko ? "정수만 입력할 수 있습니다" : "must be a whole number";
     return null;
   }
@@ -665,6 +1053,8 @@
   function settingsSaveMessage(schema, opened, current, workspaceChanged) {
     var top = ["baseUrl", "engine", "model", "mode", "permissionMode"];
     var message = { type: "desktop:saveSettings" };
+    // 이 창이 보이던 프로필 — 그사이 다른 창이 바꿨으면 호스트가 이 프로필에 적는다.
+    if (opened.activeProfileId || opened.activeProfile) message.shownProfile = opened.activeProfileId || opened.activeProfile;
     var advanced = {};
     var unset = [];
     schema.forEach(function (spec) {
@@ -733,7 +1123,7 @@
     searchBar.appendChild(advancedToggle);
     box.appendChild(searchBar);
     // 환경변수/.env 가 서버·모델을 덮고 있으면 여기 값과 실제 값이 다르다 — 아래 loadStateFromReport 뒤에 채운다 (QA BUG-002).
-    var effNote = el("div", { class: "connect-desktop-hint", style: "display:none;color:#e5a50a;font-weight:600;padding:4px 12px" });
+    var effNote = el("div", { class: "connect-desktop-hint", style: "display:none;color:var(--connect-warn,#e5a50a);opacity:1;font-weight:600;padding:4px 12px" });
     box.appendChild(effNote);
 
     // ── 카테고리 정의 (VS Code Settings 좌측 트리 구조) ──
@@ -766,8 +1156,8 @@
       { cat: "general", key: "permissions.nonInteractive.defaultAction", type: "enum", choices: enums.nonInteractiveAction || ["auto", "deny", "fail-fast"], title: ko ? "비대화형 기본 권한 동작" : "Non-interactive Default Action", desc: ko ? "사용자 입력을 받을 수 없는 환경에서 일반 권한 요청을 처리하는 방식입니다." : "Action when non-interactive.", def: "auto" },
       { cat: "general", key: "language", type: "enum", choices: enums.language || ["auto", "ko", "en"], title: ko ? "UI 언어" : "UI Language", desc: ko ? "인터페이스 표시 언어입니다." : "Interface language.", def: "auto" },
       { cat: "general", key: "outputLanguage", type: "enum", choices: enums.outputLanguage || ["auto", "ko", "en"], title: ko ? "AI 응답 언어" : "Output Language", desc: ko ? "에이전트 응답의 기본 언어입니다." : "Assistant response language.", def: "auto" },
-      { cat: "general", key: "requestTimeout", type: "number", min: 5, max: 3600, step: 1, title: ko ? "요청 타임아웃 (초)" : "Request Timeout (sec)", desc: ko ? "LLM API 요청 1회의 최대 대기 시간(초)입니다." : "Provider HTTP request timeout in seconds.", def: 120 },
-      { cat: "general", key: "maxContextFiles", type: "number", min: 1, max: 1000, step: 1, title: ko ? "최대 컨텍스트 파일 수" : "Max Context Files", desc: ko ? "컨텍스트 수집 시 포함할 최대 파일 개수입니다." : "Maximum workspace files in context.", def: 12 },
+      { cat: "general", key: "requestTimeout", type: "number", min: 5, max: 3600, step: 1, title: ko ? "요청 타임아웃 (초)" : "Request Timeout (sec)", desc: ko ? "서버가 아무 데이터도 보내지 않을 때 기다리는 시간(초)입니다. 전체 답변 시간의 한도가 아닙니다." : "How long to wait while the server sends nothing (seconds). It does not limit the whole answer.", def: 120 },
+      { cat: "general", key: "maxContextFiles", type: "number", inert: true, min: 1, max: 1000, step: 1, title: ko ? "최대 컨텍스트 파일 수" : "Max Context Files", desc: ko ? "이 설정을 쓰는 곳이 없습니다." : "Nothing uses this setting.", def: 12 },
       { cat: "general", key: "activeProfileId", type: "string", title: ko ? "활성 프로필 ID" : "Active Profile ID", desc: ko ? "profiles 목록에서 기본 활성화할 프로필 ID입니다." : "Active profile ID in profiles array.", def: "" },
       { cat: "general", key: "profiles", type: "jsonArray", title: ko ? "서버 프로필 목록 (JSON)" : "Server Profiles (JSON)", desc: ko ? "VS Code와 동일한 형식의 서버 프로필 배열입니다 (id, label, engine, baseUrl, model, apiKeyRef)." : "VS Code profiles array.", def: [] },
 
@@ -775,10 +1165,11 @@
       { cat: "generation", key: "generation.temperature", type: "number", min: 0, max: 2, step: 0.05, title: ko ? "샘플링 온도 (Temperature)" : "Temperature", desc: ko ? "낮을수록 결정적·정확한 코드를, 높을수록 다양한 응답을 생성합니다." : "Sampling temperature.", def: 0.7 },
       { cat: "generation", key: "generation.topP", type: "number", min: 0, max: 1, step: 0.05, optional: true, title: ko ? "Top-P (Nucleus Sampling)" : "Top-P", desc: ko ? "누적 확률 상한입니다. 비워 두면 요청에 싣지 않습니다." : "Nucleus sampling cutoff.", def: "" },
       { cat: "generation", key: "generation.topK", type: "number", optional: true, min: 0, max: 500, step: 1, title: ko ? "Top-K" : "Top-K", desc: ko ? "다음 토큰 후보 상위 K개만 샘플링합니다." : "Top-K sampling limit.", def: "" },
-      { cat: "generation", key: "generation.maxOutputTokens", type: "number", min: 256, max: 1000000, step: 256, title: ko ? "최대 출력 토큰" : "Max Output Tokens", desc: ko ? "응답 1회당 생성할 최대 토큰 수입니다." : "Maximum output tokens per turn.", def: 8192 },
+      { cat: "generation", key: "generation.maxOutputTokens", type: "number", optional: true, min: 256, max: 1000000, step: 256, title: ko ? "최대 출력 토큰" : "Max Output Tokens", desc: ko ? "응답 1회에 만들 최대 토큰 수입니다. 비워 두면 요청에 싣지 않아 서버 기본값을 씁니다(Anthropic 은 8192)." : "Maximum output tokens per turn. Empty = not sent, so the server default applies (8192 for Anthropic).", def: "" },
       { cat: "generation", key: "anthropic.promptCache.enabled", type: "boolean", title: ko ? "Anthropic Prompt Cache 사용" : "Enable Anthropic Prompt Cache", desc: ko ? "Anthropic 시스템 프롬프트에 ephemeral cache_control 헤더를 활성화합니다." : "Enable Anthropic prompt caching.", def: false },
       { cat: "generation", key: "anthropic.promptCache.ttl", type: "enum", choices: enums.promptCacheTtl || ["5m", "1h"], title: ko ? "Anthropic Prompt Cache TTL" : "Prompt Cache TTL", desc: ko ? "프롬프트 캐시 유지 시간(5m 또는 1h)입니다." : "Prompt cache retention TTL.", def: "5m" },
-      { cat: "generation", key: "smartRouter.enabled", type: "boolean", title: ko ? "Smart Router 활성화" : "Enable Smart Router", desc: ko ? "프롬프트 복잡도에 따라 모델을 자동 라우팅합니다." : "Route requests by complexity.", def: false },
+      { cat: "generation", key: "smartRouter.enabled", type: "boolean", needs: "smartRouter.lightModel", needsText: ko ? "둘째 모델이 비어 있어 지금은 아무 효과가 없습니다. 아래 칸에 모델 이름을 적으세요." : "No effect now: the second model below is empty. Enter a model name there.", title: ko ? "Smart Router 활성화" : "Enable Smart Router", desc: ko ? "짧은 지시의 첫 호출을 아래의 가벼운 모델로 보냅니다." : "Send the first call of a short prompt to the lighter model below.", def: false },
+      { cat: "generation", key: "smartRouter.lightModel", type: "string", optional: true, title: ko ? "둘째(가벼운) 모델" : "Second (Lighter) Model", desc: ko ? "Smart Router 가 짧은 지시(2,000 토큰 이하)의 첫 호출에 쓰는 모델 이름입니다. 지금 서버가 제공하는 모델을 적으세요. 비워 두면 Smart Router 는 아무것도 하지 않습니다." : "Model used by Smart Router for the first call of a short prompt (2,000 tokens or fewer). It must be served by the current server. Empty = Smart Router does nothing.", def: "" },
 
       // 3) 런타임 · 도구 제한
       { cat: "runtime", key: "run.confirmCritical", type: "boolean", title: ko ? "RUN 에서 네트워크·MCP 도구도 확인" : "RUN: Also Confirm Network / MCP Tools", desc: ko ? "켜면 RUN 모드가 웹 요청·MCP 도구 호출 전에도 승인 카드를 띄웁니다. 끄면(기본) 삭제·민감 파일·작업 폴더 밖·위험 명령만 묻습니다. AUTO 모드에서는 적용되지 않습니다." : "When on, RUN mode also asks before web requests and MCP tool calls. Off (default): only deletions, sensitive files, paths outside the workspace and risky commands ask. Not used in AUTO mode.", def: false },
@@ -787,11 +1178,11 @@
       { cat: "runtime", key: "runtime.maxAutoContinues", type: "number", min: 0, max: 999, step: 1, title: ko ? "최대 자동 이어가기 횟수" : "Max Auto Continues", desc: ko ? "자동 이어가기 최대 횟수입니다." : "Maximum auto-continue rounds.", def: 99 },
       { cat: "runtime", key: "runtime.firstTokenTimeoutMs", type: "number", min: 0, max: 3600000, step: 1000, title: ko ? "첫 토큰 타임아웃 (ms)" : "First Token Timeout (ms)", desc: ko ? "모델이 답을 시작할 때까지 기다리는 시간(ms)입니다. 300000 이상이면 긴 대화를 읽는 서버를 대화 크기에 맞춰 더 기다립니다(최대 30분)." : "How long to wait for the first streamed token. At 300000 or more, a server that is still reading a long conversation gets extra time for its size (up to 30 min).", def: 300000 },
       { cat: "runtime", key: "runtime.iterationDelayMs", type: "number", min: 0, max: 60000, step: 100, title: ko ? "반복 간 지연 (ms)" : "Iteration Delay (ms)", desc: ko ? "연속 루프 요청 사이의 대기 시간(ms)입니다." : "Delay between iterations (ms).", def: 0 },
-      { cat: "runtime", key: "retry.maxAttempts", type: "number", min: 1, max: 99, step: 1, title: ko ? "일시 오류 최대 재시도 횟수" : "Retry Max Attempts", desc: ko ? "네트워크·5xx 등 일시 오류 발생 시 자동 재시도 횟수입니다." : "Max retry attempts on transient errors.", def: 3 },
+      { cat: "runtime", key: "retry.maxAttempts", type: "number", min: 1, max: 99, step: 1, title: ko ? "일시 오류 최대 시도 횟수" : "Max Attempts on Transient Errors", desc: ko ? "처음 요청을 포함한 최대 시도 횟수입니다(1이면 다시 시도하지 않음). 429·503 에도 적용됩니다." : "Largest number of tries, including the first request (1 = no retry). Also applies to 429 and 503.", def: 3 },
       { cat: "runtime", key: "completionVerification.maxVerificationRetries", type: "number", min: 0, max: 99, step: 1, title: ko ? "완료 검증 최대 재시도" : "Max Verification Retries", desc: ko ? "완료 검증 실패 시 재수정 시도 횟수입니다." : "Max completion verification retries.", def: 2 },
       { cat: "runtime", key: "runtime.maxFileReadsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 read_file 호출 수" : "Max File Reads Per Run", desc: ko ? "단일 실행 내 read_file 도구 최대 호출 상한입니다." : "Cap on read_file calls per run.", def: 999 },
       { cat: "runtime", key: "runtime.maxBashCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 bash 호출 수" : "Max Bash Calls Per Run", desc: ko ? "단일 실행 내 bash 도구 최대 호출 상한입니다." : "Cap on bash calls per run.", def: 999 },
-      { cat: "runtime", key: "runtime.maxShellCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 shell 호출 수" : "Max Shell Calls Per Run", desc: ko ? "단일 실행 내 shell 도구 최대 호출 상한입니다." : "Cap on shell calls per run.", def: 999 },
+      { cat: "runtime", key: "runtime.maxShellCallsPerRun", type: "number", alias: true, min: 1, max: 999, step: 1, title: ko ? "런당 최대 shell 호출 수" : "Max Shell Calls Per Run", desc: ko ? "단일 실행 내 shell 도구 최대 호출 상한입니다." : "Cap on shell calls per run.", def: 999 },
       { cat: "runtime", key: "runtime.maxWriteFileCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 write_file 호출 수" : "Max Write File Calls Per Run", desc: ko ? "단일 실행 내 write_file 도구 최대 호출 상한입니다." : "Cap on write_file calls per run.", def: 999 },
       { cat: "runtime", key: "runtime.maxEditFileCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 edit_file 호출 수" : "Max Edit File Calls Per Run", desc: ko ? "단일 실행 내 edit_file 도구 최대 호출 상한입니다." : "Cap on edit_file calls per run.", def: 999 },
       { cat: "runtime", key: "runtime.maxPatchFileCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 patch_file 호출 수" : "Max Patch File Calls Per Run", desc: ko ? "단일 실행 내 patch_file 도구 최대 호출 상한입니다." : "Cap on patch_file calls per run.", def: 999 },
@@ -804,12 +1195,12 @@
 
       // 4) 컨텍스트 · 메모리 · 저장소
       { cat: "context", key: "contextWindow.maxTokens", type: "number", optional: true, min: 8000, max: 2000000, step: 1000, title: ko ? "컨텍스트 창 최대 토큰" : "Context Window Max Tokens", desc: ko ? "모델의 컨텍스트 창 상한 토큰 수입니다. 비워 두면 서버가 알려 주는 값을 씁니다." : "Maximum model context window tokens. Empty = ask the server.", def: "" },
-      { cat: "context", key: "contextWindow.warnThresholdRatio", type: "number", min: 0.1, max: 1, step: 0.05, title: ko ? "컨텍스트 경고 비율" : "Warn Threshold Ratio", desc: ko ? "창 사용률이 이 비율을 넘으면 경고를 표시합니다." : "Ratio triggering context window warning.", def: 0.78 },
+      { cat: "context", key: "contextWindow.warnThresholdRatio", type: "number", min: 0.1, max: 1, step: 0.05, title: ko ? "컨텍스트 경고 비율" : "Warn Threshold Ratio", desc: ko ? "창 사용률이 이 비율을 넘으면 알려 줍니다. 알리기만 하고 압축하지는 않습니다(압축 시작은 아래 '자동 압축 시작 토큰')." : "Shows a notice when the context window is this full. It does not compress (see Compact At Tokens for that).", def: 0.78 },
       { cat: "context", key: "contextWindow.compactAtTokens", type: "number", min: 0, max: 2000000, step: 1000, title: ko ? "자동 압축 시작 토큰" : "Compact At Tokens", desc: ko ? "누적 토큰이 이 값을 넘으면 자동 컨텍스트 압축을 시작합니다." : "Token count triggering compaction.", def: 0 },
-      { cat: "context", key: "contextWindow.compaction.targetRatio", type: "number", min: 0.1, max: 0.9, step: 0.05, title: ko ? "압축 목표 비율" : "Compaction Target Ratio", desc: ko ? "압축 후 컨텍스트 창 대비 목표 점유 비율입니다." : "Target ratio after compaction.", def: 0.3 },
+      { cat: "context", key: "contextWindow.compaction.targetRatio", type: "number", min: 0.1, max: 0.9, step: 0.05, title: ko ? "압축 목표 비율" : "Compaction Target Ratio", desc: ko ? "압축 후 컨텍스트 창 대비 목표 점유 비율입니다." : "Target ratio after compaction.", def: 0.55 },
       { cat: "context", key: "contextWindow.compaction.summaryMaxTokens", type: "number", min: 500, max: 100000, step: 500, title: ko ? "압축 요약 최대 토큰" : "Compaction Summary Max Tokens", desc: ko ? "압축 요약 블록 생성 시 허용할 최대 토큰 수입니다." : "Max tokens for compaction summary.", def: 20000 },
       { cat: "context", key: "contextWindow.compaction.blocks", type: "enum", inert: true, choices: enums.compactionBlocks || ["off", "auto"], title: ko ? "블록 압축 모드" : "Compaction Blocks Mode", desc: ko ? "대화 이력의 블록 단위 압축 사용 여부입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Block compaction mode. (VS Code compatibility only — not applied in Desktop)", def: "auto" },
-      { cat: "context", key: "contextStore.enabled", type: "boolean", title: ko ? "컨텍스트 저장소 (SQLite FTS5) 사용" : "Enable Context Store", desc: ko ? "압축된 이력을 SQLite FTS5 저장소에 보관하고 검색·복원합니다." : "Enable persistent FTS5 context store.", def: false },
+      { cat: "context", key: "contextStore.enabled", type: "boolean", title: ko ? "컨텍스트 저장소 (SQLite FTS5) 사용" : "Enable Context Store", desc: ko ? "AI 가 읽거나 고친 파일의 내용을 이 PC 의 데이터 폴더 context-store.db 에 보관해 다시 찾습니다. 끄면 새로 보관하지 않습니다. 이미 보관한 것은 남으며, 지우려면 모든 창을 닫고 데이터 폴더의 workspaces 아래에 있는 context-store.db 파일을 삭제하세요. 대화 기록에는 따로 남습니다." : "Keeps the contents of files the AI reads or edits in context-store.db in the data folder on this PC, to find them again. Off = nothing new is kept. What is already kept stays: to delete it, close all windows and delete context-store.db under workspaces in the data folder. The chat history keeps its own copy.", def: true },
       { cat: "context", key: "contextStore.journal.enabled", type: "boolean", title: ko ? "세션 저널 기록" : "Enable Session Journal", desc: ko ? "실행 결정·규칙·압축 이벤트를 세션 저널에 기록합니다." : "Record events to session journal.", def: true },
       { cat: "context", key: "toolOutput.gate.enabled", type: "boolean", title: ko ? "도구 출력 게이트 활성화" : "Enable Tool Output Gate", desc: ko ? "매우 큰 도구 출력을 요약 봉투로 감싸고 원문은 보관합니다." : "Gate oversized tool outputs.", def: true },
       { cat: "context", key: "memory.recall.maxInjectBytes", type: "number", min: 256, max: 200000, step: 512, title: ko ? "메모리 회상 최대 주입 바이트" : "Memory Recall Max Bytes", desc: ko ? "Notepad/ProjectMemory 에서 시스템 프롬프트에 주입할 최대 바이트 수입니다." : "Max memory bytes injected per run.", def: 16000 },
@@ -817,7 +1208,7 @@
       // 5) 출력 표시
       { cat: "visibility", key: "outputVisibility.showStatus", type: "boolean", title: ko ? "상태 메시지 표시" : "Show Status Messages", desc: ko ? "대화 화면에 내부 상태 진행 배너를 표시합니다." : "Show runtime status updates.", def: true },
       { cat: "visibility", key: "outputVisibility.showToolOutput", type: "boolean", title: ko ? "도구 원문 출력 표시" : "Show Tool Output", desc: ko ? "도구 실행 결과의 원문 출력 블록을 펼친 상태로 표시합니다." : "Show raw tool outputs in chat.", def: true },
-      { cat: "visibility", key: "outputVisibility.hideNonEssentialTasks", type: "boolean", title: ko ? "비핵심 작업 카드 숨김" : "Hide Non-Essential Tasks", desc: ko ? "완료된 보조 작업 카드를 접거나 숨겨 대화을 간결하게 유지합니다." : "Hide non-essential task cards.", def: false },
+      { cat: "visibility", key: "outputVisibility.hideNonEssentialTasks", type: "boolean", title: ko ? "비핵심 작업 카드 숨김" : "Hide Non-Essential Tasks", desc: ko ? "완료된 보조 작업 카드를 접거나 숨겨 대화를 간결하게 유지합니다." : "Hide non-essential task cards.", def: false },
       { cat: "visibility", key: "outputVisibility.hideNonEssentialMessages", type: "boolean", title: ko ? "비핵심 안내 메시지 숨김" : "Hide Non-Essential Messages", desc: ko ? "핵심 오류·승인·질문 외의 보조 안내 메시지를 숨깁니다." : "Hide non-essential notices.", def: false },
       { cat: "visibility", key: "undo.showWarnings", type: "boolean", title: ko ? "Undo 경고 메시지 표시" : "Show Undo Warnings", desc: ko ? "인코딩 손상 의심 · Undo 대상 제외 등 되돌리기 관련 경고 안내를 대화에 표시합니다. 꺼도 되돌리기 자체는 그대로 동작합니다." : "Show undo-related warnings (suspected encoding damage, files excluded from undo tracking). Undo itself keeps working when this is off.", def: true },
       { cat: "visibility", key: "ui.hideHookNotices", type: "boolean", title: ko ? "훅 실행 안내 숨김" : "Hide Hook Run Notices", desc: ko ? "명령을 시작할 때 뜨는 \"훅 실행\" 안내를 가립니다. 훅은 그대로 실행되며, 실패·시간 초과 경고는 계속 표시합니다." : "Hide the \"Running hook\" notices shown when a command starts. Hooks still run, and failure or time limit warnings are still shown.", def: true },
@@ -859,7 +1250,7 @@
 
       // 8) 훅 · Think 예산
       { cat: "hooks", key: "hooks.timeoutMs", type: "number", min: 100, max: 600000, step: 1000, title: ko ? "훅 실행 타임아웃 (ms)" : "Hooks Timeout (ms)", desc: ko ? "라이프사이클 훅 명령의 최대 실행 시간(ms)입니다." : "Lifecycle hook timeout in ms.", def: 30000 },
-      { cat: "hooks", key: "hooks.contextInjection.maxCharsPerFile", type: "number", min: 500, max: 200000, step: 1000, title: ko ? "컨텍스트 주입 파일당 최대 글자 수" : "Max Chars Per Injected File", desc: ko ? "AGENTS.md 등 주입 파일 1개당 최대 글자 수입니다." : "Max characters per injected file.", def: 20000 },
+      { cat: "hooks", key: "hooks.contextInjection.maxCharsPerFile", type: "number", optional: true, min: 500, max: 200000, step: 1000, title: ko ? "컨텍스트 주입 파일당 최대 글자 수" : "Max Chars Per Injected File", desc: ko ? "AGENTS.md 같은 지침 파일 1개당 최대 글자 수입니다. 비워 두면 작업 폴더의 파일은 20,000자, 하위 폴더에서 찾은 파일은 4,000자입니다." : "Maximum characters per instruction file such as AGENTS.md. Empty = 20,000 for the work folder files, 4,000 for files found in subfolders.", def: "" },
       { cat: "hooks", key: "hooks.contextInjection.maxTotalChars", type: "number", min: 1000, max: 500000, step: 1000, title: ko ? "컨텍스트 주입 총 최대 글자 수" : "Max Total Injected Chars", desc: ko ? "컨텍스트 주입 전체 합계 최대 글자 수입니다." : "Max total injected characters.", def: 80000 },
       { cat: "hooks", key: "hooks.contextInjection.injectReadme", type: "boolean", title: ko ? "README.md 자동 주입" : "Inject README.md", desc: ko ? "작업공간 루트의 README.md 를 시스템 프롬프트에 자동 포함합니다." : "Auto-inject workspace README.md.", def: false },
       { cat: "hooks", key: "hooks.toolOutputTruncator.maxOutputChars", type: "number", min: 1000, max: 2000000, step: 1024, title: ko ? "도구 출력 절단 임계 글자 수" : "Tool Output Truncator Max Chars", desc: ko ? "이 글자 수를 넘는 도구 출력은 요약 봉투로 절단됩니다." : "Max chars before tool output gating.", def: 20000 },
@@ -877,7 +1268,7 @@
       { cat: "mcp", key: "integrations.mcp.servers", type: "mcpServers", title: ko ? "MCP 서버 목록 (ON/OFF + JSON)" : "MCP Servers", desc: ko ? "Playwright, Filesystem, Excel, PowerPoint, REA 등 MCP 서버를 켜고 끄거나 JSON 을 편집합니다." : "Configure MCP servers list.", def: [] },
       { cat: "mcp", key: "integrations.plugins.enabled", type: "boolean", title: ko ? "플러그인 통합 활성화" : "Enable Plugins", desc: ko ? "사용자 정의 플러그인 매니페스트 및 도구를 로드합니다." : "Enable plugin loader.", def: true },
       { cat: "mcp", key: "integrations.claudeCompat.autoLoadGlobalPlugins", type: "boolean", title: ko ? "전역 Claude 플러그인·MCP 자동 로드 (~/.claude)" : "Auto-load Global Claude Plugins & MCP (~/.claude)", desc: ko ? "사용자 홈(~/.claude/plugins, ~/.claude.json)의 Claude Code 플러그인·스킬·MCP를 모든 작업공간에서 자동 활성화합니다. 끄면 로컬(.claude/, .mcp.json)만 로드해 시작 속도와 토큰 사용량을 줄입니다." : "Automatically load global ~/.claude plugins, skills, and MCP servers in every workspace. Keep off for faster startup and smaller prompts.", def: false },
-      { cat: "mcp", key: "integrations.webSearch.enabled", type: "boolean", title: ko ? "웹 검색(web_search) 활성화" : "Enable Web Search", desc: ko ? "에이전트의 web_search 도구 사용을 허용합니다." : "Allow web_search tool.", def: true },
+      { cat: "mcp", key: "integrations.webSearch.enabled", type: "boolean", title: ko ? "웹 검색(web_search) 활성화" : "Enable Web Search", desc: ko ? "AI 가 web_search 도구를 쓸 수 있게 합니다. 켜면 검색어가 인터넷의 검색 서비스로 나갑니다." : "Lets the AI use the web_search tool. When on, search words are sent to an internet search service.", def: false },
       { cat: "mcp", key: "integrations.github.enabled", type: "boolean", inert: true, title: ko ? "GitHub 통합 활성화" : "Enable GitHub Integration", desc: ko ? "GitHub 연동 기능을 활성화합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Enable GitHub integration. (VS Code compatibility only — not applied in Desktop)", def: true },
 
       // 10) Second Brain · 스킬
@@ -886,7 +1277,7 @@
       { cat: "brain", key: "secondBrain.contextInjectEnabled", type: "boolean", title: ko ? "Second Brain 자동 컨텍스트 주입" : "Second Brain Auto Context Inject", desc: ko ? "질문과 관련된 볼트 노트를 시스템 프롬프트에 자동 주입합니다." : "Inject relevant vault notes into prompts.", def: false },
       { cat: "brain", key: "secondBrain.autoIndexUsedFiles", type: "boolean", title: ko ? "사용한 파일 자동 색인" : "Auto Index Used Files", desc: ko ? "대화 중 참조한 파일을 볼트 색인에 자동 반영합니다." : "Auto-index files used during runs.", def: true },
       { cat: "brain", key: "secondBrain.retrieval.mode", type: "enum", choices: enums.secondBrainRetrievalMode || ["vectorless", "vector", "hybrid"], title: ko ? "Second Brain 검색 모드" : "Retrieval Mode", desc: ko ? "볼트 노트 검색 방식(vectorless / vector / hybrid)을 선택합니다." : "Vault retrieval algorithm.", def: "hybrid" },
-      { cat: "brain", key: "secondBrain.compile.extractEntities", type: "boolean", title: ko ? "컴파일 시 엔티티 자동 추출" : "Compile Extract Entities", desc: ko ? "OpenKbCompiler 컴파일 시 엔티티 추출을 활성화합니다." : "Extract entities during KB compilation.", def: false },
+      { cat: "brain", key: "secondBrain.compile.extractEntities", type: "boolean", inert: true, title: ko ? "컴파일 시 엔티티 자동 추출" : "Compile Extract Entities", desc: ko ? "이 설정을 쓰는 곳이 없습니다." : "Nothing uses this setting.", def: false },
       { cat: "brain", key: "secondBrain.obsidian.writeObsidianConfig", type: "boolean", title: ko ? "Obsidian 설정 파일 기록" : "Write Obsidian Config", desc: ko ? "볼트 초기화 시 .obsidian 설정을 함께 기록합니다." : "Write Obsidian config metadata.", def: true },
       { cat: "brain", key: "skills.paths", type: "stringArray", title: ko ? "추가 스킬 경로 목록 (skills.paths)" : "Skill Paths (skills.paths)", desc: ko ? "한 줄에 하나씩 SKILL.md 파일 또는 스킬 폴더 경로를 입력합니다." : "One skill file/directory path per line.", def: [] },
       { cat: "brain", key: "skills.gstack.upgradeEnabled", type: "boolean", inert: true, title: ko ? "gstack 스킬 업그레이드 허용" : "gstack Upgrade Enabled", desc: ko ? "번들 gstack 워크플로 스킬 업그레이드 확인을 허용합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Allow gstack skill upgrades. (VS Code compatibility only — not applied in Desktop)", def: true },
@@ -908,7 +1299,9 @@
     ];
     // plan/09 D-1: 엔진이 한 곳도 읽지 않는 설정(`inert: true`)은 편집기에서 숨긴다 — 켜 두면 동작할 것처럼 보이는데
     // 아무 일도 하지 않기 때문이다. 이미 저장된 값은 건드리지 않는다(저장은 바뀐 항목만 보낸다).
-    var SCHEMA = SCHEMA_ALL.filter(function (spec) { return !spec.inert; });
+    // `alias: true` 는 다른 항목과 같은 설정(엔진의 `SETTING_NAMES`)이라 숨긴다.
+    var SCHEMA = SCHEMA_ALL.filter(function (spec) { return !spec.inert; }).filter(function (spec) { return !spec.alias; });
+    SCHEMA_ALL.forEach(function (spec) { settingTitles[spec.key] = spec.title; });
 
     // 현재 값 상태 맵 (UI와 JSON 편집기 간 단일 진실 원천)
     var state = {};
@@ -919,12 +1312,20 @@
           return;
         }
         var raw = getByPath(src, spec.key, undefined);
+        // 파일에 모드가 없으면 엔진이 쓰는 값(환경 변수 · .env)을 보인다. 빈 글은 적어 둔 값을 쓸 수 없다는 뜻이다.
+        if (raw === undefined && (spec.key === "mode" || spec.key === "permissionMode")) raw = (src._effective || {})[spec.key];
         if (raw === undefined) {
           state[spec.key] = Array.isArray(spec.def) ? spec.def.slice() : spec.def;
         } else {
-          state[spec.key] = raw;
+          state[spec.key] = canonicalChoice(spec, raw);
         }
       });
+    }
+    /** 엔진은 선택 항목의 대소문자와 앞뒤 공백을 가리지 않는다 — 같은 값이면 목록의 글자로 바꾼다. */
+    function canonicalChoice(spec, value) {
+      if (spec.type !== "enum" || typeof value !== "string") return value;
+      var same = (spec.choices || []).filter(function (c) { return String(c).toLowerCase() === value.trim().toLowerCase(); });
+      return same.length ? same[0] : value;
     }
     loadStateFromReport(report);
     var effNow = report._effective;
@@ -1010,6 +1411,7 @@
           agentsState.profiles = Array.isArray(data.profiles) ? data.profiles : [];
           agentsState.appServer = data.appServer || {};
           agentsState.availableMcpServers = Array.isArray(data.availableMcpServers) ? data.availableMcpServers : [];
+          agentsState.builtins = Array.isArray(data.builtinAgents) ? data.builtinAgents : [];
           agentsState.agentCards = (data.agentCards && typeof data.agentCards === "object") ? data.agentCards : {};
           agentsState.recentA2aTasks = Array.isArray(data.recentA2aTasks) ? data.recentA2aTasks : [];
           agentsState.dirty = false;
@@ -1030,6 +1432,7 @@
             var nextMsg = pendingSettingsMessage;
             pendingSettingsMessage = null;
             if (!post(nextMsg)) {
+              closingAfterSettingsSave = false;
               var svBtn = modal && modal.querySelector(".connect-vsc-footer .primary");
               if (svBtn) svBtn.disabled = false;
               setStatus(TEXT.noHost, true);
@@ -1038,8 +1441,11 @@
           }
           setStatus(ko ? "에이전트 · MCP · A2A 설정이 저장되었습니다." : "Agents & A2A configuration saved.", false);
         } else {
+          // 다른 창이 먼저 저장해 거절됐으면 새 값을 받아 둔다 — 한 번 더 누르면 덮어쓴다.
+          if (res && typeof res.savedRevision === "string" && agentsState.config) agentsState.config.savedRevision = res.savedRevision;
           var wasFullSave = !!pendingSettingsMessage;
           pendingSettingsMessage = null;
+          closingAfterSettingsSave = false;
           var saveBtn = modal && modal.querySelector(".connect-vsc-footer .primary");
           if (saveBtn) saveBtn.disabled = false;
           if (wasFullSave && activeCat !== "agents") {
@@ -1108,7 +1514,8 @@
       SCHEMA.forEach(function (spec) {
         if (spec.key === "workspace" || spec.key === "apiKey") return;
         var v = state[spec.key];
-        if (v === "" && spec.optional) return;
+        // 고르지 않은 선택 항목(적힌 값을 쓸 수 없음)도 뺀다 — 넣으면 다시 읽을 때 잘못된 값이라며 거절한다.
+        if (v === "" && (spec.optional || spec.type === "enum" && (spec.choices || []).indexOf("") < 0)) return;
         settingsObj[spec.key] = v;
       });
       return {
@@ -1117,6 +1524,38 @@
         exportedAt: new Date().toISOString(),
         settings: settingsObj
       };
+    }
+
+    // 글이 JSON 이 아닌 것과, JSON 이지만 값이 잘못된 것을 가려 말한다.
+    function jsonProblem(err) {
+      var what = err instanceof SyntaxError ? (ko ? "JSON 구문 오류: " : "Invalid JSON: ") : (ko ? "설정 값 오류: " : "Invalid setting: ");
+      return what + err.message;
+    }
+
+    /** 파일에 설정 화면이 담지 못하는 항목이 있거나, 담을 수 있는 항목이 하나도 없는가. */
+    function hasSettingsOutsideForm(rawText) {
+      var parsed = JSON.parse(rawText.replace(/^\uFEFF/, ""));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+      var src = (parsed.type === "connect-code-settings" && parsed.settings && typeof parsed.settings === "object")
+        ? parsed.settings
+        : (parsed.connectCode && typeof parsed.connectCode === "object" ? parsed.connectCode : parsed);
+      var found = 0;
+      var outside = false;
+      (function walk(obj, prefix) {
+        Object.keys(obj).forEach(function (k) {
+          var full = (prefix ? prefix + "." : "") + k.replace(/^connectCode\./, "");
+          if (SCHEMA.some(function (s) { return s.key === full; })) {
+            if (full === "workspace" || full === "apiKey") outside = true;
+            else found += 1;
+          } else if (obj[k] && typeof obj[k] === "object" && !Array.isArray(obj[k]) &&
+                     SCHEMA.some(function (s) { return s.key.indexOf(full + ".") === 0; })) {
+            walk(obj[k], full);
+          } else {
+            outside = true;
+          }
+        });
+      })(src, "");
+      return outside || !found;
     }
 
     function applyJsonTextToState(rawText) {
@@ -1160,7 +1599,7 @@
       var knownExact = { activeProfile: true, activeProfileId: true, mcpServers: true, recentWorkspaces: true, theme: true };
       SCHEMA.forEach(function (spec) { knownExact[spec.key] = true; });
       // 숨긴(inert) 설정도 이미 저장돼 있을 수 있다 — 가져오기에서 "알 수 없는 키"로 거부하지 않는다.
-      SCHEMA_ALL.forEach(function (spec) { if (spec.inert) knownExact[spec.key] = true; });
+      SCHEMA_ALL.forEach(function (spec) { if (spec.inert || spec.alias) knownExact[spec.key] = true; });
       function collectLeafKeys(obj, prefix, out) {
         if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
         Object.keys(obj).forEach(function (k) {
@@ -1185,28 +1624,32 @@
       }
       SCHEMA.forEach(function (spec) {
         if (spec.key === "workspace" || spec.key === "apiKey") return;
-        var v = getByPath(merged, spec.key, undefined);
+        var v = canonicalChoice(spec, getByPath(merged, spec.key, undefined));
         if (v === undefined) return;
         if (spec.type === "boolean" && typeof v !== "boolean") {
-          throw new Error(spec.key + (ko ? ": boolean 값이 필요합니다." : ": expected boolean."));
+          throw new Error(named(spec) + (ko ? ": true 또는 false 여야 합니다." : ": must be true or false."));
         }
         if (spec.type === "number" && v !== "") {
           if (typeof v !== "number" || !isFinite(v)) {
-            throw new Error(spec.key + (ko ? ": 숫자 값이 필요합니다." : ": expected finite number."));
+            throw new Error(named(spec) + (ko ? ": 숫자여야 합니다." : ": must be a number."));
           }
           var prob = numberProblem(spec, v);
-          if (prob) throw new Error(spec.key + ": " + prob);
+          if (prob) throw new Error(named(spec) + ": " + prob);
         }
         if (spec.type === "enum" && Array.isArray(spec.choices) && spec.choices.indexOf(v) < 0) {
-          throw new Error(spec.key + (ko ? ": 허용되지 않은 값입니다: " : ": invalid enum value: ") + String(v));
+          throw new Error(named(spec) + (ko ? ": 허용 값은 " + spec.choices.join(", ") + " 입니다. 지금 값: " : ": allowed: " + spec.choices.join(", ") + ". Got: ") + String(v));
         }
         if ((spec.type === "jsonArray" || spec.type === "mcpServers" || spec.type === "stringArray") && !Array.isArray(v)) {
-          throw new Error(spec.key + (ko ? ": 배열이어야 합니다." : ": expected array."));
+          throw new Error(named(spec) + (ko ? ": 배열([ … ])이어야 합니다." : ": must be an array."));
         }
         state[spec.key] = v;
       });
     }
 
+    function named(spec) { return spec.title + " (" + spec.key + ")"; }
+
+    // 다른 칸의 값에 따라 달라지는 안내 — 어느 칸이 바뀌어도 다시 본다.
+    var liveNotes = [];
     function buildControl(spec, cardEl) {
       var wrap = el("div", {
         class: "connect-vsc-control" + ((spec.type === "mcpServers" || spec.type === "jsonArray" || spec.type === "stringArray" || spec.type === "workspace") ? " is-wide" : "")
@@ -1214,6 +1657,7 @@
       function syncMod() {
         var mod = spec.key === "apiKey" ? Boolean(state[spec.key]) : !deepEqual(state[spec.key], spec.def);
         cardEl.classList.toggle("is-modified", mod);
+        liveNotes.forEach(function (refresh) { refresh(); });
       }
       if (spec.type === "boolean") {
         var lbl = el("label", { class: "connect-desktop-check" });
@@ -1226,8 +1670,22 @@
         lbl.appendChild(cb);
         lbl.appendChild(el("span", {}, spec.desc));
         wrap.appendChild(lbl);
+        if (spec.needs) {
+          var need = el("div", { class: "connect-desktop-hint", style: "margin-top:3px;color:#e5a23b" }, spec.needsText);
+          var showNeed = function () {
+            need.style.display = state[spec.key] && !state[spec.needs] ? "" : "none";
+          };
+          showNeed();
+          liveNotes.push(showNeed);
+          wrap.appendChild(need);
+        }
       } else if (spec.type === "enum") {
         var sel = select(spec.choices || [], String(state[spec.key] !== undefined ? state[spec.key] : spec.def));
+        if (state[spec.key] === "" && (spec.choices || []).indexOf("") < 0) {
+          var none = el("option", { value: "" }, ko ? "(적힌 값을 쓸 수 없음 — 고르세요)" : "(unusable value — choose one)");
+          sel.insertBefore(none, sel.firstChild);
+          sel.value = "";
+        }
         sel.addEventListener("change", function () {
           state[spec.key] = sel.value;
           syncMod();
@@ -1352,7 +1810,7 @@
           list.forEach(function (srv, idx) {
             var ql = el("label", { class: "connect-desktop-check" });
             var qcb = el("input", { type: "checkbox" });
-            qcb.checked = srv && srv.enabled !== false;
+            qcb.checked = srv && srv.enabled !== false && !(srv.enabled === undefined && srv.disabled === true);
             qcb.addEventListener("change", function () {
               try {
                 var parsed = JSON.parse(jta.value);
@@ -1375,7 +1833,7 @@
             var p = JSON.parse(jta.value);
             if (!Array.isArray(p)) {
               invalidJson[spec.key] = ko ? "배열이어야 합니다" : "must be an array";
-              setStatus(spec.key + (ko ? ": JSON 배열이어야 합니다." : ": must be a JSON array."), true);
+              setStatus(spec.title + (ko ? ": JSON 배열이어야 합니다." : ": must be a JSON array."), true);
               return;
             }
             delete invalidJson[spec.key];
@@ -1405,7 +1863,7 @@
             }
           } catch (e) {
             invalidJson[spec.key] = e.message;
-            setStatus(spec.key + " JSON 오류: " + e.message, true);
+            setStatus(spec.title + (ko ? " — JSON 형식이 틀렸습니다: " : " — invalid JSON: ") + e.message, true);
           }
         });
         wrap.appendChild(jta);
@@ -1574,7 +2032,7 @@
           : (a2aSrv.error ? ("✕ " + a2aSrv.error) : (ko ? "중지됨" : "Stopped"));
         var a2aBadge = el("span", {
           class: "connect-desktop-badge" + (a2aSrv.running ? "" : " is-muted"),
-          style: a2aSrv.error ? "color:#f87171" : ""
+          style: a2aSrv.error ? "color:var(--connect-err,#f87171)" : ""
         }, a2aBadgeText);
         pRow.appendChild(a2aBadge);
       }
@@ -1650,6 +2108,11 @@
           var delBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, "✕");
           delBtn.title = ko ? "삭제" : "Delete";
           delBtn.addEventListener("click", function () {
+            // 관리 창과 같은 물음 — 말없이 지우지 않는다 (49차 BUG-099).
+            var builtin = (agentsState.builtins || []).some(function (b) { return String(b.id).toLowerCase() === String(ag.id).toLowerCase(); });
+            if (!window.confirm(ko
+              ? "'" + (ag.name || ag.id) + "' 에이전트를 삭제할까요? 저장해야 반영됩니다." + (builtin ? "\n기본 에이전트는 '3단 상세 편집 창'의 '기본 에이전트 되살리기'로 다시 넣을 수 있습니다." : "")
+              : "Delete the agent '" + (ag.name || ag.id) + "'? It takes effect when you save." + (builtin ? "\nA built-in agent can be brought back with 'Restore built-in agents' in the 3-pane editor." : ""))) return;
             subs.splice(entry.index, 1);
             agentsState.dirty = true;
             renderAgentsSettingsPanel();
@@ -2021,7 +2484,7 @@
           applyJsonTextToState(jsonArea.value);
           setStatus("", false);
         } catch (err) {
-          setStatus((ko ? "JSON 구문 오류: " : "Invalid JSON: ") + err.message, true);
+          setStatus(jsonProblem(err), true);
           jsonMode = true;
           return;
         }
@@ -2044,7 +2507,7 @@
         renderList();
         setStatus(ko ? "JSON 내용을 UI 설정에 반영했습니다. 저장을 누르면 적용됩니다." : "Applied JSON to UI. Click Save to persist.", false);
       } catch (err) {
-        setStatus((ko ? "JSON 구문 오류: " : "Invalid JSON: ") + err.message, true);
+        setStatus(jsonProblem(err), true);
       }
     });
 
@@ -2056,6 +2519,14 @@
       reader.onload = function () {
         var raw = String(reader.result || "");
         try {
+          // 이 화면에 없는 항목(프로필 · 사고 수준 등)이 든 파일은 가져오기 미리 보기로 넘긴다(49차 BUG-050).
+          if (hasSettingsOutsideForm(raw)) {
+            if (modalUnsavedLabel && modalUnsavedLabel() && !window.confirm(ko
+              ? "저장하지 않은 설정 변경이 있습니다. 버리고 파일 가져오기로 넘어갈까요?"
+              : "You have unsaved changes. Discard them and import the file?")) return;
+            openImportSettings(raw);
+            return;
+          }
           applyJsonTextToState(raw);
           if (jsonMode) {
             jsonArea.value = JSON.stringify(buildExportJsonObject(), null, 2);
@@ -2108,7 +2579,7 @@
         try {
           applyJsonTextToState(jsonArea.value);
         } catch (err) {
-          setStatus((ko ? "JSON 구문 오류: " : "Invalid JSON: ") + err.message, true);
+          setStatus(jsonProblem(err), true);
           return;
         }
       }
@@ -2124,7 +2595,7 @@
         }
       });
       Object.keys(invalidJson).forEach(function (key) {
-        problems.push(key + " — " + invalidJson[key]);
+        problems.push(settingName(key) + " — " + invalidJson[key]);
         if (!firstBadKey) firstBadKey = key;
       });
       if (problems.length) {
@@ -2189,6 +2660,16 @@
     searchIn.focus();
   }
 
+  // 호스트는 설정 키로 말한다 — 화면에 보이는 이름으로 바꾼다 (49차 BUG-106).
+  var settingTitles = {};
+  function settingName(key) { return settingTitles[key] || key; }
+  function namedRejection(text) {
+    var m = /^([A-Za-z][\w.]*)=(.*?)( \([^()]*(\([^()]*\)[^()]*)*\))?$/.exec(String(text));
+    if (!m) return String(text);
+    if (m[1] === "unset") return settingName(m[2]) + (ko ? " (비우지 못했습니다)" : " (could not be cleared)");
+    return settingName(m[1]) + ": " + (m[2] || (ko ? "(비어 있음)" : "(empty)")) + (m[3] || "");
+  }
+
   function settingsSaved(result) {
     result = result || {};
     var rejected = result.rejected || [];
@@ -2198,9 +2679,25 @@
     // H-5: 가져오기 확인 창(`confirmImport`)은 위험 가져오기에서 확인 단추가 `.primary` 가 아니라(`danger`)
     // 거부된 뒤에도 영구 비활성으로 남았다 — 결과가 돌아오면 이 창의 모든 단추를 다시 켠다.
     Array.prototype.forEach.call(modal.querySelectorAll(".connect-desktop-actions button"), function (b) { b.disabled = false; });
+    // `ignored:<키>` 는 저장에 실패한 것이 아니라 가져온 파일에서 건너뛴 항목이다.
+    var skipped = [];
+    rejected = rejected.filter(function (item) {
+      var key = /^ignored:([\s\S]*)$/.exec(String(item));
+      if (key) skipped.push(settingName(key[1]));
+      return !key;
+    });
+    var skippedText = skipped.length ? (ko ? "쓸 수 없어 건너뛴 항목: " : "Skipped, cannot be used: ") + skipped.join(", ") : "";
+    if (!rejected.length && skipped.length) {
+      closingAfterSettingsSave = false;
+      if (settingsChanged && settingsRebase) settingsRebase();
+      if (settingsChanged) settingsRebase = null;
+      setStatus(TEXT.saved + " " + skippedText, false);
+      if (statusEl && statusEl.scrollIntoView) statusEl.scrollIntoView({ block: "nearest" });
+      return;
+    }
     if (rejected.length) {
       closingAfterSettingsSave = false;
-      setStatus(TEXT.rejected + rejected.join(", "), true);
+      setStatus(TEXT.rejected + rejected.map(namedRejection).join(", ") + (skippedText ? " · " + skippedText : ""), true);
       if (statusEl && statusEl.scrollIntoView) statusEl.scrollIntoView({ block: "nearest" });
       return;
     }
@@ -2223,7 +2720,8 @@
   // ── 2. 설정 가져오기 모달 (원본 importSettingsCommand) ────────────────────
   // BUG-101: 가져오기는 먼저 무엇이 바뀌는지(특히 권한 모드 상승과, 그 자리에서 프로그램을
   // 실행하게 되는 MCP 서버) 보여주고, 사용자가 확인을 눌러야 실제로 적용한다.
-  function openImportSettings() {
+  /** `preset` 이 있으면 그 내용으로 바로 미리 보기를 청한다(설정 화면의 "JSON 파일 불러오기"). */
+  function openImportSettings(preset) {
     var shell = createModalShell(ko ? "설정 가져오기" : "Import Settings");
     var body = el("div", { class: "connect-desktop-form" });
     var form = el("form", { class: "connect-desktop-form", style: "gap:12px" });
@@ -2268,6 +2766,12 @@
     importShown = shell.backdrop;
     importShown.connectImportBody = body;
     importShown.connectImportForm = form;
+    if (typeof preset === "string") {
+      area.value = preset;
+      apply.disabled = true;
+      setStatus(ko ? "확인하는 중…" : "Checking…", false);
+      post({ type: "desktop:importSettings", content: preset });
+    }
     // LB-5(코드감사 2026-12-02 2차): 붙여넣은 JSON 이 Esc/배경클릭/취소로 바로 사라졌다 —
     // closeGuard 가 없었다.
     closeGuard = function () {
@@ -2283,6 +2787,7 @@
     var body = importShown.connectImportBody;
     body.innerHTML = "";
     var listOf = function (value) { return Array.isArray(value) ? value : []; };
+    var wholeCommand = "display:block;max-height:none;overflow:visible;white-space:pre-wrap";
     var permChange = preview.permissionChange;
     var modeChange = preview.modeChange;
     var serverChange = preview.serverChange;
@@ -2293,13 +2798,14 @@
     var mcpRemoved = listOf(preview.mcpRemoved);
     var mcpTurnedOff = listOf(preview.mcpTurnedOff);
     var emptied = listOf(preview.emptiedSecrets);
+    var runChanges = listOf(preview.runChanges);
     var changedSettings = listOf(preview.changedSettings);
     var danger = Boolean(permChange || modeChange || serverChange || mcpSwitch) ||
       profileChanges.some(function (p) { return p.from; }) ||
-      profilesRemoved.length + mcpChanges.length + mcpRemoved.length + mcpTurnedOff.length + emptied.length > 0;
+      profilesRemoved.length + mcpChanges.length + mcpRemoved.length + mcpTurnedOff.length + emptied.length + runChanges.length > 0;
 
     if (danger) {
-      body.appendChild(el("div", { class: "connect-desktop-banner", style: "border:1px solid #f2b84b;color:#f2b84b" },
+      body.appendChild(el("div", { class: "connect-desktop-banner", style: "border:1px solid #f2b84b;color:var(--connect-warn,#f2b84b)" },
         ko ? "⚠ 아래 내용을 확인하세요 — 가져오면 바로 적용됩니다." : "⚠ Review this before importing — it applies immediately."
       ));
     }
@@ -2323,19 +2829,19 @@
       var toUrl = serverChange.to || (ko ? "(없음)" : "(none)");
       body.appendChild(el("div", { class: "connect-desktop-status is-error" },
         ko
-          ? ("모델 서버 주소가 '" + fromUrl + "' → '" + toUrl + "' 로 바뀝니다. 대화 내용과 API 키가 이 주소로 갑니다.")
-          : ("The model server changes from '" + fromUrl + "' to '" + toUrl + "'. Your conversations and API key go to this address.")
+          ? ("모델 서버 주소가 '" + fromUrl + "' → '" + toUrl + "' 로 바뀝니다. 대화 내용이 이 주소로 갑니다.")
+          : ("The model server changes from '" + fromUrl + "' to '" + toUrl + "'. Your conversations go to this address.")
       ));
     }
-    // 이름이 같은 프로필의 주소가 바뀌면 그 이름으로 저장한 API 키가 새 주소로 간다. 새로 생기는 프로필은 `from` 이 비어 있다.
+    // 이름이 같은 프로필의 주소가 바뀌면 그 이름으로 저장한 API 키는 새 주소로 가지 않는다. 새로 생기는 프로필은 `from` 이 비어 있다.
     profileChanges.forEach(function (p) {
       var name = "'" + (p.name || "?") + "'";
       var address = p.to || (ko ? "(없음)" : "(none)");
       body.appendChild(el("div", { class: p.from ? "connect-desktop-status is-error" : "connect-desktop-hint" },
         p.from
           ? (ko
-            ? ("서버 프로필 " + name + " 의 주소가 '" + p.from + "' → '" + address + "' 로 바뀝니다. 이 프로필에 저장한 API 키가 이 주소로 갑니다.")
-            : ("Server profile " + name + " changes from '" + p.from + "' to '" + address + "'. The API key saved for this profile goes to this address."))
+            ? ("서버 프로필 " + name + " 의 주소가 '" + p.from + "' → '" + address + "' 로 바뀝니다. 이 프로필에 저장한 API 키는 새 주소로 보내지 않으니, 필요하면 다시 입력하세요.")
+            : ("Server profile " + name + " changes from '" + p.from + "' to '" + address + "'. The API key saved for this profile is not sent to the new address; enter it again if needed."))
           : ((ko ? "새 서버 프로필 " : "New server profile ") + name + " — " + address)
       ));
     });
@@ -2371,11 +2877,35 @@
         row.appendChild(el("strong", {}, s.name || "(unnamed)"));
         row.appendChild(el("span", { class: "connect-desktop-badge is-muted" }, s.transport || "stdio"));
         card.appendChild(row);
-        card.appendChild(el("div", { class: "connect-desktop-hint connect-mcp-cmd" }, s.detail || ""));
+        // 가져오기 전에는 명령을 끝까지 보인다 — 목록 화면의 세 줄 줄임을 끈다.
+        card.appendChild(el("div", { class: "connect-desktop-hint connect-mcp-cmd", style: wholeCommand }, s.detail || ""));
         var extra = [];
-        if (s.hasEnv) extra.push(ko ? "환경 변수 포함" : "has env vars");
-        if (s.hasHeaders) extra.push(ko ? "요청 헤더 포함" : "has headers");
+        if (s.hasEnv) extra.push((ko ? "환경 변수: " : "Env vars: ") + listOf(s.envNames).join(", "));
+        if (s.hasHeaders) extra.push((ko ? "요청 헤더: " : "Headers: ") + listOf(s.headerNames).join(", "));
         if (extra.length) card.appendChild(el("div", { class: "connect-desktop-hint" }, extra.join(" · ")));
+        body.appendChild(card);
+      });
+    }
+    // 승인 없이 실행되는 것 — 설정 이름이 아니라 명령 · 경로 자체를 보인다.
+    if (runChanges.length) {
+      body.appendChild(el("div", { class: "connect-desktop-section-head" },
+        ko ? "가져오면 승인 없이 실행되는 명령 · 경로" : "Commands and paths that will run without asking"
+      ));
+      var runLabels = {
+        "verification.commands": ko ? "작업을 마친 뒤 실행하는 검증 명령" : "Check commands run after a task",
+        "workspace": ko ? "새 작업 폴더 (그 폴더의 훅과 MCP 서버가 실행될 수 있습니다)" : "New work folder (its hooks and MCP servers can run)",
+        "integrations.plugins.paths": ko ? "플러그인 폴더 (그 안의 훅이 실행됩니다)" : "Plugin folders (their hooks run)",
+        "skills.paths": ko ? "스킬 폴더 (그 안의 MCP 서버가 실행됩니다)" : "Skill folders (their MCP servers run)",
+        "tools.requireExecApproval": ko ? "훅 · MCP 실행 전 승인 받기를 끕니다" : "Turns off approval before hooks and MCP servers run"
+      };
+      runChanges.forEach(function (change) {
+        var card = el("div", { class: "connect-desktop-card" });
+        card.appendChild(el("strong", {}, runLabels[change.setting] || change.setting));
+        if (change.setting !== "tools.requireExecApproval") {
+          listOf(change.items).forEach(function (item) {
+            card.appendChild(el("div", { class: "connect-desktop-hint connect-mcp-cmd", style: wholeCommand }, String(item)));
+          });
+        }
         body.appendChild(card);
       });
     }
@@ -2386,7 +2916,13 @@
         emptied.map(function (s) { return s.server + ": " + (s.keys || []).join(", "); }).join(" / ")
       ));
     }
-    // 위에서 따로 말하지 않은 변경(검증 명령 · 플러그인 경로 · 자동 승인 등)도 이름은 모두 보인다.
+    var ignored = listOf(preview.ignored);
+    if (ignored.length) {
+      body.appendChild(el("div", { class: "connect-desktop-status is-error" },
+        (ko ? "가져오지 않는 항목 — " : "These items are not imported — ") + ignored.join(", ")
+      ));
+    }
+    // 위에서 따로 말하지 않은 변경(자동 승인 등)도 이름은 모두 보인다.
     body.appendChild(el("div", { class: "connect-desktop-hint" },
       changedSettings.length
         ? (ko ? "바뀌는 설정 (" : "Settings that change (") + changedSettings.length + ") — " + changedSettings.join(", ")
@@ -2433,6 +2969,22 @@
     }
   }
 
+  /* 저장 · 전환 뒤 창을 다시 그릴 때 그 사이에 쓰던 프로필 칸을 옮긴다(49차 BUG-101). */
+  var profileDraft = null;
+
+  /* 서버 주소로 쓸 수 없는 이유 — 호스트도 같은 것을 거절한다. */
+  function serverUrlProblem(url) {
+    if (/^stub:\/\//.test(url)) return "";
+    if (!/^https?:\/\//i.test(url)) return ko ? "http:// 또는 https:// 로 시작해야 합니다." : "Start the address with http:// or https://.";
+    if (/\s/.test(url)) return ko ? "주소에 빈칸이 있습니다." : "The address contains a space.";
+    try {
+      if (/^https?:\/\/[\/:?#]/i.test(url) || !new URL(url).hostname) return ko ? "서버 이름(호스트)이 없습니다." : "The host name is missing.";
+    } catch (_e) {
+      return ko ? "주소 형식이 아닙니다. 서버 이름과 포트 번호(1~65535)를 확인해 주세요." : "Not a valid address: check the host name and port (1-65535).";
+    }
+    return "";
+  }
+
   function openProfiles(report) {
     report = report || {};
     // 저장 · 전환 뒤의 갱신은 사용자가 창을 닫았으면 버린다 (BUG-802).
@@ -2447,6 +2999,7 @@
     var enums = report._enums || {};
     var availableModels = Array.isArray(report.availableModels) ? report.availableModels : [];
     var editingOriginal = null;
+    var draft = report.onlyIfOpen && profileDraft ? profileDraft() : null;
 
     var shell = createModalShell(ko ? "서버 프로필 관리" : "Server Profiles");
     var wrap = el("div", { class: "connect-desktop-form" });
@@ -2465,9 +3018,9 @@
         (activeObj.model ? " · " + activeObj.model : "")
       ));
       var eff = report.effective;
-      if (eff && eff.baseUrl && (eff.baseUrl !== activeObj.baseUrl || (eff.model || "") !== (activeObj.model || ""))) {
+      if (report.overridden && eff && eff.baseUrl && (eff.baseUrl !== activeObj.baseUrl || (eff.model || "") !== (activeObj.model || ""))) {
         // 환경변수 · 공유 .env 가 프로필을 덮고 있다 — 실제로 쓰는 서버를 말한다 (35차 QA BUG-044).
-        bLeft.appendChild(el("div", { class: "connect-desktop-hint", style: "color:#e5a50a;font-weight:600" },
+        bLeft.appendChild(el("div", { class: "connect-desktop-hint", style: "color:var(--connect-warn,#e5a50a);opacity:1;font-weight:600" },
           (ko ? "⚠ 환경변수/.env 가 프로필을 덮어써 실제로는 이 서버를 씁니다: " : "⚠ Environment variables / .env override the profile; the engine really uses: ") +
           (eff.engine || "openai-compat") + " · " + eff.baseUrl + (eff.model ? " · " + eff.model : "")
         ));
@@ -2512,6 +3065,7 @@
       return [pName.value, pEngine.value, pUrl.value, pModel.value, pKey.value, pApplyCheck.checked].join("\u0000");
     }
     var openedFormState = formState();
+    var sentFormState = null;
 
     function resetFormToAdd() {
       editingOriginal = null;
@@ -2559,12 +3113,15 @@
       if (isAct) {
         titleRow.appendChild(el("span", { class: "connect-desktop-badge" }, ko ? "적용 중" : "Active"));
       }
-      if (p.hasDedicatedKey) {
+      if (p.keyForOtherServer) {
+        titleRow.appendChild(el("span", { class: "connect-desktop-badge is-muted", style: "font-size:10.5px" },
+          ko ? "저장한 키는 예전 주소용 — 다시 입력 필요" : "Saved key is for the old address — enter it again"));
+      } else if (p.hasDedicatedKey) {
         titleRow.appendChild(el("span", { class: "connect-desktop-badge", style: "font-size:10.5px;opacity:.9" }, ko ? "🔑 전용 키 저장됨" : "🔑 Dedicated Key"));
       } else if (p.hasApiKey) {
         titleRow.appendChild(el("span", { class: "connect-desktop-badge is-muted", style: "font-size:10.5px" }, ko ? "🔑 공용 키 사용" : "🔑 Shared Key"));
       } else {
-        titleRow.appendChild(el("span", { class: "connect-desktop-badge is-muted", style: "font-size:10.5px;opacity:.65" }, ko ? "키 미설정" : "No Key"));
+        titleRow.appendChild(el("span", { class: "connect-desktop-badge is-muted", style: "font-size:10.5px" }, ko ? "키 미설정" : "No Key"));
       }
       info.appendChild(titleRow);
       info.appendChild(el("div", { class: "connect-desktop-hint" },
@@ -2588,7 +3145,7 @@
         var delBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
         delBtn.addEventListener("click", function () {
           var question = ko
-            ? "서버 프로필 '" + p.name + "' 을(를) 삭제할까요?\n이 프로필에 저장한 API 키도 함께 지워집니다."
+            ? "'" + p.name + "' 서버 프로필을 삭제할까요?\n이 프로필에 저장한 API 키도 함께 지워집니다."
             : "Delete the server profile '" + p.name + "'?\nThe API key saved for it is removed too.";
           if (!window.confirm(question)) return;
           post({ type: "desktop:deleteProfile", name: p.name });
@@ -2599,6 +3156,24 @@
       card.appendChild(top);
       wrap.appendChild(card);
     });
+
+    // 공용 키는 여기에서 보고 지운다(49차 BUG-013).
+    if (report.sharedKey) {
+      var servers = (report.sharedKey.servers || []).join(", ");
+      var sharedRow = el("div", { class: "connect-desktop-row-inline" });
+      sharedRow.appendChild(el("div", { class: "connect-desktop-hint", style: "flex:1 1 auto" },
+        (ko ? "공용 API 키가 저장돼 있습니다. " : "A shared API key is stored. ") +
+        (servers
+          ? (ko ? "이 서버에만 보냅니다: " : "It is sent only to: ") + servers
+          : (ko ? "전용 키가 없는 서버에 쓰입니다." : "Used for servers without their own key."))));
+      var dropShared = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "공용 키 지우기" : "Remove Shared Key");
+      dropShared.addEventListener("click", function () {
+        if (!window.confirm(ko ? "저장한 공용 API 키를 지울까요?" : "Remove the stored shared API key?")) return;
+        post({ type: "desktop:removeSharedKey" });
+      });
+      sharedRow.appendChild(dropShared);
+      wrap.appendChild(sharedRow);
+    }
 
     // 추가 / 수정 폼
     var formSec = el("form", { class: "connect-desktop-section" });
@@ -2663,8 +3238,9 @@
 
     testConnBtn.addEventListener("click", function () {
       var u = pUrl.value.trim();
-      if (!u) {
-        connStatusEl.textContent = ko ? "✗ 서버 주소를 먼저 입력하세요." : "✗ Enter a server URL first.";
+      var problem = u ? serverUrlProblem(u) : (ko ? "서버 주소를 먼저 입력하세요." : "Enter a server URL first.");
+      if (problem) {
+        connStatusEl.textContent = "✗ " + problem;
         connStatusEl.className = "connect-desktop-status is-error";
         connStatusEl.style.color = "";
         return;
@@ -2771,6 +3347,13 @@
         setStatus(ko ? "프로필 이름을 입력하세요." : "Enter a profile name.", true);
         return;
       }
+      var badUrl = serverUrlProblem(pUrl.value.trim());
+      if (badUrl) {
+        setStatus(badUrl, true);
+        pUrl.focus();
+        return;
+      }
+      sentFormState = formState();
       var payload = {
         name: nm,
         engine: pEngine.value,
@@ -2792,6 +3375,24 @@
     shell.box.appendChild(wrap);
     mountModal(shell);
     activeProfileModels = renderAvailableModels;
+    var inputs = { name: pName, engine: pEngine, url: pUrl, model: pModel, key: pKey };
+    profileDraft = function () {
+      // 보낸 그대로면 저장된 것이다 — 옮기지 않는다.
+      if (formState() === openedFormState || formState() === sentFormState) return null;
+      var values = { editing: editingOriginal, apply: pApplyCheck.checked, focus: "" };
+      Object.keys(inputs).forEach(function (k) {
+        values[k] = inputs[k].value;
+        if (document.activeElement === inputs[k]) values.focus = k;
+      });
+      return values;
+    };
+    if (draft) {
+      var edited = profiles.filter(function (p) { return p.name === draft.editing; })[0];
+      if (edited) startEditProfile(edited);
+      Object.keys(inputs).forEach(function (k) { inputs[k].value = draft[k]; });
+      pApplyCheck.checked = draft.apply;
+      if (draft.focus) inputs[draft.focus].focus();
+    }
     closeGuard = function () {
       return formState() === openedFormState ||
         window.confirm(ko ? "저장하지 않은 서버 프로필 변경사항이 있습니다. 닫으시겠습니까?" : "You have unsaved server profile changes. Close anyway?");
@@ -2836,7 +3437,7 @@
 
     // 목록 · 내용 · 경로가 그대로면 체크 표시만 바꾼다 — 보던 위치와 쓰던 글이 남는다.
     var skipped = Array.isArray(report.skipped) ? report.skipped : [];
-    var shape = JSON.stringify([paths, loaded.map(function (s) { return [s.name, s.description, s.path, s.body, s.movable]; }), skipped.map(function (s) { return [s.path, s.reason]; })]);
+    var shape = JSON.stringify([paths, loaded.map(function (s) { return [s.name, s.description, s.path, s.body, s.movable, s.shadowedBy]; }), skipped.map(function (s) { return [s.path, s.reason]; })]);
     if (modal && modal.connectSkillShape === shape) {
       modal.connectSkillUpdate(loaded, enabledCount, totalCount);
       return;
@@ -2955,9 +3556,9 @@
         skName.value = "";
         skDesc.value = "";
         skBody.value = "";
-        skPathHint.textContent = ko
-          ? "저장하면 사용자 폴더의 이 작업공간 스킬 폴더(skills/<이름>/SKILL.md)에 만들어집니다."
-          : "Creates skills/<slug>/SKILL.md in this workspace's user-folder store.";
+        skPathHint.textContent = (ko
+          ? "저장하면 모든 작업 폴더가 함께 쓰는 스킬 폴더에 만들어집니다: "
+          : "Saved to the skills folder shared by every work folder: ") + (report.userDir || "");
         skSaveBtn.textContent = ko ? "새 스킬 생성" : "Create Skill";
       }
       skName.focus();
@@ -3052,9 +3653,11 @@
         var badge = el("span", { class: "connect-desktop-badge" }, "");
         function show(on) {
           cb.checked = on;
-          badge.textContent = on ? (ko ? "적용 중" : "Enabled") : (ko ? "미적용" : "Disabled");
-          badge.className = "connect-desktop-badge" + (on ? "" : " is-muted");
-          card.className = "connect-desktop-card" + (on ? " is-active" : " is-disabled");
+          var used = on && !sk.shadowedBy;
+          badge.textContent = sk.shadowedBy ? (ko ? "쓰지 않음 (이름 중복)" : "Not used (same name)")
+            : on ? (ko ? "적용 중" : "Enabled") : (ko ? "미적용" : "Disabled");
+          badge.className = "connect-desktop-badge" + (used ? "" : " is-muted");
+          card.className = "connect-desktop-card" + (used ? " is-active" : " is-disabled");
         }
         show(isOn);
         rows.push({ name: sk.name, show: show });
@@ -3068,7 +3671,11 @@
         headRow.appendChild(badge);
         info.appendChild(headRow);
         if (sk.description) info.appendChild(el("div", { class: "connect-desktop-hint" }, sk.description));
-        if (sk.path) info.appendChild(el("div", { class: "connect-desktop-hint", style: "opacity:.55" }, sk.path));
+        if (sk.path) info.appendChild(el("div", { class: "connect-desktop-hint" }, sk.path));
+        if (sk.shadowedBy) {
+          info.appendChild(el("div", { class: "connect-desktop-status is-error" },
+            (ko ? "같은 이름의 다음 스킬이 쓰입니다. 이 스킬도 쓰려면 이름을 바꾸세요: " : "Another skill with this name is used; rename this one to use it: ") + sk.shadowedBy));
+        }
         top.appendChild(info);
 
         var btns = el("div", { class: "connect-desktop-card-btns" });
@@ -3113,8 +3720,8 @@
     if (!paths.length) {
       pathSec.appendChild(el("div", { class: "connect-desktop-hint" },
         ko
-          ? "추가 등록된 경로가 없습니다 (사용자 폴더의 작업공간 스킬 폴더는 자동 탐색)."
-          : "No extra paths registered (the workspace skills folder in the user folder is scanned automatically)."
+          ? "추가 등록된 경로가 없습니다. 사용자 폴더의 공용 스킬 폴더는 자동으로 읽습니다."
+          : "No extra paths registered. The shared skills folder in the user folder is read automatically."
       ));
     } else {
       paths.forEach(function (sp, index) {
@@ -3284,8 +3891,8 @@
     if (!chatInput) return;
     var cur = chatInput.value || "";
     var prefix = cur && !/\s$/.test(cur) ? " " : "";
-    chatInput.value = cur + prefix + "`" + relPath + "` ";
-    chatInput.dispatchEvent(new Event("input", { bubbles: true }));
+    // 입력처럼 넣어야 Ctrl+Z 로 돌아온다 (49차 BUG-061).
+    replaceRange(chatInput, cur.length, cur.length, prefix + "`" + relPath + "` ");
     chatInput.focus();
   }
 
@@ -4204,14 +4811,9 @@
             triggerSave(false);
             return;
           }
-          if (ev.key === "Tab") {
+          if (ev.key === "Tab" && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
             ev.preventDefault();
-            var start = editorArea.selectionStart;
-            var end = editorArea.selectionEnd;
-            editorArea.value = editorArea.value.substring(0, start) + "  " + editorArea.value.substring(end);
-            editorArea.selectionStart = editorArea.selectionEnd = start + 2;
-            dirty = editorArea.value !== origContent;
-            updateUiState();
+            editorTab(editorArea, report.relPath || report.name, ev.shiftKey);
           }
         });
         body.appendChild(editorArea);
@@ -4311,6 +4913,10 @@
     field: field,
     select: select,
     textInput: textInput,
+    replaceRange: replaceRange,
+    replaceText: replaceText,
+    ownUndo: ownUndo,
+    editorTab: editorTab,
     ensureStyle: ensureStyle,
     createModalShell: createModalShell,
     mountModal: mountModal,

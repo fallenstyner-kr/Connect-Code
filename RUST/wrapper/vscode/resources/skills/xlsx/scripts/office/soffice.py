@@ -15,6 +15,9 @@ not be completed" and converts nothing. get_soffice_env() stays public for the
 callers that build their own argv (they must pass -env:UserInstallation too).
 """
 
+# Modified by Connect Code: works on Windows (no AF_UNIX or LD_PRELOAD there, and
+# the LibreOffice installer does not put soffice on PATH).
+
 from __future__ import annotations
 
 import contextlib
@@ -23,10 +26,48 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import zipfile
 from collections.abc import Iterable
 from pathlib import Path
+
+
+def find_program(name: str) -> str | None:
+    """A program in one of the absolute folders on PATH.
+
+    Windows also starts programs from the current folder, which holds the user's
+    files, so neither a bare name nor shutil.which() is safe there.
+    """
+    suffixes = (".com", ".exe") if sys.platform == "win32" else ("",)
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip('"')
+        if not os.path.isabs(folder):
+            continue
+        for suffix in suffixes:
+            candidate = os.path.join(folder, name + suffix)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
+def soffice_program() -> str:
+    """The LibreOffice command: the one on PATH, else the default Windows install."""
+    found = find_program("soffice")
+    if found:
+        return found
+    if sys.platform == "win32":
+        for root in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+            if not root:
+                continue
+            for name in ("soffice.com", "soffice.exe"):
+                candidate = Path(root) / "LibreOffice" / "program" / name
+                if candidate.is_file():
+                    return str(candidate)
+    raise FileNotFoundError(
+        "LibreOffice (soffice) was not found. Install LibreOffice, or add its "
+        "program folder to PATH."
+    )
 
 
 def get_soffice_env() -> dict:
@@ -53,7 +94,7 @@ def run_soffice(args: Iterable[str], **kwargs) -> subprocess.CompletedProcess:
                 tempfile.TemporaryDirectory(prefix="lo_input_", ignore_cleanup_errors=True)
             ))
             args = [_without_outside_links(str(a), copies / str(i)) for i, a in enumerate(args)]
-        return subprocess.run(["soffice"] + args, env=get_soffice_env(), **kwargs)
+        return subprocess.run([soffice_program()] + args, env=get_soffice_env(), **kwargs)
 
 
 
@@ -135,6 +176,8 @@ def _without_outside_links(arg: str, folder: Path) -> str:
 
 
 def _needs_shim() -> bool:
+    if not hasattr(socket, "AF_UNIX"):  # Windows
+        return False
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.close()

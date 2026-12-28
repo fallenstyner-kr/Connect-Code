@@ -114,21 +114,52 @@ fn installed_path(label: &str, candidates: &[(&str, &str)]) -> Result<PathBuf, D
     Err(DesktopError::Os(format!("{label} was not found in a standard Windows installation.")))
 }
 
+/// 앱을 대신 열고 끝나는 도우미로 엔진 자신을 띄우는 인자.
+const OPEN_ARG: &str = "--shell-open";
+
+/// 엔진이 바로 열면 앱이 데스크톱 창의 작업 객체에 들어가 창을 닫을 때 함께 끝난다 — 작업에서 빠져나간 도우미가 연다.
+fn shell_open(file: &str, params: Option<&str>) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let engine = std::env::current_exe().ok().filter(|exe| exe.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("connect-engine")));
+    let Some(engine) = engine else { return ffi::shell_open(file, params) };
+    let mut helper = Command::new(engine);
+    helper.args([OPEN_ARG, file]).args(params).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let Ok(mut helper) = crate::process_tree::spawn_outside_job(&mut helper, CREATE_NO_WINDOW) else {
+        return ffi::shell_open(file, params);
+    };
+    ffi::allow_foreground(helper.id());
+    match helper.wait() {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err("ShellExecute failed".into()),
+    }
+}
+
+/// 이 프로세스가 `shell_open` 의 도우미이면 열고 종료 코드를 돌려준다.
+pub fn run_open_helper() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1).map(|arg| arg.into_string().ok());
+    if args.next()?? != OPEN_ARG {
+        return None;
+    }
+    let (file, params) = (args.next()??, args.next().flatten());
+    Some(i32::from(ffi::shell_open(&file, params.as_deref()).is_err()))
+}
+
 pub fn open(app: KnownApp) -> Result<OpenResult, DesktopError> {
     let (launch, expect) = plan(app);
     let os = |message: String| DesktopError::Os(message);
     match launch {
-        Launch::Shell(file, params) => ffi::shell_open(&file, params.as_deref()).map_err(os)?,
+        Launch::Shell(file, params) => shell_open(&file, params.as_deref()).map_err(os)?,
         Launch::Installed(label, candidates) => {
             let path = installed_path(label, candidates)?;
-            ffi::shell_open(&path.to_string_lossy(), None).map_err(os)?;
+            shell_open(&path.to_string_lossy(), None).map_err(os)?;
         }
         Launch::Store(family, app_id) => {
             if !ffi::package_installed(family) {
                 return Err(os("The app is not installed.".into()));
             }
             let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-            ffi::shell_open(&format!("{root}\\explorer.exe"), Some(&format!("shell:AppsFolder\\{app_id}"))).map_err(os)?;
+            shell_open(&format!("{root}\\explorer.exe"), Some(&format!("shell:AppsFolder\\{app_id}"))).map_err(os)?;
         }
     }
     Ok(OpenResult { expect_exe: expect.iter().map(|e| e.to_string()).collect() })

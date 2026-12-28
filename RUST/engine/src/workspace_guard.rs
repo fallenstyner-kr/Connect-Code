@@ -80,6 +80,17 @@ pub fn validate_safe_write_path(path: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("target path is empty".to_string());
     }
+    // 셸이 아니라서 `~` 는 풀리지 않는다 — 그대로 쓰면 작업 폴더에 `~` 라는 폴더가 생긴다(BUG-112).
+    // `$HOME` · `$env:이름` · `%이름%` 도 같다.
+    let head = trimmed.split(['/', '\\']).next().unwrap_or("");
+    let variable = |name: &str| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '(' | ')'));
+    let lower = head.to_ascii_lowercase();
+    if matches!(lower.as_str(), "~" | "$home" | "${home}")
+        || lower.strip_prefix("$env:").is_some_and(variable)
+        || lower.strip_prefix('%').and_then(|rest| rest.strip_suffix('%')).is_some_and(variable)
+    {
+        return Err(format!("`{head}` is not expanded here, so nothing was written: {trimmed}. Give a path inside the workspace, or the full path of the folder."));
+    }
     for (idx, seg) in trimmed.split(['/', '\\']).enumerate() {
         if seg.is_empty() || seg == "." || seg == ".." {
             continue;

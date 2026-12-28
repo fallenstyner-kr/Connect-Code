@@ -114,39 +114,42 @@ fn metadata_timeout_ms(request_timeout_ms: u64) -> u64 {
 /// 37차 QA BUG-1210-007: 긴 프롬프트를 처리 중인 정상적으로 느린 서버에도 이 줄이 뜬다 — "실패로
 /// 처리합니다" 를 앞세우면 고장으로 읽혔다. 기다리는 중이라는 사실을 먼저 말하고, 데스크톱은
 /// [`WAITING_NOTICE_PREFIX`] 로 이 줄을 알아보고 경고가 아닌 안내로 보인다.
-fn note_waiting_for_first_response(limit: std::time::Duration) {
-    eprintln!("{}", waiting_notice_text(limit));
+fn note_waiting_for_first_response(limit: std::time::Duration, after_silence: bool) -> bool {
+    // 49차 BUG-076: 느린 서버에서는 단계마다 같은 카드가 쌓였다 — 실행당 한 번만, 뒤의 대기는 경과 시간 카드가 보여 준다.
+    // 응답 없이 끝난 시도 뒤의 재시도는 사정이 달라 다시 말한다.
+    let first = !WAITING_NOTED.swap(true, std::sync::atomic::Ordering::SeqCst) || after_silence;
+    if first {
+        eprintln!("{}", waiting_notice_text(limit, after_silence));
+    }
+    first
+}
+
+static WAITING_NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 새 지시를 시작할 때 부른다 — 첫 응답 대기 안내를 다시 한 번 낼 수 있게 한다.
+pub fn reset_waiting_notice() {
+    WAITING_NOTED.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// 첫 응답 대기 안내 줄의 앞부분 — 호스트가 이 줄을 경고가 아닌 안내로 분류할 때 쓴다.
 pub const WAITING_NOTICE_PREFIX: &str = "connect-engine: 모델이 아직 답을 시작하지 않았습니다";
+pub const WAITING_NOTICE_PREFIX_EN: &str = "connect-engine: the model has not started answering yet";
 
-fn waiting_notice_text(limit: std::time::Duration) -> String {
-    format!(
-        "{WAITING_NOTICE_PREFIX} — 계속 기다립니다(긴 요청은 처리에 시간이 걸릴 수 있습니다). {}초 동안 응답이 없으면 실패로 처리합니다.",
-        limit.as_secs().max(1)
+fn waiting_notice_text(limit: std::time::Duration, after_silence: bool) -> String {
+    let (why_ko, why_en) = if after_silence {
+        ("앞선 시도에 답이 없었습니다. 서버가 다른 요청을 처리하는 중일 수 있습니다", "the earlier try got no answer; the server may be busy with another request")
+    } else {
+        ("긴 요청이거나 서버가 다른 요청을 처리하는 중이면 시간이 걸릴 수 있습니다", "a long prompt, or a server busy with another request, takes time")
+    };
+    let secs = limit.as_secs().max(1);
+    crate::i18n::tr(
+        &format!("{WAITING_NOTICE_PREFIX} — 계속 기다립니다({why_ko}). {secs}초 동안 응답이 없으면 실패로 처리합니다."),
+        &format!("{WAITING_NOTICE_PREFIX_EN} — still waiting ({why_en}). It fails if there is no response for {secs}s."),
     )
 }
 
 /// [`note_waiting_for_first_response`]를 부르기 전에 응답 없이 기다리는 그레이스 기간.
 const RESPONSE_NOTICE_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// 응답 헤더가 한 바이트도 오지 않아 실패한 뒤의 **재시도**에서 헤더를 기다리는 상한(ms) — RC-13.
-///
-/// 첫 시도는 설정값(기본 300초) 그대로 기다린다 — 모델을 올리는 중인 서버에 충분한 시간을 준다.
-/// 그 시간 동안 응답 헤더조차 없었다면 같은 시간을 두 번 더 기다리는 것은 의미가 없다(예전: 300초 × 3
-/// = 902초). 재시도는 "이제 살아났는가" 만 보면 되고, 살아 있는 서버는 헤더를 곧바로 보낸다.
-/// 헤더가 온 뒤의 첫 토큰 대기는 줄이지 않는다(긴 프롬프트를 처리 중인 느린 서버 보호).
-pub const SILENT_RETRY_HEADER_TIMEOUT_MS: u64 = 30_000;
-
-/// 이번 시도의 응답 헤더 대기 상한. `0`(무제한)은 사용자가 명시한 것이라 그대로 둔다.
-fn header_wait_limit_ms(first_token_ms: u64, retry_after_silence: bool) -> u64 {
-    if first_token_ms == 0 || !retry_after_silence {
-        first_token_ms
-    } else {
-        first_token_ms.min(SILENT_RETRY_HEADER_TIMEOUT_MS)
-    }
-}
 
 /// 청크 사이 유휴 한도 — `runtime.streamIdleTimeoutMs`, 없으면 `request_timeout_ms`.
 fn stream_idle_timeout_ms(settings: &Settings) -> u64 {
@@ -163,8 +166,55 @@ fn stream_max_lifetime_ms(settings: &Settings) -> u64 {
     settings.raw.pointer("/runtime/streamMaxLifetimeMs").and_then(|v| v.as_u64()).filter(|&v| v >= 1_000).unwrap_or(1_800_000)
 }
 
-/// 헤더 대기 시간 초과 오류에 붙는 표식 — 호출자(재시도 루프)가 "응답 없음" 을 가려낸다.
+/// 헤더 대기 시간 초과 오류에 붙는 표식 — 호출자(재시도 루프)가 "응답 없음" 을 가려낸다. 요청을 하나씩 처리하는
+/// 서버는 바쁜 동안에도 헤더를 보내지 않으므로, 재시도도 첫 시도만큼 기다린다(49차 BUG-027).
 pub const NO_RESPONSE_HEADERS: &str = "no response headers";
+
+/// 아무도 듣지 않아 연결이 거부됐을 때 붙는 표식 — reqwest 의 문구에는 원인이 없어 "서버가 꺼짐" 을 가릴 수 없다(49차 BUG-070).
+pub const CONNECTION_REFUSED: &str = "connection refused";
+
+/// 연결을 받은 서버가 답을 한 글자도 보내지 않고 끊었을 때 붙는 표식 — 답이 중간에 끊긴 것처럼 다시 시도한다.
+pub const CONNECTION_CLOSED: &str = "connection closed without an answer";
+
+/// 요청을 보내다 난 오류. 연결 거부거나 서버가 답 없이 끊었으면 표식을 붙인다.
+fn send_error(e: reqwest::Error) -> anyhow::Error {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, UnexpectedEof};
+    let mut cause = std::error::Error::source(&e);
+    while let Some(inner) = cause {
+        let kind = inner.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+        if kind == Some(ConnectionRefused) {
+            return anyhow::anyhow!("{e} ({CONNECTION_REFUSED})");
+        }
+        // 뒤의 글은 요청을 다 받고 조용히 닫은 때의 hyper 문구다(io 오류가 아니다).
+        let closed = matches!(kind, Some(ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof))
+            || inner.to_string().contains("connection closed before message completed");
+        if closed && !e.is_connect() {
+            return anyhow::anyhow!("{e} ({CONNECTION_CLOSED})");
+        }
+        cause = inner.source();
+    }
+    anyhow::Error::from(e)
+}
+
+/// 답을 받던 중의 시간 초과(`StreamWait`·스트리밍 없는 본문)를 사람이 읽는 이유와 할 일로. 다른 오류면 `None`.
+pub fn stream_timeout_text(msg: &str) -> Option<String> {
+    let millis = |marker: &str| -> Option<u64> {
+        let rest = &msg[msg.find(marker)? + marker.len()..];
+        rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
+    };
+    if let Some(ms) = millis("provider stream timeout after ").or_else(|| millis("provider response body timeout after ")) {
+        let secs = ms / 1_000;
+        return Some(crate::i18n::tr(
+            &format!("모델 서버가 {secs}초 동안 아무 데이터도 보내지 않아 답 받기를 멈췄습니다. 서버가 멈추지 않았는지 확인하고, 원래 오래 쉬는 서버라면 설정의 '요청 타임아웃(초)'을 늘리세요."),
+            &format!("The model server sent no data for {secs}s, so the answer was abandoned. Check that the server has not stalled; if it normally pauses that long, raise 'Request Timeout (sec)' in settings."),
+        ));
+    }
+    let minutes = millis("provider stream lifetime exceeded after ")? / 60_000;
+    Some(crate::i18n::tr(
+        &format!("답 하나를 {minutes}분 넘게 받고 있어 멈췄습니다. 더 작은 단위로 나눠 요청하거나 설정 파일의 runtime.streamMaxLifetimeMs 를 늘리세요."),
+        &format!("One answer took more than {minutes} minutes, so it was stopped. Split the request into smaller steps or raise runtime.streamMaxLifetimeMs in the settings file."),
+    ))
+}
 
 /// 서버가 요청을 받은(응답 헤더가 온) 뒤의 첫 토큰 시간 초과에 붙는 표식 — 같은 요청을 다시 보내면 서버가
 /// 대화를 처음부터 다시 읽으므로, 재시도 루프가 이 경우를 가려내 한 번만 다시 보낸다.
@@ -303,11 +353,26 @@ pub struct Provider {
     /// CTX-01: Anthropic 이 도구 호출 턴에 낸 내용 블록(첫 도구 호출 id → 블록 순서 그대로). 사고 블록을 signature 째
     /// 돌려보내기 위한 이 run 의 메모리다 — 이력·세션 파일·화면에는 싣지 않는다.
     thinking_blocks: std::cell::RefCell<Vec<(String, Vec<Value>)>>,
+    /// 49차 BUG-036: 사고 끔 신호를 받으면 빈 답만 내는 모델 — 켜지면 그 신호를 싣지 않는다.
+    omit_thinking_off: std::cell::Cell<bool>,
 }
 
 impl Provider {
-    /// RC-13: 다음 요청이 응답 헤더를 한 바이트도 받지 못한 시도의 재시도인지 알린다.
-    /// 참이면 헤더 대기를 [`SILENT_RETRY_HEADER_TIMEOUT_MS`] 로 줄인다(첫 시도 · 다른 실패 뒤는 그대로).
+    fn without_key(&self, text: String) -> String {
+        hide_key(text, self.settings.api_key.as_deref())
+    }
+
+    /// 저장 키를 다른 서버용이라 보내지 않았는데 서버가 인증을 거절하면 그렇게 말한다.
+    fn key_hint(&self, status: reqwest::StatusCode) -> String {
+        if self.settings.key_withheld && matches!(status.as_u16(), 401 | 403) {
+            format!("\n{}", crate::config::withheld_key_notice())
+        } else {
+            String::new()
+        }
+    }
+
+    /// 다음 요청이 응답 헤더를 한 바이트도 받지 못한 시도의 재시도인지 알린다 — 대기 안내가 그 사정을 말한다.
+    /// 대기 시간은 첫 시도와 같다.
     pub fn set_retry_after_silence(&self, on: bool) {
         self.retry_after_silence.set(on);
     }
@@ -384,7 +449,27 @@ impl Provider {
             external_deadline: std::cell::Cell::new(None),
             effort_rejected: std::cell::RefCell::new(Vec::new()),
             thinking_blocks: std::cell::RefCell::new(Vec::new()),
+            omit_thinking_off: std::cell::Cell::new(false),
         }
+    }
+
+    /// 49차 BUG-036: 끔 신호를 빼는 것은 그 지시에만 — 빈 답 한 번이 상주 엔진 내내 남지 않게 지시마다 되돌린다.
+    pub fn restore_thinking_off(&self) {
+        self.omit_thinking_off.set(false);
+    }
+
+    /// 49차 BUG-036: 빈 답이 왔을 때 부른다. 이번까지 사고 끔 신호를 실었고 처음이면 `true` — 다음 요청부터는 싣지 않는다.
+    /// OpenAI 호환은 `reasoning_effort: "none"` + `chat_template_kwargs.enable_thinking=false`, Anthropic 은 `thinking_off` 의 필드.
+    pub fn drop_thinking_off(&self) -> bool {
+        if self.omit_thinking_off.get() || !self.settings.raw_bool("hooks.thinkMode.enabled", true) {
+            return false;
+        }
+        let sends = match self.settings.engine {
+            EngineId::OpenaiCompat => matches!(self.settings.think.as_str(), "" | "off"),
+            EngineId::Anthropic => self.settings.think == "off" && !matches!(thinking_off(&self.settings.model), ThinkingOff::Omit),
+        };
+        self.omit_thinking_off.set(sends);
+        sends
     }
 
     /// 캐시가 이 (origin, 모델) 을 알고 있는지 — 원본 `reasoningEchoScope` 게이트: **배운**
@@ -503,7 +588,7 @@ impl Provider {
         if !r.status().is_success() {
             let status = r.status();
             let text = crate::http_pool::read_bounded_text(r, crate::http_pool::ERROR_BODY_MAX_BYTES).await.unwrap_or_default();
-            anyhow::bail!("HTTP {status}: {}", truncate(&text, 300));
+            anyhow::bail!("HTTP {status}: {}", truncate(&self.without_key(text), 300));
         }
         let v: Value = crate::http_pool::read_bounded_json(r, crate::http_pool::JSON_BODY_MAX_BYTES).await.map_err(anyhow::Error::msg)?;
         Ok(extract_models(&v).unwrap_or_default())
@@ -618,7 +703,7 @@ impl Provider {
                     timeout_ms / 1_000
                 )
             } else {
-                anyhow::Error::from(e)
+                send_error(e)
             }
         })
     }
@@ -676,6 +761,7 @@ impl Provider {
             };
             match level {
                 Some(level) => body["reasoning_effort"] = json!(level),
+                None if self.omit_thinking_off.get() => {}
                 None => disable_thinking(body),
             }
         }
@@ -721,7 +807,7 @@ impl Provider {
     fn apply_anthropic_params(&self, body: &mut Value, think_enabled: bool) {
         let generation = anthropic_generation(&self.settings.model);
         // T8: "off" 를 고른 때만 끈다(빈 값 · thinkMode 꺼짐은 지금 요청 그대로). 끄는 방법은 모델마다 다르다.
-        if think_enabled && self.settings.think == "off" {
+        if think_enabled && self.settings.think == "off" && !self.omit_thinking_off.get() {
             match thinking_off(&self.settings.model) {
                 ThinkingOff::Disabled => body["thinking"] = json!({ "type": "disabled" }),
                 ThinkingOff::LowEffort => body["output_config"] = json!({ "effort": "low" }),
@@ -883,14 +969,9 @@ impl Provider {
         let first_token_ms = first_token_timeout_ms(&self.settings);
         let first_token_limit = (first_token_ms > 0).then(|| std::time::Duration::from_millis(first_token_ms.max(1_000)));
         let sent_at = tokio::time::Instant::now();
-        // RC-13: 직전 시도가 응답 헤더 없이 끝났으면 이번 헤더 대기만 짧게 (`header_wait_limit_ms`).
         // plan/45 F-07: 스트리밍 없는 답은 생성이 끝나야 헤더가 온다 — 첫 토큰 한도가 아니라 응답 전체 상한까지.
-        let header_limit = first_token_limit.map(|d| {
-            if plain {
-                return d.max(std::time::Duration::from_millis(stream_max_lifetime_ms(&self.settings)));
-            }
-            std::time::Duration::from_millis(header_wait_limit_ms(d.as_millis() as u64, self.retry_after_silence.get()))
-        });
+        let header_limit = first_token_limit
+            .map(|d| if plain { d.max(std::time::Duration::from_millis(stream_max_lifetime_ms(&self.settings))) } else { d });
         let resp = match header_limit {
             Some(limit) => {
                 let send_fut = req.send();
@@ -909,11 +990,11 @@ impl Provider {
                     .unwrap_or(limit);
                 let got: anyhow::Result<reqwest::Response> = loop {
                     tokio::select! {
-                        r = &mut send_fut => break r.map_err(anyhow::Error::from),
+                        r = &mut send_fut => break r.map_err(send_error),
                         _ = &mut overall => break Err(anyhow::anyhow!("first token timeout after {}ms ({NO_RESPONSE_HEADERS})", limit.as_millis())),
                         _ = &mut notice_timer, if !noticed => {
                             noticed = true;
-                            note_waiting_for_first_response(display_limit);
+                            note_waiting_for_first_response(display_limit, self.retry_after_silence.get());
                         }
                         _ = wait_cancelled(cancel) => break Err(anyhow::anyhow!("cancelled while waiting for the response")),
                     }
@@ -921,14 +1002,14 @@ impl Provider {
                 got?
             }
             None => tokio::select! {
-                r = req.send() => r?,
+                r = req.send() => r.map_err(send_error)?,
                 _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
             },
         };
         if !resp.status().is_success() {
             let status = resp.status();
             let retry_after = retry_after_secs(&resp); let hints = retry_hint_tags(status.as_u16(), resp.headers());
-            let text = read_error_body(resp, cancel, self.settings.request_timeout_ms).await;
+            let text = self.without_key(read_error_body(resp, cancel, self.settings.request_timeout_ms).await);
             // 원본 규칙 (F-15): 서버가 400 으로 도구 호출 턴의 사고 재전송을 요구하면
             // 그 모델을 기억한다 — 이 run 에서 같은 400 을 한 번 더 받지 않는다.
             if status.as_u16() == 400
@@ -951,14 +1032,14 @@ impl Provider {
                     eprintln!(
                         "{}",
                         crate::i18n::tr(
-                            &format!("connect-engine: 이 서버는 추론 강도 '{sent}' 을(를) 받지 않습니다 — {ko} 다시 보냅니다."),
+                            &format!("connect-engine: 이 서버는 '{sent}' 추론 강도를 받지 않습니다 — {ko} 다시 보냅니다."),
                             &format!("connect-engine: this server rejects reasoning effort '{sent}' — retrying {en}."),
                         )
                     );
                     return Box::pin(self.openai_chat(original, tools, cancel, tx)).await;
                 }
             }
-            anyhow::bail!("{}{hints}", format_provider_http_error(status, &text, retry_after));
+            anyhow::bail!("{}{}{hints}", format_provider_http_error(status, &text, retry_after), self.key_hint(status));
         }
         type BodyStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = anyhow::Result<Vec<u8>>> + Send>>;
         // 서버가 `stream: false` 를 무시하고 SSE 를 보내면 그대로 스트림으로 읽는다.
@@ -1313,10 +1394,7 @@ impl Provider {
         let first_token_ms = first_token_timeout_ms(&self.settings);
         let first_token_limit = (first_token_ms > 0).then(|| std::time::Duration::from_millis(first_token_ms.max(1_000)));
         let sent_at = tokio::time::Instant::now();
-        // RC-13: 직전 시도가 응답 헤더 없이 끝났으면 이번 헤더 대기만 짧게 (`header_wait_limit_ms`).
-        let header_limit = first_token_limit.map(|d| {
-            std::time::Duration::from_millis(header_wait_limit_ms(d.as_millis() as u64, self.retry_after_silence.get()))
-        });
+        let header_limit = first_token_limit;
         let resp = match header_limit {
             Some(limit) => {
                 let send_fut = req.send();
@@ -1335,11 +1413,11 @@ impl Provider {
                     .unwrap_or(limit);
                 let got: anyhow::Result<reqwest::Response> = loop {
                     tokio::select! {
-                        r = &mut send_fut => break r.map_err(anyhow::Error::from),
+                        r = &mut send_fut => break r.map_err(send_error),
                         _ = &mut overall => break Err(anyhow::anyhow!("first token timeout after {}ms ({NO_RESPONSE_HEADERS})", limit.as_millis())),
                         _ = &mut notice_timer, if !noticed => {
                             noticed = true;
-                            note_waiting_for_first_response(display_limit);
+                            note_waiting_for_first_response(display_limit, self.retry_after_silence.get());
                         }
                         _ = wait_cancelled(cancel) => break Err(anyhow::anyhow!("cancelled while waiting for the response")),
                     }
@@ -1347,15 +1425,15 @@ impl Provider {
                 got?
             }
             None => tokio::select! {
-                r = req.send() => r?,
+                r = req.send() => r.map_err(send_error)?,
                 _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
             },
         };
         if !resp.status().is_success() {
             let status = resp.status();
             let retry_after = retry_after_secs(&resp); let hints = retry_hint_tags(status.as_u16(), resp.headers());
-            let text = read_error_body(resp, cancel, self.settings.request_timeout_ms).await;
-            let message = format!("{}{hints}", format_provider_http_error(status, &text, retry_after));
+            let text = self.without_key(read_error_body(resp, cancel, self.settings.request_timeout_ms).await);
+            let message = format!("{}{}{hints}", format_provider_http_error(status, &text, retry_after), self.key_hint(status));
             let lower = text.to_ascii_lowercase();
             if replay && status.as_u16() == 400 && (lower.contains("thinking") || lower.contains("signature")) {
                 return Err(anyhow::Error::new(ThinkingRejected(message)));
@@ -1925,7 +2003,7 @@ fn normalize_call_with(
     name: &str,
     input: Value,
 ) -> (String, Value) {
-    use crate::tool_name::{normalize_tool_input, normalize_tool_name, restore_schema_key_casing};
+    use crate::tool_name::{normalize_tool_input, normalize_tool_name, numbers_from_text, restore_schema_key_casing};
     // 8차 QA(M-RT-02, 2026-12-04): `mcp_<server>_<tool>` 브리지 이름은 `mcp_name_slug`
     // (하이픈은 그대로 두고 언더스코어를 끼워 넣지 않는다)로 만든 불투명 식별자다 — 이
     // 범용 별칭/snake_case 정규화(내장 도구 14종 `ALIASES` 전용)를 그대로 적용하면
@@ -1944,7 +2022,9 @@ fn normalize_call_with(
     let name = normalize_tool_name(name);
     let input = normalize_tool_input(&input);
     let schema = schemas.get(&name).cloned();
-    (name, restore_schema_key_casing(&schema, &input))
+    let mut input = restore_schema_key_casing(&schema, &input);
+    numbers_from_text(schema.as_ref().unwrap_or(&Value::Null), &mut input);
+    (name, input)
 }
 
 /// M-6: 인자 조각이 다 모인 도구 호출을 조기 신호용으로 완성한다. id·이름이 비었거나
@@ -2281,6 +2361,14 @@ pub fn truncate(s: &str, max: usize) -> String {
 /// OpenAI 형식과 Anthropic 형식 간 메시지 변환.
 
 /// 공급자 HTTP 오류 응답 본문에서 사람이 읽을 수 있는 요약을 추출한다.
+/// 서버가 받은 키를 오류 글에 그대로 적어 보내기도 한다 — 화면과 기록에 남기지 않는다. 짧은 자리 표시(`none`)는 그대로 둔다.
+pub(crate) fn hide_key(text: String, api_key: Option<&str>) -> String {
+    match api_key.map(str::trim).filter(|key| key.len() >= 8) {
+        Some(key) => text.replace(key, "***"),
+        None => text,
+    }
+}
+
 /// 429/503 응답의 `Retry-After` 헤더(초 단위)를 읽는다 — 응답 바디를 소비(`read_error_body`)하기
 /// **전에** 호출해야 한다. qwen-code 비교조사(2026-12-05, `plan/05` §1.5)의 "서버가 알려준 대기를
 /// 존중한다" 패턴 — `recovery.rs::jittered_delay_ms`가 이 값을 지수 백오프와 `max()`로 반영한다.
@@ -2757,12 +2845,16 @@ pub fn expand_vision_messages(
     vision_setting: &Value,
     anthropic: bool,
 ) -> Vec<Value> {
-    if !crate::p12_auth::should_send_images(vision_setting, base_url) {
-        return messages.to_vec();
-    }
+    let send = crate::p12_auth::should_send_images(vision_setting, base_url);
+    // 지금 지시의 그림을 못 보냈을 때만 사용자에게 알린다 — 지난 차례의 것은 그때 알렸다.
+    let current = messages
+        .iter()
+        .rposition(|m| m["role"] == "assistant" && m["tool_calls"].as_array().is_none_or(Vec::is_empty))
+        .map_or(0, |i| i + 1);
     messages
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(index, m)| {
             if m["role"] != "user" {
                 return m.clone();
             }
@@ -2772,9 +2864,27 @@ pub fn expand_vision_messages(
             if !text.contains("[Attachment:") {
                 return m.clone();
             }
-            let images = extract_attached_images(text);
+            let (images, unsent) = if send {
+                extract_attached_images(text)
+            } else {
+                (Vec::new(), withheld_images(text, vision_setting))
+            };
+            let mut text = text.to_string();
+            for notice in &unsent {
+                text.push('\n');
+                text.push_str(&notice.model);
+                if index >= current {
+                    if let Some(user) = &notice.user {
+                        warn_image_not_sent(index, user);
+                    }
+                }
+            }
             if images.is_empty() {
-                return m.clone();
+                let mut out = m.clone();
+                if !unsent.is_empty() {
+                    out["content"] = Value::String(text);
+                }
+                return out;
             }
             let mut out = m.clone();
             let mut blocks: Vec<Value> = Vec::new();
@@ -2923,6 +3033,10 @@ fn image_mime_for_path(path: &std::path::Path) -> Option<&'static str> {
         "jpg" | "jpeg" => Some("image/jpeg"),
         "webp" => Some("image/webp"),
         "gif" => Some("image/gif"),
+        // 서버가 받지 않는 형식 — PNG 로 바꿔 보낸다.
+        "bmp" => Some("image/bmp"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "ico" => Some("image/x-icon"),
         _ => None,
     }
 }
@@ -2935,9 +3049,10 @@ const VISION_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 struct VisionCacheEntry {
     key: (std::path::PathBuf, u128, u64),
-    /// plan2 P2-25: 줄여서 JPEG 로 다시 만든 항목.
-    shrunk: bool,
+    /// 실제로 보내는 형식(줄이거나 바꾸면 원본과 다르다).
+    mime: &'static str,
     b64: std::sync::Arc<String>,
+    pages: u32,
 }
 
 fn vision_b64_cache() -> &'static std::sync::Mutex<Vec<VisionCacheEntry>> {
@@ -2946,48 +3061,155 @@ fn vision_b64_cache() -> &'static std::sync::Mutex<Vec<VisionCacheEntry>> {
     CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-fn read_image_base64_cached(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<(bool, String)> {
+/// 서버에 보내는 한 장의 한도, 그리고 줄이기 위해 읽어 들이는 파일의 한도.
+const IMAGE_SEND_MAX_BYTES: usize = 10 * 1024 * 1024;
+const IMAGE_READ_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 보내지 못한 이유 — `(사용자용, 모델용)`.
+type ImageProblem = (String, &'static str);
+
+fn problem(ko: &str, en: &str, model: &'static str) -> ImageProblem {
+    (crate::i18n::tr(ko, en), model)
+}
+
+/// 첨부 이미지를 보낼 모양으로 — 큰 그림은 **먼저 줄이고** 그 결과로 한도를 본다 (49차 BUG-031).
+/// 세 번째 값은 원본의 장 수(여러 장이면 첫 장만 보낸다).
+fn encode_image(path: &std::path::Path) -> Result<(&'static str, String, u32), ImageProblem> {
     use base64::Engine as _;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let unreadable = || problem("파일을 읽지 못했습니다. 파일이 있는지 확인하고 다시 첨부하세요.", "The file could not be read. Check that it exists and attach it again.", "the file could not be read");
+    let mime = image_mime_for_path(path).ok_or_else(unreadable)?;
+    let meta = std::fs::metadata(path).map_err(|_| unreadable())?;
+    if meta.len() == 0 {
+        return Err(problem("빈 파일입니다.", "The file is empty.", "the file is empty"));
+    }
+    if meta.len() > IMAGE_READ_MAX_BYTES {
+        return Err(problem("64 MiB 를 넘습니다. 크기를 줄여 다시 첨부하세요.", "It is larger than 64 MiB. Make it smaller and attach it again.", "the file is larger than 64 MiB"));
+    }
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     let key = (path.to_path_buf(), mtime, meta.len());
     if let Ok(mut guard) = vision_b64_cache().lock() {
         if let Some(pos) = guard.iter().position(|e| e.key == key) {
             let hit = guard.remove(pos);
-            let out = (hit.shrunk, (*hit.b64).clone());
+            let out = (hit.mime, (*hit.b64).clone(), hit.pages);
             guard.push(hit);
-            return Some(out);
+            return Ok(out);
         }
     }
-    let bytes = std::fs::read(path).ok()?;
-    let smaller = crate::desktop::scale::shrink_for_model(&bytes);
-    let shrunk = smaller.is_some();
-    let encoded = std::sync::Arc::new(base64::engine::general_purpose::STANDARD.encode(smaller.unwrap_or(bytes)));
+    let bytes = std::fs::read(path).map_err(|_| unreadable())?;
+    // 확장자가 아니라 내용으로 정한다.
+    let mime = crate::desktop::scale::content_mime(&bytes).unwrap_or(mime);
+    if crate::desktop::scale::pixel_size(&bytes).is_some_and(|(w, h)| u64::from(w) * u64::from(h) > crate::desktop::scale::MAX_PIXELS) {
+        return Err(problem(
+            "화소가 5천만을 넘어 보내지 않았습니다. 그림을 줄여 다시 첨부하세요.",
+            "It has more than 50 million pixels, so it was not sent. Make it smaller and attach it again.",
+            "it has more than 50 million pixels",
+        ));
+    }
+    let pages = crate::desktop::scale::tiff_pages(&bytes).max(1);
+    let (mime, bytes) = if matches!(mime, "image/bmp" | "image/tiff" | "image/x-icon") {
+        crate::desktop::scale::convert_for_model(&bytes).ok_or_else(|| {
+            problem(
+                "이 형식(BMP·TIFF·ICO)을 바꾸지 못했습니다. PNG 나 JPEG 로 저장해 다시 첨부하세요.",
+                "This format (BMP, TIFF, ICO) could not be converted. Save it as PNG or JPEG and attach it again.",
+                "this image format could not be converted",
+            )
+        })?
+    } else {
+        match crate::desktop::scale::shrink_for_model(&bytes) {
+            Some(jpeg) => ("image/jpeg", jpeg),
+            None => (mime, bytes),
+        }
+    };
+    if bytes.len() > IMAGE_SEND_MAX_BYTES {
+        return Err(problem(
+            "10 MiB 를 넘는데 줄이지 못했습니다(화소가 5천만을 넘거나 읽을 수 없는 그림입니다). 크기를 줄여 다시 첨부하세요.",
+            "It is larger than 10 MiB and could not be made smaller (over 50 million pixels, or unreadable). Make it smaller and attach it again.",
+            "it is larger than 10 MiB and could not be made smaller",
+        ));
+    }
+    let encoded = std::sync::Arc::new(base64::engine::general_purpose::STANDARD.encode(bytes));
     let out = (*encoded).clone();
     if let Ok(mut guard) = vision_b64_cache().lock() {
         guard.retain(|e| e.key.0 != key.0);
-        guard.push(VisionCacheEntry { key, shrunk, b64: encoded });
+        guard.push(VisionCacheEntry { key, mime, b64: encoded, pages });
         let mut total: usize = guard.iter().map(|e| e.b64.len()).sum();
         while guard.len() > VISION_CACHE_MAX_ENTRIES || (guard.len() > 1 && total > VISION_CACHE_MAX_BYTES) {
             let removed = guard.remove(0);
             total = total.saturating_sub(removed.b64.len());
         }
     }
-    Some((shrunk, out))
+    Ok((mime, out, pages))
 }
 
-/// 이미지 파일 하나를 (MIME, Base64) 로 — 이미지가 아니거나 10 MiB 를 넘으면 `None`.
+/// 이미지 파일 하나를 (MIME, Base64) 로 — 보낼 수 없으면 `None`.
 pub(crate) fn load_image(path: &std::path::Path) -> Option<(&'static str, String)> {
-    let mime = image_mime_for_path(path)?;
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() == 0 || meta.len() > 10 * 1024 * 1024 {
-        return None;
+    encode_image(path).ok().map(|(mime, b64, _)| (mime, b64))
+}
+
+/// 이 그림을 보내지 못하는 이유(사용자에게 보일 말). 보낼 수 있으면 `None`.
+pub(crate) fn image_problem(path: &std::path::Path) -> Option<String> {
+    encode_image(path).err().map(|(why, _)| why)
+}
+
+/// 보내지 못했거나 일부만 보낸 그림 — 모델에게 붙일 말과 사용자에게 알릴 말.
+struct ImageNotice {
+    model: String,
+    /// `None` 이면 사용자가 스스로 끈 것이라 알리지 않는다.
+    user: Option<String>,
+}
+
+fn unsent_notice(name: &str, why: &str, user_reason: Option<String>) -> ImageNotice {
+    ImageNotice {
+        // 모델이 본 것처럼 지어 답하지 않게 한다 (49차 BUG-031).
+        model: format!("[Image not sent to you: {name} — {why}. You cannot see it; say so instead of guessing what it shows.]"),
+        user: user_reason.map(|reason| {
+            crate::i18n::tr(
+                &format!("첨부한 그림 '{name}' 을 모델에 보내지 못했습니다. {reason}"),
+                &format!("The attached image '{name}' was not sent to the model. {reason}"),
+            )
+        }),
     }
-    read_image_base64_cached(path, &meta).map(|(shrunk, b64)| (if shrunk { "image/jpeg" } else { mime }, b64))
+}
+
+fn first_page_notice(name: &str, pages: u32) -> ImageNotice {
+    ImageNotice {
+        model: format!("[Only the first of {pages} pages of {name} was sent to you. You cannot see the other pages; say so if they are needed.]"),
+        user: Some(crate::i18n::tr(
+            &format!("첨부한 그림 '{name}' 은 {pages}장짜리라 첫 장만 모델에 보냈습니다. 다른 장이 필요하면 따로 저장해 첨부하세요."),
+            &format!("The attached image '{name}' has {pages} pages; only the first was sent to the model. Save the other pages separately and attach them if needed."),
+        )),
+    }
+}
+
+fn image_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// 설정 때문에 보내지 않는 그림들.
+fn withheld_images(text: &str, vision_setting: &Value) -> Vec<ImageNotice> {
+    let off = vision_setting == "off" || vision_setting == &Value::Bool(false);
+    attached_image_paths(text)
+        .iter()
+        .map(|path| {
+            let why = if off { "image input is turned off in settings" } else { "images are not sent to a remote server unless image input is turned on" };
+            let reason = (!off).then(|| {
+                crate::i18n::tr(
+                    "원격 서버에는 그림을 보내지 않았습니다. 보내려면 설정의 JSON 편집에서 visionInput 을 \"on\" 으로 바꾸세요.",
+                    "Images were not sent to the remote server. To send them, set visionInput to \"on\" in the settings JSON.",
+                )
+            });
+            unsent_notice(&image_name(path), why, reason)
+        })
+        .collect()
+}
+
+/// 같은 지시의 같은 그림은 한 번만 알린다(한 지시에 모델을 여러 번 부른다).
+fn warn_image_not_sent(index: usize, line: &str) {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if seen.lock().map(|mut set| set.insert(format!("{index}\n{line}"))).unwrap_or(true) {
+        eprintln!("connect-engine: {line}");
+    }
 }
 
 /// 글에 든 `[Attachment: <path>]` 중 이미지 파일의 경로.
@@ -3006,8 +3228,20 @@ pub(crate) fn attached_image_paths(text: &str) -> Vec<String> {
     out
 }
 
-fn extract_attached_images(text: &str) -> Vec<(&'static str, String)> {
-    attached_image_paths(text).iter().filter_map(|p| load_image(std::path::Path::new(p))).collect()
+fn extract_attached_images(text: &str) -> (Vec<(&'static str, String)>, Vec<ImageNotice>) {
+    let (mut images, mut notices) = (Vec::new(), Vec::new());
+    for path in attached_image_paths(text) {
+        match encode_image(std::path::Path::new(&path)) {
+            Ok((mime, b64, pages)) => {
+                images.push((mime, b64));
+                if pages > 1 {
+                    notices.push(first_page_notice(&image_name(&path), pages));
+                }
+            }
+            Err((user, model)) => notices.push(unsent_notice(&image_name(&path), model, Some(user))),
+        }
+    }
+    (images, notices)
 }
 
 #[cfg(test)]
@@ -3021,6 +3255,32 @@ mod tests {
         s.base_url = "stub://default".into();
         s.model = "stub-model".into();
         s
+    }
+
+    /// 49차 BUG-036: 빈 답 때문에 뺀 끔 신호는 다음 지시에서 다시 싣는다.
+    #[test]
+    fn the_dropped_thinking_off_signal_comes_back_with_the_next_prompt() {
+        let mut settings = Settings::default();
+        settings.engine = EngineId::OpenaiCompat;
+        settings.think = "off".into();
+        let provider = Provider::connect(&settings);
+        assert!(provider.drop_thinking_off());
+        assert!(!provider.drop_thinking_off(), "already dropped");
+        provider.restore_thinking_off();
+        assert!(provider.drop_thinking_off(), "sent again after the next prompt");
+    }
+
+    /// 49차 BUG-076: 첫 응답 대기 안내는 지시마다 한 번이다.
+    #[test]
+    fn the_first_response_waiting_notice_is_given_once_until_the_next_prompt() {
+        let limit = std::time::Duration::from_secs(30);
+        reset_waiting_notice();
+        assert!(note_waiting_for_first_response(limit, false));
+        assert!(!note_waiting_for_first_response(limit, false), "not at every step");
+        assert!(note_waiting_for_first_response(limit, true), "a retry after silence says so");
+        reset_waiting_notice();
+        assert!(note_waiting_for_first_response(limit, false));
+        reset_waiting_notice();
     }
 
     /// 22차 QA(2026-12-05, BUG-002) — `think: "off"`가 OpenAI 호환(비-Anthropic) 서버에
@@ -3052,6 +3312,16 @@ mod tests {
         let mut body = json!({});
         Provider::connect(&stub_settings()).apply_generation_params(&mut body, true);
         assert!(body.get("thinking").is_none() && body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn a_key_the_server_repeats_in_its_error_is_not_shown() {
+        let mut s = stub_settings();
+        s.api_key = Some("sk-secret-123".into());
+        assert_eq!(Provider::connect(&s).without_key("Incorrect API key provided: sk-secret-123.".into()), "Incorrect API key provided: ***.");
+        // 짧은 자리 표시(`x`, `none`)는 보통 낱말일 수 있다.
+        s.api_key = Some("none".into());
+        assert_eq!(Provider::connect(&s).without_key("none found".into()), "none found");
     }
 
     /// plan/41 Q-14: Anthropic 요청에는 `reasoning_effort` 를 싣지 않고, 모델을 바꾸면 에코 범위가 새로 계산된다.
@@ -3460,6 +3730,180 @@ mod tests {
         let off = super::expand_vision_messages(&msgs, "http://127.0.0.1:8000/v1", &json!("off"), false);
         assert!(off[0]["content"].is_string());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn attach_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("connect-vis-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 24비트 BMP.
+    fn bmp(width: u32, height: u32) -> Vec<u8> {
+        let stride = (width as usize * 3).div_ceil(4) * 4;
+        let size = 54 + stride * height as usize;
+        let mut out = vec![0u8; size];
+        out[..2].copy_from_slice(b"BM");
+        out[2..6].copy_from_slice(&(size as u32).to_le_bytes());
+        out[10..14].copy_from_slice(&54u32.to_le_bytes());
+        out[14..18].copy_from_slice(&40u32.to_le_bytes());
+        out[18..22].copy_from_slice(&width.to_le_bytes());
+        out[22..26].copy_from_slice(&height.to_le_bytes());
+        out[26..28].copy_from_slice(&1u16.to_le_bytes());
+        out[28..30].copy_from_slice(&24u16.to_le_bytes());
+        out
+    }
+
+    /// 49차 BUG-031: BMP 는 PNG 로 바꿔 보내고, 10 MiB 를 넘는 그림은 줄인 뒤에 한도를 본다.
+    #[cfg(windows)]
+    #[test]
+    fn bitmaps_and_very_large_pictures_are_converted_before_the_size_limit() {
+        let dir = attach_dir();
+        let small = dir.join("small.bmp");
+        std::fs::write(&small, bmp(4, 3)).unwrap();
+        assert_eq!(load_image(&small).expect("a small BMP is sent").0, "image/png");
+        let large = dir.join("large.bmp");
+        std::fs::write(&large, bmp(2400, 1600)).unwrap();
+        assert!(std::fs::metadata(&large).unwrap().len() > 10 * 1024 * 1024);
+        let (mime, b64) = load_image(&large).expect("a large picture is made smaller first");
+        assert_eq!(mime, "image/png");
+        assert!(b64.len() < 2 * 1024 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 무압축 회색조 TIFF — `pages` 장, 각 장에 방향 표지.
+    #[cfg(windows)]
+    fn tiff(width: u16, height: u16, pages: usize, orientation: u16) -> Vec<u8> {
+        let mut out = b"II*\0".to_vec();
+        out.extend(8u32.to_le_bytes());
+        for page in 0..pages {
+            let data = out.len() + 2 + 9 * 12 + 4;
+            let len = usize::from(width) * usize::from(height);
+            let entries: [(u16, u16, u32); 9] = [
+                (256, 3, width.into()),
+                (257, 3, height.into()),
+                (258, 3, 8),
+                (259, 3, 1),
+                (262, 3, 1),
+                (273, 4, data as u32),
+                (274, 3, orientation.into()),
+                (278, 3, height.into()),
+                (279, 4, len as u32),
+            ];
+            out.extend(9u16.to_le_bytes());
+            for (tag, kind, value) in entries {
+                out.extend(tag.to_le_bytes());
+                out.extend(kind.to_le_bytes());
+                out.extend(1u32.to_le_bytes());
+                out.extend(value.to_le_bytes());
+            }
+            let next = if page + 1 == pages { 0 } else { (data + len) as u32 };
+            out.extend(next.to_le_bytes());
+            out.resize(data + len, 128);
+        }
+        out
+    }
+
+    #[cfg(windows)]
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let rgb = vec![90u8; (width * height * 3) as usize];
+        crate::cowork::encode_png_rgb(width, height, &rgb, crate::cowork::PngFilter::Sub, flate2::Compression::fast()).unwrap()
+    }
+
+    /// 보낸 그림의 (바이트, 가로, 세로).
+    #[cfg(windows)]
+    fn sent(path: &std::path::Path) -> (Vec<u8>, u32, u32) {
+        use base64::Engine as _;
+        let (_, b64) = load_image(path).expect("sent");
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let (w, h) = crate::desktop::scale::pixel_size(&bytes).expect("a picture");
+        (bytes, w, h)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_icon_sends_its_largest_picture_and_the_content_decides_the_format() {
+        let dir = attach_dir();
+        let (small, large) = (png(16, 16), png(48, 48));
+        let mut ico = vec![0, 0, 1, 0, 2, 0];
+        let mut at = 6 + 2 * 16;
+        for (edge, data) in [(16u8, &small), (48, &large)] {
+            ico.extend([edge, edge, 0, 0, 1, 0, 32, 0]);
+            ico.extend((data.len() as u32).to_le_bytes());
+            ico.extend((at as u32).to_le_bytes());
+            at += data.len();
+        }
+        ico.extend([small, large].concat());
+        let file = dir.join("app.ico");
+        std::fs::write(&file, ico).unwrap();
+        assert_eq!(sent(&file).1, 48);
+
+        // 이름만 .png 인 BMP 는 PNG 로 바꿔 보낸다.
+        let renamed = dir.join("renamed.png");
+        std::fs::write(&renamed, bmp(4, 3)).unwrap();
+        assert!(sent(&renamed).0.starts_with(b"\x89PNG"));
+
+        // 알파가 전부 0 인 32비트 BMP 는 흰 그림이 아니다.
+        let mut clear = bmp(4, 3);
+        clear.resize(54, 0);
+        clear[28] = 32;
+        clear.extend([10u8, 200, 30, 0].repeat(12));
+        let file = dir.join("clear.bmp");
+        std::fs::write(&file, clear).unwrap();
+        let (_, _, pixels) = crate::desktop::windows::wic::decode(&sent(&file).0, 0, 0).unwrap();
+        assert_eq!(&pixels[..3], &[10, 200, 30]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_tiff_is_turned_upright_and_its_other_pages_are_mentioned() {
+        let dir = attach_dir();
+        let file = dir.join("scan.tif");
+        std::fs::write(&file, tiff(40, 20, 3, 6)).unwrap();
+        let (_, w, h) = sent(&file);
+        assert_eq!((w, h), (20, 40));
+        let msgs = vec![json!({ "role": "user", "content": format!("read it\n[Attachment: {}]", file.display()) })];
+        let out = super::expand_vision_messages(&msgs, "http://127.0.0.1:8000/v1", &json!("auto"), false);
+        let text = out[0]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("first of 3 pages of scan.tif"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_with_too_many_pixels_is_refused_even_when_the_file_is_small() {
+        let dir = attach_dir();
+        let file = dir.join("huge.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bytes.extend(30_000u32.to_be_bytes());
+        bytes.extend(30_000u32.to_be_bytes());
+        bytes.extend([1, 0, 0, 0, 0]);
+        std::fs::write(&file, bytes).unwrap();
+        assert!(load_image(&file).is_none());
+        let msgs = vec![json!({ "role": "user", "content": format!("what?\n[Attachment: {}]", file.display()) })];
+        let out = super::expand_vision_messages(&msgs, "http://127.0.0.1:8000/v1", &json!("auto"), false);
+        let text = out[0]["content"].as_str().expect("stays text");
+        assert!(text.contains("more than 50 million pixels"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 49차 BUG-031: 보내지 못한 그림은 모델에게도 알린다 — 본 것처럼 답하지 않게.
+    #[test]
+    fn a_picture_that_cannot_be_sent_is_said_so_to_the_model() {
+        let dir = attach_dir();
+        let broken = dir.join("broken.png");
+        std::fs::write(&broken, vec![7u8; 11 * 1024 * 1024]).unwrap();
+        let msgs = vec![json!({ "role": "user", "content": format!("what is it?\n[Attachment: {}]", broken.display()) })];
+        for (url, setting) in [
+            ("http://127.0.0.1:8000/v1", "auto"),
+            ("https://api.example.com/v1", "auto"),
+            ("http://127.0.0.1:8000/v1", "off"),
+        ] {
+            let out = super::expand_vision_messages(&msgs, url, &json!(setting), false);
+            let text = out[0]["content"].as_str().expect("stays text");
+            assert!(text.starts_with("what is it?") && text.contains("[Image not sent to you: broken.png"), "{url} {setting}: {text}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4191,40 +4635,93 @@ mod tests {
         assert!(sse_from_plain_response(&json!({ "error": { "message": "x" } })).contains("\"error\""));
     }
 
-    #[test]
-    fn rc13_header_wait_shrinks_only_on_a_retry_after_silence() {
-        assert_eq!(header_wait_limit_ms(300_000, false), 300_000);
-        assert_eq!(header_wait_limit_ms(300_000, true), SILENT_RETRY_HEADER_TIMEOUT_MS);
-        assert_eq!(header_wait_limit_ms(10_000, true), 10_000);
-        assert_eq!(header_wait_limit_ms(0, true), 0, "explicit unlimited stays unlimited");
-        // 기본 설정의 최악: 300 + 30 + 30 초 (+ 재시도 지연) — 예전 300 × 3 = 900 초.
-        let worst: u64 = (0..3).map(|i| header_wait_limit_ms(DEFAULT_FIRST_TOKEN_TIMEOUT_MS, i > 0)).sum();
-        assert_eq!(worst, 360_000);
+    /// 답 없이 연결을 끊는 서버: 요청을 다 읽고 닫든, 읽지 않고 닫든(RST) 그렇게 말하고 다시 시도할 오류로 본다.
+    #[tokio::test]
+    async fn a_server_that_hangs_up_without_an_answer_is_told_apart_and_retried() {
+        use crate::recovery::FailureKind;
+        for reads_the_request in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut first = [0u8; 1];
+                    let _ = std::io::Read::read(&mut stream, &mut first);
+                    if reads_the_request {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+                        let _ = std::io::copy(&mut stream, &mut std::io::sink());
+                    }
+                }
+            });
+            let mut settings = crate::config::Settings::default();
+            settings.base_url = format!("http://127.0.0.1:{port}/v1");
+            settings.model = "mock".into();
+            let (_tx, cancel) = tokio::sync::watch::channel(false);
+            let result = Provider::connect(&settings).chat(&[json!({ "role": "user", "content": "x" })], &[], &cancel).await;
+            let err = result.err().expect("the server never answers").to_string();
+            assert!(err.contains(CONNECTION_CLOSED) && !err.contains(CONNECTION_REFUSED), "{err}");
+            assert_eq!(FailureKind::from_error(&err), FailureKind::Transient, "{err}");
+        }
     }
 
-    /// RC-13(실행 QA 4차): 실제 요청 경로 — 재시도 표식이 켜지면 설정(120초)이 아니라 30초에 끝나고,
-    /// 오류에 "응답 헤더 없음" 표식이 붙어 재시도 루프가 알아본다.
+    /// 49차 BUG-070: 아무도 듣지 않는 주소는 "연결 거부" 로 알아본다 — reqwest 문구에는 원인이 없다.
     #[tokio::test]
-    async fn rc13_retry_after_silence_waits_for_headers_only_30s() {
-        let (addr, srv) = spawn_silent_server(std::time::Duration::from_secs(90)).await;
+    async fn a_port_nobody_listens_on_is_reported_as_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut settings = crate::config::Settings::default();
+        settings.base_url = format!("http://127.0.0.1:{port}/v1");
+        settings.model = "mock".into();
+        let provider = Provider::connect(&settings);
+        let (_tx, cancel) = tokio::sync::watch::channel(false);
+        let result = provider.chat(&[json!({ "role": "user", "content": "x" })], &[], &cancel).await;
+        let err = result.err().expect("nobody listens").to_string();
+        assert!(err.contains(CONNECTION_REFUSED), "{err}");
+    }
+
+    /// 49차 BUG-027: 한 번에 하나만 처리하는 서버가 바쁘면 헤더가 늦게 온다 — 재시도도 첫 시도만큼 기다린다(예전: 30초).
+    #[tokio::test]
+    async fn a_retry_after_silence_waits_for_a_busy_server_as_long_as_the_first_try() {
+        let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let addr = spawn_plain_json_server(std::time::Duration::from_secs(32), body).await;
         let mut settings = crate::config::Settings::default();
         settings.base_url = format!("http://{addr}/v1");
         settings.model = "mock".into();
-        settings.raw["runtime"]["firstTokenTimeoutMs"] = json!(120_000);
+        settings.raw["runtime"]["firstTokenTimeoutMs"] = json!(60_000);
         let provider = Provider::connect(&settings);
         provider.set_retry_after_silence(true);
         let (_tx, rx) = tokio::sync::watch::channel(false);
-        let started = std::time::Instant::now();
-        let err = provider
+        let turn = provider
             .chat_stream(&[json!({ "role": "user", "content": "hi" })], &[], &rx, None)
             .await
-            .err()
-            .expect("silent server must fail");
-        let elapsed = started.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(45), "took {elapsed:?}");
-        assert!(err.to_string().contains(NO_RESPONSE_HEADERS), "unexpected error: {err}");
-        assert!(err.to_string().contains("first token timeout after 30000ms"), "unexpected error: {err}");
-        srv.abort();
+            .expect("a busy server that answers after 32s must not fail the retry");
+        assert_eq!(turn.text, "late");
+    }
+
+    #[test]
+    fn the_waiting_notice_says_the_server_may_be_busy() {
+        for after_silence in [false, true] {
+            let text = waiting_notice_text(std::time::Duration::from_secs(300), after_silence);
+            let prefixed = text.starts_with(WAITING_NOTICE_PREFIX) || text.starts_with(WAITING_NOTICE_PREFIX_EN);
+            assert!(prefixed && (text.contains("다른 요청을 처리") || text.contains("another request")), "{text}");
+        }
+    }
+
+    /// 49차 BUG-072: 답이 멈춘 시간 초과는 영어 원문이 아니라 초와 할 일을 말한다.
+    #[test]
+    fn stream_timeouts_are_explained_with_seconds_and_what_to_do() {
+        let settings = crate::config::Settings::default();
+        let mut wait = StreamWait::new(&settings, None, tokio::time::Instant::now(), &json!({}));
+        wait.idle = std::time::Duration::from_secs(5);
+        let text = stream_timeout_text(&wait.error(WaitCap::Idle).to_string()).expect("idle");
+        assert!(text.contains("5초") || text.contains("5s"), "{text}");
+        assert!(text.contains("요청 타임아웃") || text.contains("Request Timeout"), "{text}");
+        assert!(stream_timeout_text("provider response body timeout after 7000ms").is_some());
+        let lifetime = stream_timeout_text(&wait.error(WaitCap::Lifetime).to_string()).expect("lifetime");
+        assert!(lifetime.contains("30분") || lifetime.contains("30 minutes"), "{lifetime}");
+        assert!(stream_timeout_text("first token timeout after 5000ms").is_none());
+        assert!(stream_timeout_text("provider 500").is_none());
     }
 
     /// E-1(QA 3차): 실패 응답의 헤더만 보내고 본문을 멈춘 서버 — 오류 본문 읽기가
@@ -4676,13 +5173,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("tiny.png");
         std::fs::write(&p, b"\x89PNG\r\n\x1a\nhello").unwrap();
-        let m1 = std::fs::metadata(&p).unwrap();
-        let a = read_image_base64_cached(&p, &m1).unwrap();
-        let b = read_image_base64_cached(&p, &m1).unwrap();
+        let a = load_image(&p).unwrap();
+        let b = load_image(&p).unwrap();
         assert_eq!(a, b);
         std::fs::write(&p, b"\x89PNG\r\n\x1a\nhello-world-updated").unwrap();
-        let m2 = std::fs::metadata(&p).unwrap();
-        let c = read_image_base64_cached(&p, &m2).unwrap();
+        let c = load_image(&p).unwrap();
         assert_ne!(a, c);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4706,5 +5201,19 @@ mod tests {
         let mut reader = SseLineReader::new(futures_util::stream::iter(vec![Ok::<Vec<u8>, anyhow::Error>(big)]));
         let err = reader.next_line().await.expect_err("oversized SSE line must error").to_string();
         assert!(err.contains("exceeded"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod withheld_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_request_says_that_the_saved_key_was_not_sent() {
+        let held = crate::config::Settings { key_withheld: true, ..Default::default() };
+        let hint = Provider::connect(&held).key_hint(reqwest::StatusCode::UNAUTHORIZED);
+        assert!(hint.contains(&crate::config::withheld_key_notice()), "{hint}");
+        assert_eq!(Provider::connect(&held).key_hint(reqwest::StatusCode::INTERNAL_SERVER_ERROR), "");
+        assert_eq!(Provider::connect(&Default::default()).key_hint(reqwest::StatusCode::UNAUTHORIZED), "");
     }
 }
