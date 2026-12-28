@@ -844,6 +844,8 @@
     "/redo": "되돌린 파일 변경 다시 적용 (/redo [--skip])",
     "/new": "현재 작업 폴더에서 새 대화 시작",
     "/rename": "현재 대화 이름 변경 (/rename <새 제목>)",
+    "/notepad": "모든 요청에 함께 보낼 메모 (/notepad [priority|working|manual <글> | remove <구분> <번호> | prune <구분|all> <개수>])",
+    "/project-memory": "모든 요청에 함께 보낼 프로젝트 정보 (/project-memory [set <이름> <내용> | remove <이름>])",
     "/storage": "공용 데이터 폴더 및 작업공간 저장소 상태 조회",
     "/addons": "Claude Code 호환 애드온·MCP·스킬·명령 관리",
     "/plugin": "Claude Code 플러그인 및 마켓플레이스 관리",

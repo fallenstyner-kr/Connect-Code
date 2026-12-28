@@ -43,9 +43,13 @@ pub struct ProjectFact {
 }
 
 impl ProjectMemory {
+    pub fn file(workspace: &Path) -> std::path::PathBuf {
+        memory_dir(workspace).join("project.json")
+    }
+
     pub fn load(workspace: &Path) -> Self {
         // V-09: 손상된 파일은 `.corrupt-*.bak` 로 보관한 뒤 빈 값으로 시작한다(다음 저장이 원본을 덮어쓰지 않게).
-        crate::storage::read_json_or_backup(&memory_dir(workspace).join("project.json"))
+        crate::storage::read_json_or_backup(&Self::file(workspace))
     }
 
     pub fn new() -> Self {
@@ -82,7 +86,7 @@ impl ProjectMemory {
         }
         self.facts
             .iter()
-            .map(|f| format!("- {}: {}", f.key, f.value))
+            .map(|f| crate::p6_stores::bullet(&format!("{}: {}", f.key, f.value)))
             .collect::<Vec<_>>()
             .join("\n")
     }

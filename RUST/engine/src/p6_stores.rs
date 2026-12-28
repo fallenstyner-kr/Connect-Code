@@ -105,7 +105,17 @@ pub enum NotepadTier {
     Manual,
 }
 
+/// 티어마다 보관하는 메모 수.
+pub const TIER_CAP: usize = 50;
+
 impl NotepadTier {
+    /// 모델에 싣는 순서.
+    pub const ALL: [NotepadTier; 3] = [NotepadTier::Priority, NotepadTier::Working, NotepadTier::Manual];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tier| tier.as_str() == name)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             NotepadTier::Priority => "priority",
@@ -134,53 +144,67 @@ pub struct NotepadStore {
     pub manual: Vec<NotepadEntry>,
 }
 
+/// 메모 한 개를 목록 한 줄로. 여러 줄이면 들여 쓰고 빈 줄은 뺀다 — 시스템 메시지의 구획은 빈 줄로 나뉜다
+/// (`agent::system_prompt_delta`).
+pub fn bullet(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
+    format!("- {}", lines.join("\n  "))
+}
+
 impl NotepadStore {
+    pub fn file(workspace: &Path) -> std::path::PathBuf {
+        crate::storage::path(workspace, "notepad.json")
+    }
+
     pub fn load(workspace: &Path) -> Self {
-        crate::storage::read_json_or_backup(&crate::storage::path(workspace, "notepad.json"))
+        crate::storage::read_json_or_backup(&Self::file(workspace))
     }
 
-    pub fn save(&self, workspace: &Path) -> std::io::Result<()> {
-        crate::storage::save_json_atomic(&crate::storage::root(workspace).join("notepad.json"), self)
-            .map_err(std::io::Error::other)
+    pub fn tier(&self, tier: NotepadTier) -> &[NotepadEntry] {
+        match tier {
+            NotepadTier::Priority => &self.priority,
+            NotepadTier::Working => &self.working,
+            NotepadTier::Manual => &self.manual,
+        }
     }
 
-    /// 티어에 항목 추가 — cap(기본 50) 초과면 오래된 것 제거.
-    pub fn add(&mut self, tier: NotepadTier, text: &str) {
-        let v = match tier {
+    pub fn tier_mut(&mut self, tier: NotepadTier) -> &mut Vec<NotepadEntry> {
+        match tier {
             NotepadTier::Priority => &mut self.priority,
             NotepadTier::Working => &mut self.working,
             NotepadTier::Manual => &mut self.manual,
-        };
+        }
+    }
+
+    pub fn save(&self, workspace: &Path) -> std::io::Result<()> {
+        crate::storage::save_json_atomic(&Self::file(workspace), self)
+            .map_err(std::io::Error::other)
+    }
+
+    /// 티어에 항목 추가 — `TIER_CAP` 초과면 오래된 것 제거.
+    pub fn add(&mut self, tier: NotepadTier, text: &str) {
+        let v = self.tier_mut(tier);
         v.push(NotepadEntry {
             text: text.to_string(),
             ts: now(),
         });
-        if v.len() > 50 {
-            let remove = v.len() - 50;
+        if v.len() > TIER_CAP {
+            let remove = v.len() - TIER_CAP;
             v.drain(0..remove);
         }
     }
 
-    /// markdown 렌더 — 원본 `renderNotepad`(priority→working→manual).
+    /// markdown 렌더 — 원본 `renderNotepad`(priority→working→manual). 빈 티어는 싣지 않는다.
     pub fn render(&self) -> String {
-        let section = |title: &str, entries: &[NotepadEntry]| {
-            let body = if entries.is_empty() {
-                "- (empty)".to_string()
-            } else {
-                entries
-                    .iter()
-                    .map(|e| format!("- {}", e.text))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            format!("## {title}\n{body}")
-        };
-        format!(
-            "# Notepad\n\n{}\n\n{}\n\n{}\n",
-            section("Priority", &self.priority),
-            section("Working", &self.working),
-            section("Manual", &self.manual)
-        )
+        NotepadTier::ALL
+            .into_iter()
+            .filter(|tier| !self.tier(*tier).is_empty())
+            .map(|tier| {
+                let notes = self.tier(tier).iter().map(|e| bullet(&e.text)).collect::<Vec<_>>().join("\n");
+                format!("## Notepad ({})\n{notes}", tier.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     /// 통계 — 티어별 개수.
@@ -699,7 +723,7 @@ mod tests {
         s.add(NotepadTier::Working, "w2");
         assert_eq!(s.stats(), (1, 2, 0));
         let md = s.render();
-        assert!(md.contains("## Priority"));
+        assert!(md.contains("## Notepad (priority)") && !md.contains("manual"));
         assert!(md.contains("- important"));
         assert!(md.contains("- w1"));
     }

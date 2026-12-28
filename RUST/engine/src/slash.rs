@@ -158,6 +158,22 @@ impl SlashCommandRegistry {
                     workflow: "rename",
                 },
                 SlashCommand {
+                    name: "/notepad",
+                    description: (
+                        "모든 요청에 함께 보낼 메모 (/notepad [priority|working|manual <글> | remove <구분> <번호> | prune <구분|all> <개수>])",
+                        "Notes sent with every request: /notepad [priority|working|manual <text> | remove <list> <number> | prune <list|all> <count>].",
+                    ),
+                    workflow: "notepad",
+                },
+                SlashCommand {
+                    name: "/project-memory",
+                    description: (
+                        "모든 요청에 함께 보낼 프로젝트 정보 (/project-memory [set <이름> <내용> | remove <이름>])",
+                        "Project facts sent with every request: /project-memory [set <name> <text> | remove <name>].",
+                    ),
+                    workflow: "project-memory",
+                },
+                SlashCommand {
                     name: "/storage",
                     description: (
                         "공용 데이터 폴더 및 작업공간 저장소 상태 조회",
@@ -324,6 +340,8 @@ mod tests {
         let r = SlashCommandRegistry::new();
         assert_eq!(r.parse("/autopilot"), Some("autopilot"));
         assert_eq!(r.parse("/plan-execute do X"), Some("plan-execute"));
+        assert_eq!(r.parse_with_objective("/notepad priority a\nb"), Some(("notepad", "priority a\nb".to_string())));
+        assert_eq!(r.parse_with_objective("/project-memory set a b"), Some(("project-memory", "set a b".to_string())));
         assert_eq!(r.parse("/goal ship it"), Some("goal"));
         assert_eq!(r.parse("/ralph ship it"), Some("goal"));
         assert_eq!(r.parse("/multi-edit"), Some("multi-edit"));
@@ -363,9 +381,9 @@ mod tests {
         let q = r.quickpicks();
         let cmds = q["commands"].as_array().unwrap();
         // 9 + G-07 (OMC 4종) + v1.8.5 (/rename · /storage · /addons 3종) + /plugin + /agent-manager + /agents-config + /compact + /help + /version + /new + /status = 24.
-        // 워크플로 24 + 목록에만 있는 직접 처리 명령 3.
-        // `/ccg` 는 동작할 수 없어 목록에서 뺐다(49차 BUG-077).
-        assert_eq!(cmds.len(), 26);
+        // `/ccg` 는 동작할 수 없어 목록에서 뺐고(49차 BUG-077) `/notepad` · `/project-memory` 를 더했다 = 25.
+        // 여기에 목록에만 있는 직접 처리 명령 3.
+        assert_eq!(cmds.len(), 28);
         for (name, _, _) in DIRECT_COMMANDS {
             assert!(cmds.iter().any(|c| c["name"] == name), "{name}");
             assert_eq!(r.parse(name), None, "{name}");

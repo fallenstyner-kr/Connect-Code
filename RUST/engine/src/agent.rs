@@ -344,6 +344,11 @@ fn route_delegation(cfg: &crate::agent_manager::AgentsConfig, name: &mut String,
     }
 }
 
+/// 메모(`/notepad` · `/project-memory`)를 모델에 싣는 크기 상한.
+fn memory_inject_limit(settings: &Settings) -> usize {
+    settings.raw_u64("memory.recall.maxInjectBytes", 16_000) as usize
+}
+
 /// plan/03 §3.1: 불변 시스템 프리픽스(`static_system`)와 턴별 동적 리마인더(`SecondBrain` 검색 결과 등)를 분리한다.
 /// `history[0]` (`role: "system"`)에는 프롬프트에 의존하지 않는 `static_system`만 넣어
 /// 다중 턴 및 `--daemon` 후속 턴에서 로컬 LLM KV-캐시와 Anthropic Prompt Cache가 깨지지 않게 유지한다.
@@ -365,6 +370,13 @@ fn build_static_system_prompt(
         cwd.display(),
         settings.output_language.as_str()
     );
+    // 규칙 파일보다 앞에 둔다 — 창이 작으면 뒤가 잘린다(`fit_system_message`).
+    if let Some(mem_msg) = crate::hooks::MemoryContextHook::inject(cwd, memory_inject_limit(settings)) {
+        if let Some(mem) = mem_msg["content"].as_str() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(mem);
+        }
+    }
     let ctx_max_file = settings.raw_u64("hooks.contextInjection.maxCharsPerFile", 20_000) as usize;
     let ctx_max_total = settings.raw_u64("hooks.contextInjection.maxTotalChars", 80_000) as usize;
     let mut ctx_injected_chars = 0usize;
@@ -389,15 +401,6 @@ fn build_static_system_prompt(
             if !slice.trim().is_empty() {
                 system_prompt.push_str("\n\n[README.md]\n");
                 system_prompt.push_str(&slice);
-            }
-        }
-    }
-    if !args.memory_log_disabled {
-        let max_bytes = settings.raw_u64("memory.recall.maxInjectBytes", 16_000) as usize;
-        if let Some(mem_msg) = crate::hooks::MemoryContextHook::inject(cwd, max_bytes) {
-            if let Some(mem) = mem_msg["content"].as_str() {
-                system_prompt.push_str("\n\n");
-                system_prompt.push_str(mem);
             }
         }
     }
@@ -484,6 +487,41 @@ fn fit_tool_schemas(
     (defs, tokens)
 }
 
+/// `system_prompt_delta` 가 만든 알림의 첫머리.
+const SYSTEM_UPDATE_MARK: &str = "[Session context update]";
+
+/// 저장된 대화를 다시 읽을 때 예전 알림을 걷어낸다. 시스템 메시지는 지금 지시로 새로 만들어지므로, 남기면
+/// "더 새로운 지시" 라고 적힌 옛 메모가 지금 것을 이긴다.
+fn drop_system_updates(messages: &mut [Value]) {
+    for message in messages.iter_mut().filter(|m| m["role"] == "user") {
+        let content = &mut message["content"];
+        let texts: Vec<&mut Value> = match content {
+            Value::Array(parts) => parts.iter_mut().filter_map(|part| part.get_mut("text")).collect(),
+            _ => vec![content],
+        };
+        for text in texts {
+            while let Some(cleaned) = text.as_str().and_then(without_first_system_update) {
+                *text = json!(cleaned);
+            }
+        }
+    }
+}
+
+/// 첫 알림을 걷어낸 글. 알림이 없으면 `None`. 압축한 대화에서는 `<system-reminder>` 앞에 요약이 붙어 있다.
+fn without_first_system_update(text: &str) -> Option<String> {
+    const OPEN: &str = "<system-reminder>\n";
+    const CLOSE: &str = "\n</system-reminder>\n\n";
+    let start = text.match_indices(SYSTEM_UPDATE_MARK).map(|(at, _)| at).find(|at| {
+        // 사용자가 쓴 글 속의 같은 말은 건드리지 않는다.
+        text[..*at].rfind(OPEN).is_some_and(|open| !text[open..*at].contains("</system-reminder>"))
+    })?;
+    let open = text[..start].rfind(OPEN)?;
+    let end = start + text[start..].find(CLOSE)? + CLOSE.len();
+    let others = text[open + OPEN.len()..start].trim_end();
+    let block = if others.is_empty() { String::new() } else { format!("{OPEN}{others}{CLOSE}") };
+    Some(format!("{}{block}{}", &text[..open], &text[end..]))
+}
+
 /// plan2 P2-15 — 대화 도중에는 `history[0]` 를 덮어쓰지 않는다(서버의 대화 캐시가 통째로 버려진다).
 /// 바뀐 문단만 다음 user 메시지의 `<system-reminder>` 로 알린다. `before` 는 모델이 지금 알고 있는 글.
 fn system_prompt_delta(before: &str, after: &str) -> Option<String> {
@@ -491,15 +529,21 @@ fn system_prompt_delta(before: &str, after: &str) -> Option<String> {
     let blocks = |s: &str| s.split("\n\n").map(str::trim).filter(|b| !b.is_empty()).map(str::to_string).collect::<Vec<_>>();
     let (old, new) = (blocks(before), blocks(after));
     let added: Vec<&str> = new.iter().filter(|b| !old.contains(b)).map(String::as_str).collect();
+    let first_line = |b: &str| b.lines().next().unwrap_or("").chars().take(120).collect::<String>();
     let removed: Vec<String> = old
         .iter()
         .filter(|b| !new.contains(b))
-        .map(|b| format!("- {}", b.lines().next().unwrap_or("").chars().take(120).collect::<String>()))
+        .map(|b| {
+            let line = first_line(b);
+            // 같은 제목으로 다시 온 구획(메모를 하나 더한 목록)을 "더는 없다" 로 읽지 않게 가른다.
+            let replaced = added.iter().any(|a| first_line(a) == line);
+            format!("- {line}{}", if replaced { " (replaced by the section above)" } else { "" })
+        })
         .collect();
     if added.is_empty() && removed.is_empty() {
         return None;
     }
-    let mut out = String::from("[Session context update] The instructions in the system prompt changed after this conversation started. Where they differ, follow the newer ones below.");
+    let mut out = format!("{SYSTEM_UPDATE_MARK} The instructions in the system prompt changed after this conversation started. Where they differ, follow the newer ones below.");
     if !added.is_empty() {
         out.push_str("\n\n");
         out.extend(added.join("\n\n").chars().take(MAX_CHARS));
@@ -1236,7 +1280,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             desktop_state.force_dry_run = true;
             prompt = rest;
         }
-        run_history.start(&run_id, &prompt);
+        run_history.start(&run_id, crate::memory_commands::for_run_log(&prompt));
         let is_goal_cont = std::mem::take(&mut next_is_goal_continuation);
         // `/goal` 이 이어 가는 회차는 같은 요청이다 — 앞 회차의 위임 결과를 "지난 요청 것" 으로 빼지 않는다.
         if !is_goal_cont {
@@ -1683,7 +1727,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     .map(String::from)
                     .unwrap_or_else(|| result.to_string());
                 final_text = detail_str.clone();
-                if workflow == "hooks" {
+                // 대화에 남기지 않는 명령. 메모는 시스템 메시지로 가므로 대화에도 남기면 두 번 실리고, 지운 뒤에도 남는다.
+                let kept_out_of_chat = matches!(workflow, "hooks" | "notepad" | "project-memory");
+                if kept_out_of_chat {
                     unrecorded_reply = Some(detail_str.clone());
                 }
                 renderer.reply_shown(&detail_str, !ok);
@@ -1723,7 +1769,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     continue;
                 }
                 // 49차 BUG-021: 훅 목록 · 승인 대기에는 명령줄이 담긴다 — `/help` 처럼 모델에 보내는 대화에는 넣지 않는다.
-                if workflow == "hooks" {
+                if kept_out_of_chat {
                     continue;
                 }
                 // BUG-005(13차 QA): `role: "assistant"` 만 history에 추가하면 `system -> assistant` 또는
@@ -2304,7 +2350,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         // plan/03 §3.1: 턴마다 바뀌는 SecondBrain 검색 결과 등은 `history[0]`(system)가 아니라
         // 해당 `user` 메시지 직전 `<system-reminder>` 로 배치해 KV-캐시 프리픽스를 보존한다.
         let mut dynamic_reminders = build_dynamic_turn_reminders(&cwd, &settings, &prompt);
-        dynamic_reminders.extend(system_delta.take());
         let multi_edit = settings.mode == crate::config::RunMode::MultiEdit || matches!(active_workflow.as_deref(), Some("multi-edit" | "ultrawork"));
         if multi_edit && settings.permission_mode != crate::config::PermissionMode::ReadOnly {
             // 49차 BUG-026: 창이 작아 도구를 줄여도 나눠 맡기는 도구는 남긴다.
@@ -2318,6 +2363,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 dynamic_reminders.extend(submodule_reminder(&cwd));
             }
         }
+        // 맨 뒤에 둔다 — 다시 읽을 때 여기서 끝까지 걷어낸다(`drop_system_updates`).
+        dynamic_reminders.extend(system_delta.take());
         let user_msg_content = attach_turn_reminders_to_user_prompt(&effective_prompt, &dynamic_reminders);
         history.push(json!({ "role": "user", "content": user_msg_content }));
 
@@ -7767,6 +7814,10 @@ fn read_terminal_steer() -> Option<String> {
 /// 모델을 부르기 전에 끝난 지시도 대화에 남긴다(LOOP-5) — 남기지 않으면 다음 "계속"이 무엇을 잇는지 알 수 없다.
 /// 지시와 답을 짝으로 넣어 역할이 번갈아 나온다.
 fn record_unanswered_turn(history: &mut Vec<Value>, prompt: &str, reply: &str) {
+    // 메모 명령은 실행됐을 때도 대화에 넣지 않는다. 저장하지 않은 메모가 지시로 읽히지 않게.
+    if crate::memory_commands::is_memory_command(prompt) {
+        return;
+    }
     history.push(json!({ "role": "user", "content": prompt }));
     history.push(json!({ "role": "assistant", "content": reply }));
 }
@@ -7777,22 +7828,30 @@ fn drop_stopped_prompts(
     history: &mut Vec<Value>,
     renderer: &mut WebviewRenderer,
 ) {
-    let mut count = 0;
+    let (mut count, mut notes) = (0, 0);
     while let Some(left) = queue.dequeue() {
         record_unanswered_turn(history, &left.text, "[중단됨]");
-        count += 1;
+        if crate::memory_commands::is_memory_command(&left.text) {
+            notes += 1;
+        } else {
+            count += 1;
+        }
     }
+    let mut messages = Vec::new();
     if count > 0 {
-        renderer.event(&json!({
-            "type": "userMessage",
-            "event": {
-                "message": crate::i18n::tr(
-                    &format!("중지해서 대기 중이던 지시 {count}개는 실행하지 않았습니다. 대화에 남겼으니 필요하면 다시 보내 주세요."),
-                    &format!("Stopped. {count} waiting instruction(s) were not run. They are kept in the conversation — send again if needed."),
-                ),
-                "level": "warning",
-            },
-        }));
+        messages.push(crate::i18n::tr(
+            &format!("중지해서 대기 중이던 지시 {count}개는 실행하지 않았습니다. 대화에 남겼으니 필요하면 다시 보내 주세요."),
+            &format!("Stopped. {count} waiting instruction(s) were not run. They are kept in the conversation — send again if needed."),
+        ));
+    }
+    if notes > 0 {
+        messages.push(crate::i18n::tr(
+            &format!("중지해서 대기 중이던 메모 명령 {notes}개는 실행하지 않았습니다. 필요하면 다시 입력해 주세요."),
+            &format!("Stopped. {notes} waiting note command(s) were not run. Type them again if needed."),
+        ));
+    }
+    for message in messages {
+        renderer.event(&json!({ "type": "userMessage", "event": { "message": message, "level": "warning" } }));
     }
 }
 
@@ -12930,6 +12989,7 @@ fn load_history(session_file: &Path) -> Vec<Value> {
     // 읽을 때 걷어내므로 이미 그렇게 저장된 세션 파일도 그대로 다시 쓸 수 있다.
     let lead = leading_system_count(&msgs);
     msgs.drain(..lead);
+    drop_system_updates(&mut msgs);
     msgs
 }
 
@@ -14202,6 +14262,18 @@ async fn run_workflow_with_settings(
                         crate::i18n::tr("이름을 바꿀 활성 대화가 없습니다.", "No active session to rename.").to_string()
                     },
                 })
+            }
+        }
+        "notepad" | "project-memory" => {
+            let scope = crate::memory_commands::MemoryScope {
+                workspace: cwd,
+                read_only: settings.permission_mode == crate::config::PermissionMode::ReadOnly,
+                max_inject_bytes: memory_inject_limit(settings),
+            };
+            if name == "notepad" {
+                crate::memory_commands::slash_notepad(&scope, raw_args)
+            } else {
+                crate::memory_commands::slash_project_memory(&scope, raw_args)
             }
         }
         "storage" => slash_storage_report(cwd, raw_args),
@@ -17838,6 +17910,94 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 명령줄은 실행마다 엔진이 새로 뜬다 — 적어 둔 메모가 다음 실행의 시스템 메시지에 실리고, 지우면 빠진다.
+    #[tokio::test]
+    async fn saved_notes_reach_the_model_in_later_runs_until_removed() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-ac-notes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _root = crate::session::TestRootGuard::set(&dir.join("data"));
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![sse_text_turn("ok", "stop"), sse_text_turn("ok", "stop")]).await;
+        for prompt in ["/notepad priority NOTE_A", "/project-memory set db FACT_B", "first", "/notepad remove priority 1", "second"] {
+            RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+            let args = make_test_args(&dir, prompt, &base_url, json!({}));
+            // VS2022 확장은 늘 `--memory-log-disabled` 를 준다. 원본처럼 실행 기록만의 옵션이라 메모를 막지 않는다.
+            assert!(args.memory_log_disabled);
+            run_command(&args).await.unwrap();
+            assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst), "{prompt}");
+        }
+        let sent = reqs.lock().await;
+        assert_eq!(sent.len(), 2, "메모 명령은 모델을 부르지 않는다");
+        let system = sent[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("## Notepad (priority)\n- NOTE_A") && system.contains("- db: FACT_B"), "{system}");
+        let second = sent[1]["messages"].to_string();
+        assert!(second.contains("FACT_B") && !second.contains("NOTE_A"), "{second}");
+        assert!(!std::fs::read_to_string(dir.join("session.json")).unwrap().contains("NOTE_A"));
+
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        run_command(&make_test_args(&dir, "/notepad nonsense", &base_url, json!({}))).await.unwrap();
+        assert!(RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst), "틀린 명령은 실패로 끝난다");
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 창은 엔진 하나로 대화를 잇는다 — 메모가 바뀌어도 시스템 메시지는 그대로 두고(서버 캐시) 바뀐 것만 알린다.
+    #[tokio::test]
+    async fn notes_changed_during_a_conversation_are_announced_without_touching_the_system_message() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-ac-notes-live-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _root = crate::session::TestRootGuard::set(&dir.join("data"));
+        let (base_url, reqs) = spawn_scripted_sse_server((0..3).map(|_| sse_text_turn("ok", "stop")).collect()).await;
+        let control = dir.join("ctl.json");
+        let inbox = control.with_extension("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let mut args = make_test_args(&dir, "FirstQuestion", &base_url, json!({}));
+        args.daemon = true;
+        args.control_file = Some(control);
+        let seen = reqs.clone();
+        let driver = tokio::spawn(async move {
+            let steps = [
+                r#"{"prompts":[{"text":"/notepad priority NOTE_A","mode":"queue"},{"text":"SecondQuestion","mode":"queue"}]}"#,
+                r#"{"prompts":[{"text":"/notepad remove priority 1","mode":"queue"},{"text":"ThirdQuestion","mode":"queue"}]}"#,
+                r#"{"shutdown":true}"#,
+            ];
+            for (i, step) in steps.into_iter().enumerate() {
+                for _ in 0..600 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    if seen.lock().await.len() > i {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                std::fs::write(inbox.join(format!("0{i}.json")), step).unwrap();
+            }
+        });
+        run_command(&args).await.unwrap();
+        driver.await.unwrap();
+
+        let sent = reqs.lock().await;
+        assert_eq!(sent.len(), 3);
+        let last = |i: usize| sent[i]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+        assert!(!sent[0].to_string().contains("NOTE_A"));
+        assert!(last(1).contains("NOTE_A") && last(1).contains("SecondQuestion"), "{}", last(1));
+        assert!(last(2).contains("no longer in effect") && last(2).contains("Notepad (priority)") && !last(2).contains("NOTE_A"), "{}", last(2));
+        for i in 1..3 {
+            assert_eq!(sent[i]["messages"][0], sent[0]["messages"][0], "대화 앞부분은 바뀌지 않는다");
+        }
+        drop(sent);
+
+        // 창을 다시 열면 시스템 메시지가 지금 메모로 새로 만들어진다 — 예전 알림이 그보다 새 지시로 남지 않는다.
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![sse_text_turn("ok", "stop")]).await;
+        run_command(&make_test_args(&dir, "FourthQuestion", &base_url, json!({}))).await.unwrap();
+        let sent = reqs.lock().await;
+        let all = sent[0]["messages"].to_string();
+        assert!(all.contains("SecondQuestion") && all.contains("FourthQuestion"), "{all}");
+        assert!(!all.contains("NOTE_A") && !all.contains(SYSTEM_UPDATE_MARK), "{all}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn slash_storage_writes_paired_user_assistant_and_rename_honors_custom_session() {
         let _guard = AGENT_RUN_MUTEX.lock().await;
@@ -20645,6 +20805,54 @@ mod desktop_tool_tests {
         assert!(delta.contains("Mode: plan") && delta.contains("Rule C"), "{delta}");
         assert!(!delta.contains("You are an agent.") && !delta.contains("Rule B"), "그대로인 문단은 보내지 않는다: {delta}");
         assert!(delta.contains("- Mode: run") && delta.contains("- Rule A"), "{delta}");
+        assert!(!delta.contains("replaced by"), "{delta}");
+
+        // 목록에 하나를 더하면 새 목록이 앞의 것을 갈음한다 — "더는 없다" 로 읽히지 않는다.
+        let delta = system_prompt_delta("Base\n\n## Notes\n- a", "Base\n\n## Notes\n- a\n- b").unwrap();
+        assert!(delta.contains("## Notes\n- a\n- b") && delta.ends_with("- ## Notes (replaced by the section above)"), "{delta}");
+    }
+
+    #[test]
+    fn old_system_updates_are_dropped_when_a_chat_is_loaded_again() {
+        let update = system_prompt_delta("Base\n\nOld", "Base\n\nNew").unwrap();
+        let sent = |reminders: &[&str]| {
+            let reminders: Vec<String> = reminders.iter().map(|r| r.to_string()).collect();
+            json!({ "role": "user", "content": attach_turn_reminders_to_user_prompt("question\n\nmore", &reminders) })
+        };
+        let mut messages = vec![
+            sent(&[&update]),
+            json!({ "role": "assistant", "content": "ok" }),
+            sent(&["[Second Brain] fact", &update]),
+            sent(&["[Second Brain] fact"]),
+            json!({ "role": "user", "content": format!("what is {SYSTEM_UPDATE_MARK}?") }),
+        ];
+        drop_system_updates(&mut messages);
+        assert_eq!(messages[0]["content"], "question\n\nmore");
+        assert_eq!(messages[2], sent(&["[Second Brain] fact"]));
+        assert_eq!(messages[3], sent(&["[Second Brain] fact"]));
+        assert_eq!(messages[4]["content"], "what is [Session context update]?");
+
+        // 압축은 요약을 남긴 첫 지시 앞에 붙인다. 이미지가 있으면 조각으로 나뉜다.
+        let summary = format!("{}build it\n\n---\n", crate::p9_runtime::ANCHOR_PREFIX);
+        let with_update = sent(&[&update])["content"].as_str().unwrap().to_string();
+        let mut messages = vec![
+            json!({ "role": "user", "content": format!("{summary}{with_update}") }),
+            json!({ "role": "user", "content": [{ "type": "text", "text": summary }, { "type": "text", "text": with_update }, { "type": "image_url", "image_url": { "url": "x" } }] }),
+        ];
+        drop_system_updates(&mut messages);
+        assert_eq!(messages[0]["content"], format!("{summary}question\n\nmore"));
+        assert_eq!(messages[1]["content"][1]["text"], "question\n\nmore");
+        assert_eq!(messages[1]["content"].as_array().unwrap().len(), 3);
+    }
+
+    /// 중지로 실행하지 않은 메모 명령은 대화에 남지 않는다 — 저장을 거절했을 키가 모델로 갈 수 있다.
+    #[test]
+    fn a_stopped_note_command_is_not_put_into_the_chat() {
+        let mut history = Vec::new();
+        record_unanswered_turn(&mut history, "/notepad priority x", "[중단됨]");
+        assert!(history.is_empty());
+        record_unanswered_turn(&mut history, "고쳐줘", "[중단됨]");
+        assert_eq!(history.len(), 2);
     }
 
     #[test]

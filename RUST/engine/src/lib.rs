@@ -47,6 +47,7 @@ pub mod mcp;
 pub mod mcp_host;
 pub mod mcp_pool;
 pub mod memory;
+pub mod memory_commands;
 pub mod model;
 pub mod model_server;
 pub mod multiedit;

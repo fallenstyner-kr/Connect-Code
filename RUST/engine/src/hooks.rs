@@ -1553,7 +1553,7 @@ impl MemoryContextHook {
         let memory = crate::p10_tools::build_memory_inject(workspace, max_bytes)?;
         Some(json!({
             "role": "system",
-            "content": format!("[Memory Context]\n{}", memory)
+            "content": format!("[Memory Context]\nNotes the user saved for this workspace with /notepad and /project-memory. The current request comes first where they differ.\n\n{memory}")
         }))
     }
 }

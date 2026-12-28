@@ -256,33 +256,24 @@ pub fn collect_context(
 
 // ================================================================ MemoryContextHook (C11)
 
-/// 메모리 주입 — 원본 `buildMemoryInject`. Notepad + ProjectMemory, 빈 스토어 제외.
-/// `max_bytes` 는 설정 `memory.recall.maxInjectBytes` — 예전에는 4,000 으로 고정돼 설정이 먹지 않았다(plan2 P2-18).
-pub fn build_memory_inject(workspace: &Path, max_bytes: usize) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-
-    // Notepad — 실제 항목이 하나라도 있을 때만.
-    let notepad = crate::p6_stores::NotepadStore::load(workspace);
-    let has_notepad = notepad
-        .stats()
-        .0
-        .saturating_add(notepad.stats().1)
-        .saturating_add(notepad.stats().2)
-        > 0;
-    if has_notepad {
-        parts.push(format!("## Notepad\n{}", notepad.render()));
-    }
-
-    // ProjectMemory — 실제 항목이 하나라도 있을 때만.
+/// 모델에 실을 메모 전체 — Notepad 다음에 ProjectMemory. 저장한 것이 없으면 빈 글.
+pub fn memory_text(workspace: &Path) -> String {
+    let mut parts = vec![crate::p6_stores::NotepadStore::load(workspace).render()];
     let memory = crate::memory::ProjectMemory::load(workspace);
     if !memory.all().is_empty() {
-        parts.push(memory.render());
+        parts.push(format!("## Project memory\n{}", memory.render()));
     }
+    parts.retain(|part| !part.is_empty());
+    parts.join("\n\n")
+}
 
-    if parts.is_empty() {
+/// 메모리 주입 — 원본 `buildMemoryInject`.
+/// `max_bytes` 는 설정 `memory.recall.maxInjectBytes` — 예전에는 4,000 으로 고정돼 설정이 먹지 않았다(plan2 P2-18).
+pub fn build_memory_inject(workspace: &Path, max_bytes: usize) -> Option<String> {
+    let joined = memory_text(workspace);
+    if joined.is_empty() {
         return None;
     }
-    let joined = parts.join("\n\n");
     if joined.len() > max_bytes {
         let mut end = max_bytes;
         while end > 0 && !joined.is_char_boundary(end) {
@@ -641,7 +632,7 @@ mod tests {
         let inject = build_memory_inject(&root, 16_000).unwrap();
         assert!(inject.contains("## Notepad"));
         assert!(inject.contains("- important"));
-        assert!(inject.contains("- fact: value"));
+        assert!(inject.contains("## Project memory\n- fact: value"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

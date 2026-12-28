@@ -321,16 +321,19 @@ pub fn write_targets_of(input: &Value) -> Vec<String> {
     out
 }
 
-/// 사용자 폴더(데이터 루트)에 있는 상태 파일 이름 — 신뢰 규칙 · 에이전트 설정 · 훅 · 애드온 · 시크릿 · 설정 · 환경변수.
+/// 사용자 폴더(데이터 루트)에 있는 상태 파일 이름 — 신뢰 규칙 · 에이전트 설정 · 훅 · 애드온 · 시크릿 · 설정 · 환경변수 ·
+/// 메모(모든 요청에 지시로 실린다).
 /// plan/12 로 `.connect-code/` 밖으로 나온 뒤에는 위의 `.connect-code` 세그먼트 규칙에 걸리지 않으므로 따로 지킨다(N-5).
 /// 이름만으로 넓게 막지 않도록 **데이터 루트 아래** 의 이 이름들로 좁힌다.
 const USER_STATE_FILES: &[&str] =
-    &["trust.json", "exec-trust.json", "agents_config.json", "hooks.json", "claude-addons.json", "secrets.json", "config.json", ".env"];
+    &["trust.json", "exec-trust.json", "agents_config.json", "hooks.json", "claude-addons.json", "secrets.json", "config.json", ".env", "notepad.json"];
 
 fn is_user_state_file(real: &Path, opts: SensitivePathOptions) -> bool {
     let Some(name) = real.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
     let name = if opts.case_insensitive { name.to_lowercase() } else { name };
-    if !USER_STATE_FILES.contains(&name.as_str()) {
+    // `project.json` 은 흔한 이름이라 프로젝트 메모리의 폴더까지 본다.
+    let is_project_memory = name == "project.json" && real.parent().and_then(Path::file_name).is_some_and(|dir| dir.eq_ignore_ascii_case("memory"));
+    if !USER_STATE_FILES.contains(&name.as_str()) && !is_project_memory {
         return false;
     }
     let root = crate::workspace_guard::canonical_or_real(&crate::session::data_root());
@@ -3381,7 +3384,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let state_dir = crate::storage::root(&ws);
         std::fs::create_dir_all(&state_dir).unwrap();
-        for name in ["trust.json", "exec-trust.json", "agents_config.json", "hooks.json", "secrets.json", "config.json"] {
+        for name in ["trust.json", "exec-trust.json", "agents_config.json", "hooks.json", "secrets.json", "config.json", "notepad.json", "memory/project.json"] {
             let target = state_dir.join(name);
             assert!(
                 is_sensitive_write_target(&serde_json::json!({ "path": target.to_string_lossy() }), &ws),

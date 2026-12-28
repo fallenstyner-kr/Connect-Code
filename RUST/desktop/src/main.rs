@@ -4503,7 +4503,9 @@ fn dispatch_prompt_now(
         .unwrap_or_else(|| format!("p-{}", uuid::Uuid::new_v4().simple()));
     *ctx.latest_prompt.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
     *ctx.current_prompt_id.lock().unwrap_or_else(|e| e.into_inner()) = prompt_id_owned.clone();
-    ctx.regen_prompts.lock().unwrap_or_else(|e| e.into_inner()).insert(prompt_id_owned.clone(), text.to_string());
+    if !changes_state_again(text) {
+        ctx.regen_prompts.lock().unwrap_or_else(|e| e.into_inner()).insert(prompt_id_owned.clone(), text.to_string());
+    }
     ctx.live_turn.lock().unwrap_or_else(|e| e.into_inner()).clear();
     save_pending_draft(&ctx.workspace, text);
     let mut start = TurnStart::of(&ctx.workspace, &desktop_session_file(&ctx.workspace));
@@ -4720,7 +4722,8 @@ fn record_interrupted_turn(ctx: &Ctx, by_user: bool) {
             return;
         }
     }
-    if !prompt.trim().is_empty() {
+    // 메모 명령은 실행됐을 때도 대화에 넣지 않는다 — 거절했을 키가 모델로 갈 수 있다.
+    if !prompt.trim().is_empty() && !connect_engine::memory_commands::is_memory_command(&prompt) {
         let _ = connect_engine::session::append_aborted_turn(&sf, &prompt, "");
     }
 }
@@ -5078,10 +5081,11 @@ fn start_engine(
                         // 만들어도 드리프트가 생기지 않는다.
                         let augmented = if is_stream_end {
                             let regen_id = ctx_for_tree.current_prompt_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            if regen_id.trim().is_empty() {
-                                l.clone()
-                            } else {
+                            // 등록하지 않은 지시(메모 저장 같은 명령)의 답에는 단추를 달지 않는다.
+                            if ctx_for_tree.regen_prompts.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&regen_id) {
                                 augment_stream_message(&l, &regen_id)
+                            } else {
+                                l.clone()
                             }
                         } else {
                             l.clone()
@@ -8368,15 +8372,16 @@ fn last_user_prompt(workspace: &str) -> Option<String> {
     msgs.iter()
         .rev()
         .filter(|m| m["role"] == "user")
-        // 되돌리기 기록(`/undo` · `/redo`)은 다시 생성할 요청이 아니다 — 다시 보내면 또 되돌린다.
-        .find(|m| !is_restore_command(m["content"].as_str().unwrap_or("")))
+        .find(|m| !changes_state_again(m["content"].as_str().unwrap_or("")))
         .and_then(|m| m["content"].as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
-fn is_restore_command(text: &str) -> bool {
-    matches!(text.split_whitespace().next(), Some("/undo" | "/redo"))
+/// 모델의 답 없이 상태만 바꾸는 명령 — 다시 생성할 답이 없고, 다시 보내면 한 번 더 바뀐다(또 되돌리거나, 덧붙인
+/// 안내 문장까지 메모 · 대화 이름으로 저장한다).
+fn changes_state_again(text: &str) -> bool {
+    matches!(text.split_whitespace().next(), Some("/undo" | "/redo" | "/rename" | "/notepad" | "/project-memory"))
 }
 
 /// VS Code 평탄 점표기(`connectCode.model`, `connectCode.permissions.defaultMode` 등)를 중첩 JSON 으로 정규화한다 (`BUG-016`).
@@ -13338,6 +13343,11 @@ mod tests {
         // 이전 질문이 없습니다" 안내)으로 끝난다.
         assert_eq!(resolve_regenerate_target(Some("regen-unknown"), &known, ws), None);
         assert_eq!(resolve_regenerate_target(Some("regen-unknown"), &empty, ws), None);
+
+        for command in ["/undo", "/redo --skip", "/rename 새 제목", "/notepad priority a", "/project-memory set a b"] {
+            assert!(changes_state_again(command), "{command}");
+        }
+        assert!(!changes_state_again("/goal 메모 정리") && !changes_state_again("notepad 가 뭐야?"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
