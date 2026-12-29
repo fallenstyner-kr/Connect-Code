@@ -1390,21 +1390,84 @@
       recentA2aTasks: [],
       verifyMap: {},
       verifySeq: 0,
-      latestVerifySeq: {}
+      latestVerifySeq: {},
+      saving: null,     // 답을 기다리는 저장 — 그동안에는 다시 보내지 않는다
+      sent: null,       // 마지막으로 저장을 맡긴 내용(이 탭의 저장 · 관리 창에 넘긴 편집). 답이 오면 그 뒤에 고친 것이 있는지 견준다
+      saveAgain: false, // 저장이 가는 중에 [전체 설정 저장] 을 눌렀다 — 그 뒤의 편집도 저장해야 한다
+      saveBtn: null
     };
-    window.__connectDesktopSettingsAgents = {
+    // `savedRevision` 은 내용이 아니라 파일을 가리키는 값이다 — 저장이 거절되면 그것만 바뀐다.
+    function agentsText() {
+      return JSON.stringify(Object.assign({}, agentsState.config, { savedRevision: undefined }));
+    }
+    // 칸을 쓰는 중에 다시 그리면 초점과 조합 중인 글자가 사라지고, 객체를 바꾸면 그 칸이 버려진 객체를 고친다.
+    function agentFieldInUse() {
+      var a = document.activeElement;
+      return activeCat === "agents" && Boolean(a && content.contains(a) && a.matches("textarea, select, input:not([type=checkbox])"));
+    }
+    function redrawAgents() {
+      if (activeCat === "agents" && !agentFieldInUse()) renderList();
+      else if (navCounts.agents && agentsState.config) {
+        navCounts.agents.textContent = String(1 + (agentsState.config.sub_agents || []).length);
+      }
+    }
+    // 답이 끝내 오지 않으면 "불러오는 중" 에 갇히지 않게 다시 부를 단추를 보인다(저장과 같은 15초).
+    function askForAgents() {
+      if (!post({ type: "agentManager:get" })) return false;
+      agentsState.loading = true;
+      agentsState.late = false;
+      var asked = agentsState.asked = {};
+      setTimeout(function () {
+        if (agentsState.asked !== asked || !agentsState.loading || window.__connectDesktopSettingsAgents !== agentsHost) return;
+        agentsState.late = true;
+        redrawAgents();
+      }, 15000);
+      return true;
+    }
+    // [전체 설정 저장] 이 에이전트 저장에서 멈췄다.
+    function stopFullSave() {
+      pendingSettingsMessage = null;
+      agentsState.saveAgain = false;
+      closingAfterSettingsSave = false;
+      var btn = modal && modal.querySelector(".connect-vsc-footer .primary");
+      if (btn) btn.disabled = false;
+    }
+    function saveAgents() {
+      var saving = agentsState.saving = {};
+      agentsState.sent = agentsText();
+      if (!post({ type: "agentManager:save", config: agentsState.config })) {
+        agentsState.saving = null;
+        return false;
+      }
+      if (agentsState.saveBtn) agentsState.saveBtn.disabled = true;
+      // 답이 끝내 오지 않아도 단추는 다시 눌려야 한다(관리 창과 같은 15초).
+      setTimeout(function () {
+        if (agentsState.saving !== saving || window.__connectDesktopSettingsAgents !== agentsHost) return;
+        agentsState.saving = null;
+        if (agentsState.saveBtn) agentsState.saveBtn.disabled = false;
+        stopFullSave();
+        setStatus(ko ? "저장 응답이 오지 않았습니다. 다시 저장해 주세요." : "No answer to the save. Save again.", true);
+      }, 15000);
+      return true;
+    }
+    var agentsHost = window.__connectDesktopSettingsAgents = {
       onConfigLoaded: function (data) {
         agentsState.loading = false;
+        agentsState.late = !(data && data.config);
         if (data && data.config) {
           agentsState.loaded = true;
-          agentsState.config = data.config;
-          agentsState.config.a2a = Object.assign({
-            enabled: true,
-            verify_cards_before_dispatch: false,
-            local_server_enabled: false,
-            local_server_port: 18790,
-            record_task_log: true
-          }, agentsState.config.a2a || {});
+          // 관리 창을 열 때도 이 답이 온다 — 저장하지 않은 편집은 덮지 않고 아래의 보조 정보만 새로 받는다.
+          if (!agentsState.config || (!agentsState.dirty && !agentFieldInUse())) {
+            agentsState.config = data.config;
+            agentsState.config.a2a = Object.assign({
+              enabled: true,
+              verify_cards_before_dispatch: false,
+              local_server_enabled: false,
+              local_server_port: 18790,
+              record_task_log: true
+            }, agentsState.config.a2a || {});
+            agentsState.dirty = false;
+          }
           agentsState.loadWarning = data.loadWarning || null;
           agentsState.localA2aServer = data.localA2aServer || null;
           agentsState.availableSkills = Array.isArray(data.availableSkills) ? data.availableSkills : [];
@@ -1414,46 +1477,53 @@
           agentsState.builtins = Array.isArray(data.builtinAgents) ? data.builtinAgents : [];
           agentsState.agentCards = (data.agentCards && typeof data.agentCards === "object") ? data.agentCards : {};
           agentsState.recentA2aTasks = Array.isArray(data.recentA2aTasks) ? data.recentA2aTasks : [];
-          agentsState.dirty = false;
         }
-        if (activeCat === "agents") renderList();
-        else if (navCounts.agents && agentsState.config) {
-          navCounts.agents.textContent = String(1 + (agentsState.config.sub_agents || []).length);
-        }
+        redrawAgents();
       },
       onConfigSaved: function (res) {
+        agentsState.saving = null;
+        if (agentsState.saveBtn) agentsState.saveBtn.disabled = false;
         if (res && res.ok) {
-          if (res.config) agentsState.config = res.config;
+          // 저장을 맡긴 뒤에 고친 내용이 있으면 화면을 덮지 않는다.
+          var ours = agentsState.sent !== null;
+          var edited = Boolean(agentsState.dirty && agentsState.config) && agentsText() !== agentsState.sent;
+          agentsState.sent = null;
+          // 맡긴 적 없는 저장이면 옛 값을 둔다 — 다음 저장이 그쪽 변경을 묻지 않고 덮지 않게.
+          if (agentsState.config && res.config && (ours || !edited)) agentsState.config.savedRevision = res.config.savedRevision;
+          if (res.config && !edited && !agentFieldInUse()) agentsState.config = res.config;
           if (res.agentCards) agentsState.agentCards = res.agentCards;
           if (res.localA2aServer !== undefined) agentsState.localA2aServer = res.localA2aServer;
           agentsState.loadWarning = null;
-          agentsState.dirty = false;
+          agentsState.dirty = edited;
+          redrawAgents();
           if (pendingSettingsMessage) {
+            var again = agentsState.saveAgain && edited;
+            agentsState.saveAgain = false;
+            if (again && saveAgents()) return;
             var nextMsg = pendingSettingsMessage;
             pendingSettingsMessage = null;
             if (!post(nextMsg)) {
-              closingAfterSettingsSave = false;
-              var svBtn = modal && modal.querySelector(".connect-vsc-footer .primary");
-              if (svBtn) svBtn.disabled = false;
+              stopFullSave();
               setStatus(TEXT.noHost, true);
             }
             return;
           }
-          setStatus(ko ? "에이전트 · MCP · A2A 설정이 저장되었습니다." : "Agents & A2A configuration saved.", false);
+          if (edited) {
+            if (ours) setStatus(ko ? "저장했습니다. 저장을 누른 뒤에 고친 내용은 아직 저장되지 않았습니다." : "Saved. Changes made after you pressed Save are not saved yet.", true);
+          } else {
+            setStatus(ko ? "에이전트 · MCP · A2A 설정이 저장되었습니다." : "Agents & A2A configuration saved.", false);
+          }
         } else {
           // 다른 창이 먼저 저장해 거절됐으면 새 값을 받아 둔다 — 한 번 더 누르면 덮어쓴다.
           if (res && typeof res.savedRevision === "string" && agentsState.config) agentsState.config.savedRevision = res.savedRevision;
           var wasFullSave = !!pendingSettingsMessage;
-          pendingSettingsMessage = null;
-          closingAfterSettingsSave = false;
-          var saveBtn = modal && modal.querySelector(".connect-vsc-footer .primary");
-          if (saveBtn) saveBtn.disabled = false;
+          stopFullSave();
           if (wasFullSave && activeCat !== "agents") {
             activeCat = "agents";
-          }
+            renderList();
+          } else redrawAgents();
           setStatus((ko ? "에이전트 저장 실패: " : "Agent save failed: ") + ((res && (res.message || (res.errors && res.errors.join(" | ")))) || "error"), true);
         }
-        if (activeCat === "agents") renderList();
       },
       onA2aVerifyResult: function (res) {
         if (!res) return;
@@ -1898,9 +1968,22 @@
 
     function renderAgentsSettingsPanel() {
       content.innerHTML = "";
-      if (!agentsState.loaded && !agentsState.loading) {
-        agentsState.loading = true;
-        post({ type: "agentManager:get" });
+      if (!agentsState.loaded && !agentsState.loading && !agentsState.late) {
+        // 호스트가 없으면 답도 없다 — 다시 부를 단추를 바로 보인다.
+        agentsState.late = !askForAgents();
+      }
+      if (!agentsState.config && agentsState.late) {
+        countBadge.textContent = "";
+        var lateBox = el("div", { class: "connect-desktop-hint", style: "padding:24px;text-align:center" },
+          ko ? "에이전트 구성을 받지 못했습니다. " : "The agent configuration did not arrive. ");
+        var retryBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "다시 불러오기" : "Try again");
+        retryBtn.addEventListener("click", function () {
+          if (!askForAgents()) { setStatus(TEXT.noHost, true); return; }
+          renderAgentsSettingsPanel();
+        });
+        lateBox.appendChild(retryBtn);
+        content.appendChild(lateBox);
+        return;
       }
       if (!agentsState.config) {
         countBadge.textContent = ko ? "불러오는 중..." : "Loading...";
@@ -1939,8 +2022,14 @@
       var bBtns = el("div", { class: "connect-desktop-card-btns" });
       var refreshBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "↻ 새로고침" : "↻ Refresh");
       refreshBtn.addEventListener("click", function () {
-        agentsState.loading = true;
-        post({ type: "agentManager:get" });
+        if (agentsState.dirty && !window.confirm(ko
+          ? "저장하지 않은 에이전트 변경 사항이 있습니다. 버리고 새로고침할까요?"
+          : "You have unsaved agent changes. Discard them and refresh?")) return;
+        if (!askForAgents()) { setStatus(TEXT.noHost, true); return; }
+        // 옛 내용은 지금 비운다 — 답을 기다리는 동안 고친 것이 답에 덮이지 않게.
+        agentsState.config = null;
+        agentsState.dirty = false;
+        renderAgentsSettingsPanel();
       });
       var addBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "+ 에이전트 추가" : "+ Add Agent");
       addBtn.addEventListener("click", function () {
@@ -1976,15 +2065,25 @@
         renderAgentsSettingsPanel();
       });
       var saveAgentsBtn = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "💾 에이전트 · A2A 저장" : "💾 Save Agents & A2A");
+      saveAgentsBtn.disabled = Boolean(agentsState.saving);
+      agentsState.saveBtn = saveAgentsBtn;
       saveAgentsBtn.addEventListener("click", function () {
-        setStatus(ko ? "에이전트 설정 저장 중..." : "Saving agents...", false);
-        post({ type: "agentManager:save", config: cfg });
+        if (agentsState.saving) return;
+        if (saveAgents()) setStatus(ko ? "에이전트 설정 저장 중..." : "Saving agents...", false);
+        else setStatus(TEXT.noHost, true);
       });
       var open3PaneBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "🗗 3단 상세 편집 창" : "🗗 Open 3-Pane Editor");
+      // 저장 전 편집(추가한 에이전트 포함)을 관리 창에 넘긴다 — 안 넘기면 관리 창에 없고, 거기서 저장하면 사라진다.
+      // 거기서 저장하면 그 답이 이 탭의 편집까지 담은 것이므로 맡긴 내용으로 적어 둔다.
+      function draftForManager() {
+        if (!agentsState.dirty) return null;
+        // 저장이 가는 중이면 그 답과 견줄 내용을 덮지 않는다 — 덮으면 저장을 누른 뒤에 고친 것이 답에 지워진다.
+        if (!agentsState.saving) agentsState.sent = agentsText();
+        return JSON.parse(JSON.stringify(cfg));
+      }
       open3PaneBtn.addEventListener("click", function () {
         if (window.__connectAgentManagerUi && typeof window.__connectAgentManagerUi.open === "function") {
-          var draft = (agentsState.dirty && cfg) ? JSON.parse(JSON.stringify(cfg)) : null;
-          window.__connectAgentManagerUi.open(draft);
+          window.__connectAgentManagerUi.open(draftForManager());
         }
       });
       bBtns.appendChild(refreshBtn);
@@ -2074,7 +2173,7 @@
         var info = el("div", { class: "connect-desktop-card-info" });
         var titleRow = el("div", { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap" });
         titleRow.appendChild(el("span", { class: "connect-desktop-badge" + (isMain ? "" : " is-muted") }, isMain ? "MAIN" : (ag.execution_mode || "AUTO")));
-        titleRow.appendChild(el("span", { class: "connect-desktop-badge is-muted" }, ag.a2a.transport === "a2a_remote" ? "A2A Remote" : "A2A Local"));
+        titleRow.appendChild(el("span", { class: "connect-desktop-badge is-muted" }, !isMain && ag.a2a.transport === "a2a_remote" ? "A2A Remote" : "A2A Local"));
         var nameIn = el("input", { type: "text", class: "connect-desktop-input", style: "flex:1 1 160px;min-height:30px;padding:4px 8px;font-weight:700" });
         nameIn.value = ag.name || ag.id;
         nameIn.placeholder = ko ? "에이전트 이름" : "Agent Name";
@@ -2096,9 +2195,7 @@
         var editDetailBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "⚙ 상세 편집" : "⚙ Edit Details");
         function openEditor(tab) {
           if (window.__connectAgentManagerUi && typeof window.__connectAgentManagerUi.openForAgent === "function") {
-            // 저장 전 편집(추가한 에이전트 포함)을 함께 넘긴다 — 안 넘기면 관리 창에 없고, 거기서 저장하면 사라진다.
-            var draft = (agentsState.dirty && cfg) ? JSON.parse(JSON.stringify(cfg)) : null;
-            window.__connectAgentManagerUi.openForAgent(ag.id, tab, draft);
+            window.__connectAgentManagerUi.openForAgent(ag.id, tab, draftForManager());
           }
         }
         editDetailBtn.addEventListener("click", function () { openEditor("server"); });
@@ -2146,12 +2243,19 @@
         var gSrv = el("div", { class: "connect-desktop-grid-2" });
         var trWrap = el("div", { class: "connect-desktop-field" });
         trWrap.appendChild(el("label", {}, ko ? "통신 방식 (로컬 모델 vs 원격 A2A)" : "Transport (Local LLM vs Remote A2A)"));
-        var trSel = select(["a2a_local", "a2a_remote"], ag.a2a.transport || "a2a_local");
-        trSel.addEventListener("change", function () { ag.a2a.transport = trSel.value; agentsState.dirty = true; renderAgentsSettingsPanel(); });
-        trWrap.appendChild(trSel);
+        if (isMain) {
+          // 메인 대화는 저장된 전송 방식을 읽지 않는다 — 고르게 두지 않되 저장된 값은 건드리지 않는다.
+          trWrap.appendChild(el("span", { class: "connect-desktop-hint" }, ko
+            ? "메인 에이전트는 항상 이 앱에서 실행됩니다. 원격 A2A 는 하위 에이전트에서만 고를 수 있습니다."
+            : "The main agent always runs in this app. Only sub-agents can use a remote A2A server."));
+        } else {
+          var trSel = select(["a2a_local", "a2a_remote"], ag.a2a.transport || "a2a_local");
+          trSel.addEventListener("change", function () { ag.a2a.transport = trSel.value; agentsState.dirty = true; renderAgentsSettingsPanel(); });
+          trWrap.appendChild(trSel);
+        }
 
         var epWrap = el("div", { class: "connect-desktop-field" });
-        if (ag.a2a.transport === "a2a_remote") {
+        if (!isMain && ag.a2a.transport === "a2a_remote") {
           epWrap.appendChild(el("label", {}, ko ? "원격 A2A Endpoint URL" : "Remote A2A Endpoint URL"));
           var epIn = textInput(ag.a2a.endpoint_url || "");
           epIn.placeholder = "https://agent.example.com/a2a";
@@ -2612,10 +2716,10 @@
       settingsRebase = settingsSnapshot && settingsSnapshot();
       if (agentsState.dirty && agentsState.config) {
         pendingSettingsMessage = message;
-        if (!post({ type: "agentManager:save", config: agentsState.config })) {
-          pendingSettingsMessage = null;
-          closingAfterSettingsSave = false;
-          save.disabled = false;
+        // 탭의 저장이 아직 가는 중이면 그 답을 받은 뒤에 이어 간다(onConfigSaved).
+        if (agentsState.saving) agentsState.saveAgain = true;
+        else if (!saveAgents()) {
+          stopFullSave();
           setStatus(TEXT.noHost, true);
         }
         return;
@@ -2704,12 +2808,14 @@
     if (settingsChanged) {
       if (settingsRebase) settingsRebase();
       settingsRebase = null;
-      if (closingAfterSettingsSave) {
+      // 저장을 누른 뒤에 고친 것이 있으면 닫지 않는다 — 닫으면 말없이 사라진다.
+      if (closingAfterSettingsSave && !settingsChanged()) {
         closingAfterSettingsSave = false;
         setStatus(TEXT.saved, false);
         close();
         return;
       }
+      closingAfterSettingsSave = false;
       setStatus(TEXT.saved, false);
       return;
     }

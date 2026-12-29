@@ -5,8 +5,9 @@
 //! 반복된다. 프로세스 공용 풀을 `OnceLock` 으로 1회 초기화하고, 요청별 타임아웃은
 //! `RequestBuilder::timeout(...)` 으로 지정한다.
 
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 /// 같은 서버 안의 리다이렉트(`/mcp` → `/mcp/`, http → https)는 따라가고, 다른 서버로 가는 것은 멈춘다.
 /// 다른 서버로 따라가면 `x-api-key` 같은 헤더가 함께 넘어간다 (SEC-H02).
@@ -57,6 +58,34 @@ fn should_preconnect(base_url: &str) -> bool {
         "http" => !loopback,
         _ => false,
     }
+}
+
+/// 서버마다 모델의 글자를 마지막으로 받은 때. 한 번에 하나씩 답하는 서버에서 순서를 기다리는 요청이
+/// "무응답"으로 끊기지 않게 한다(plan/49 M-04).
+static STREAM_DATA: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
+/// 같은 서버인지 가르는 이름 — `host:port`.
+pub fn server_key(url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else { return url.trim().to_string() };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let host = if host == "localhost" { "127.0.0.1" } else { &host };
+    format!("{host}:{}", parsed.port_or_known_default().unwrap_or(0))
+}
+
+/// 이 서버에서 모델의 글자를 받았다.
+pub fn note_stream_data(server: &str) {
+    let mut seen = STREAM_DATA.lock().unwrap_or_else(PoisonError::into_inner);
+    match seen.get_mut(server) {
+        Some(at) => *at = Instant::now(),
+        None => {
+            seen.insert(server.to_string(), Instant::now());
+        }
+    }
+}
+
+/// 이 프로세스의 어느 요청이든 이 서버에서 글자를 마지막으로 받은 때.
+pub fn last_stream_data(server: &str) -> Option<Instant> {
+    STREAM_DATA.lock().unwrap_or_else(PoisonError::into_inner).get(server).copied()
 }
 
 /// API 서버의 TCP·TLS 연결을 시작 때 미리 연다(plan2 P2-1). 결과는 버린다 — 실패하면 실제 요청이 새로 연결한다.

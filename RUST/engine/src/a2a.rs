@@ -32,6 +32,8 @@ const DEFAULT_LOG_READ_LIMIT: usize = 40;
 const A2A_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// 최근 항목을 읽을 때 항목 하나에 잡는 바이트 상한(끝에서부터 이만큼×개수만 읽는다).
 const A2A_LOG_BYTES_PER_ENTRY: u64 = 4096;
+/// M-43(plan/49): 작업 로그 한 항목에 적는 실패 사유의 글자 수 상한.
+const A2A_LOG_ERROR_CHARS: usize = 4000;
 /// M-2(plan/17): 동시에 열 수 있는 연결 수와, 그중 느린 핸들러(`message/send`)가 붙잡을 수 있는 수.
 /// 핸들러 몫을 연결 몫보다 작게 둬서 핸들러가 전부 묶여도 Agent Card 조회·상태 조회·취소는 항상 받을 수 있다.
 const MAX_CONNECTIONS: usize = 64;
@@ -46,6 +48,61 @@ pub const A2A_HOPS_HEADER: &str = "X-Connect-A2A-Hops";
 tokio::task_local! {
     /// 지금 처리 중인 A2A 요청의 호출 깊이 — 서버가 핸들러를 이 범위 안에서 실행하고, 클라이언트는 `+1` 을 헤더로 보낸다.
     pub static A2A_HOPS: u32;
+}
+
+/// M-10(plan/49): 답을 기다리는 호출자의 연결 상태.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CallerState {
+    #[default]
+    Listening,
+    /// 상대가 쓰기를 닫았다 — 떠났는지, 보낸 뒤 쓰기만 닫고 답을 기다리는지 구별할 수 없다.
+    Closed,
+    /// 연결이 강제로 끊겼다 — 답을 받을 길이 없다.
+    Reset,
+}
+
+/// 답을 기다리는 호출자의 연결을 가리키는 손잡이(복제본은 같은 연결을 본다).
+#[derive(Clone, Default)]
+pub struct CallerLink(Arc<tokio::sync::watch::Sender<CallerState>>);
+
+impl CallerLink {
+    fn is_gone(&self) -> bool {
+        *self.0.borrow() != CallerState::Listening
+    }
+
+    /// 연결이 강제로 끊길 때까지 기다린다(끊기지 않으면 끝나지 않는다).
+    pub async fn reset(&self) {
+        let _ = self.0.subscribe().wait_for(|s| *s == CallerState::Reset).await;
+    }
+}
+
+tokio::task_local! {
+    static A2A_CALLER: CallerLink;
+}
+
+/// 지금 처리 중인 요청의 호출자. 서버를 거치지 않은 호출은 늘 듣고 있는 것으로 본다.
+pub fn current_caller() -> CallerLink {
+    A2A_CALLER.try_with(Clone::clone).unwrap_or_default()
+}
+
+/// 핸들러가 도는 동안 호출자의 연결을 지켜본다. 요청 뒤에 더 온 바이트는 읽지 않는 값이라 버리고, 계속 보내면 그만 본다.
+async fn watch_caller(stream: &TcpStream, caller: &CallerLink) -> std::convert::Infallible {
+    let (mut buf, mut extra) = ([0u8; 1024], 0usize);
+    while extra < MAX_HTTP_HEADER_BYTES && stream.readable().await.is_ok() {
+        match stream.try_read(&mut buf) {
+            Ok(0) => {
+                caller.0.send_replace(CallerState::Closed);
+                break;
+            }
+            Ok(n) => extra += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => {
+                caller.0.send_replace(CallerState::Reset);
+                break;
+            }
+        }
+    }
+    std::future::pending().await
 }
 
 /// 클라이언트가 이번 요청에 실을 호출 깊이(바깥 요청 깊이 + 1, 바깥 요청이 없으면 1).
@@ -75,6 +132,12 @@ pub fn bounded_in_current_hops<F: Future>(fut: F) -> impl Future<Output = Option
 
 /// 시간 초과로 끝난 요청의 오류 앞에 붙는 표지 — 원격이 아직 처리 중일 수 있어 다시 보내지 않는다(`is_retryable_send_error`).
 pub const TIMEOUT_MARK: &str = "[timeout] ";
+/// 연결하지 못한 요청의 표지 — 원격이 받은 적이 없으므로 다시 보내도 같은 일이 겹치지 않는다.
+pub const CONNECT_MARK: &str = "[connect] ";
+/// 원격이 바빠서 일을 시작하지 않고 돌려보낸 요청(JSON-RPC `-32009`)의 표지 — 다시 보낸다.
+pub const BUSY_MARK: &str = "[busy] ";
+/// "바쁨"의 JSON-RPC 오류 번호.
+const RPC_BUSY: i32 = -32009;
 
 /// 경로 한 조각으로 쓸 값을 퍼센트 인코딩한다(영숫자와 `-_.~` 만 그대로). 원격이 돌려준 작업 id 에 `/`·`?` 가 있어도
 /// 요청 경로가 바뀌지 않게 한다.
@@ -91,34 +154,50 @@ pub(crate) fn encode_path_segment(s: &str) -> String {
 }
 
 fn send_error(what: &str, e: &reqwest::Error) -> String {
-    if e.is_timeout() {
+    if e.is_connect() {
+        format!("{CONNECT_MARK}{what}: {e}")
+    } else if e.is_timeout() {
         format!("{TIMEOUT_MARK}{what}: {e} (the remote agent may still be working on it)")
     } else {
         format!("{what}: {e}")
     }
 }
 
-/// 보내기 오류를 다시 시도해 볼 만한가 — 연결 실패 · 429 · 5xx 만. 시간 초과(원격이 아직 처리 중일 수 있어 중복 작업을 만든다) ·
-/// 4xx(인증 · 요청 오류) · 응답 해석 실패는 다시 보내도 같다. 응답 본문을 읽다 실패한 것(시간 초과 · 상한 초과)은 원격이 이미
-/// 요청을 받은 뒤라 다시 보내면 작업이 중복된다.
+/// 보내기 오류를 다시 시도해 볼 만한가 — 원격에 닿지 못했거나(연결 실패) 원격이 바쁨으로 돌려보낸 것(JSON-RPC 바쁨 · 429 · 503)만.
+/// 보낸 뒤의 시간 초과 · 끊김 · 본문 읽기 실패와 그 밖의 5xx(500 · 중계 서버의 502 · 504)는 원격이 이미 그 일을 했거나 하고 있을 수
+/// 있어 다시 보내면 작업이 겹치고, 4xx(인증 · 요청 오류) · 응답 해석 실패는 다시 보내도 같다.
 pub fn is_retryable_send_error(e: &str) -> bool {
-    if e.starts_with(TIMEOUT_MARK) {
-        return false;
+    matches!(http_status(e), Some(429 | 503)) || e.starts_with(CONNECT_MARK) || e.starts_with(BUSY_MARK)
+}
+
+/// `HTTP 503: …` 꼴 오류의 상태 코드.
+fn http_status(e: &str) -> Option<u16> {
+    e.strip_prefix("HTTP ")?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// 요청이 원격에 닿은 뒤 답을 받지 못한 오류인가(시간 초과 · 끊김 · 본문 읽기 실패 · 중계 서버의 502/504) — 원격이 아직 그 일을
+/// 하고 있을 수 있다.
+pub fn may_still_be_running(e: &str) -> bool {
+    if matches!(http_status(e), Some(502 | 504)) {
+        return true;
     }
-    if let Some(rest) = e.strip_prefix("HTTP ") {
-        let code: u16 = rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        return code == 429 || (500..600).contains(&code);
-    }
-    !(e.contains("read error") || e.contains("parse error") || e.contains("decode failed") || e.contains("Unrecognized A2A") || e.contains("JSON-RPC error"))
+    let e = e.strip_prefix(TIMEOUT_MARK).unwrap_or(e);
+    ["A2A JSON-RPC", "A2A HTTP+JSON", "A2A response"]
+        .iter()
+        .filter_map(|p| e.strip_prefix(p))
+        .any(|rest| rest.starts_with(" send failed") || rest.starts_with(" read error"))
 }
 
 #[cfg(test)]
-static TEST_HANDLER_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// 시험마다 따로다(시험의 서버는 그 시험의 스레드에서 돈다) — 함께 도는 다른 시험의 긴 요청을 끊지 않게.
+    static TEST_HANDLER_TIMEOUT_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 fn handler_timeout() -> Duration {
     #[cfg(test)]
     {
-        let ms = TEST_HANDLER_TIMEOUT_MS.load(std::sync::atomic::Ordering::SeqCst);
+        let ms = TEST_HANDLER_TIMEOUT_MS.get();
         if ms > 0 {
             return Duration::from_millis(ms);
         }
@@ -153,7 +232,7 @@ impl HandlerFailure {
 
     fn rpc_code(&self) -> i32 {
         match self {
-            HandlerFailure::Busy => -32009,
+            HandlerFailure::Busy => RPC_BUSY,
             HandlerFailure::Timeout => -32008,
             HandlerFailure::Loop => -32010,
             HandlerFailure::Failed(_) => -32000,
@@ -170,8 +249,9 @@ impl HandlerFailure {
     }
 }
 
-/// 핸들러를 한도·시간 제한·순환 검사와 함께 실행한다.
+/// 핸들러를 한도·시간 제한·순환 검사와 함께 실행한다. 그동안 `stream` 에서 호출자가 떠나는지 지켜본다(`current_caller`).
 async fn call_handler(
+    stream: &TcpStream,
     handler: &A2aMessageHandler,
     work_sem: &Arc<tokio::sync::Semaphore>,
     hops: u32,
@@ -184,8 +264,13 @@ async fn call_handler(
     let Ok(_permit) = work_sem.clone().try_acquire_owned() else {
         return Err(HandlerFailure::Busy);
     };
-    let fut = A2A_HOPS.scope(hops, handler(agent_id, req));
-    match tokio::time::timeout(handler_timeout(), fut).await {
+    let caller = CallerLink::default();
+    let fut = A2A_CALLER.scope(caller.clone(), A2A_HOPS.scope(hops, handler(agent_id, req)));
+    let done = tokio::select! {
+        done = tokio::time::timeout(handler_timeout(), fut) => done,
+        never = watch_caller(stream, &caller) => match never {},
+    };
+    match done {
         Ok(Ok(resp)) => Ok(resp),
         // 핸들러가 "바쁨" 문구로 거절하면 503(다시 시도)으로 알린다 — 500 으로 보이면 호출자가 고장으로 오해한다.
         Ok(Err(e)) if e == A2A_BUSY_MESSAGE => Err(HandlerFailure::Busy),
@@ -567,6 +652,11 @@ pub struct AgentCard {
     pub default_output_modes: Vec<String>,
     #[serde(default)]
     pub skills: Vec<AgentSkill>,
+    /// 인증 방식과 요구(v1.0 `securitySchemes` · `securityRequirements`). 버전마다 모양이 달라 값 그대로 둔다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_schemes: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_requirements: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
 }
@@ -726,12 +816,67 @@ pub struct JsonRpcResponse {
 /// 외부에서 A2A 로 들어온 요청이 하위 에이전트를 부르는 동시 수 — **하나**(plan/44 S-11, 사용자 결정).
 /// 로컬 LLM 서버 하나를 여러 외부 호출이 동시에 두드리거나 메인 에이전트의 호출을 줄 세우지 않게 한다.
 pub const EXTERNAL_AGENT_CONCURRENCY: usize = 1;
+/// M-10(plan/49): 호출자가 떠난 실행이 멈추기를 다음 호출자가 기다리는 시간. 넘으면 바쁨으로 답한다.
+const SLOT_HANDOVER_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub struct A2aTaskStore {
     inner: Arc<Mutex<TaskStoreState>>,
     /// 외부 요청이 에이전트를 돌리는 자리(서버·저장소당 하나). 복제본은 같은 자리를 나눠 쓴다.
     external_agent: Arc<tokio::sync::Semaphore>,
+    /// 지금 자리를 쓰는 작업.
+    slot_holder: Arc<Mutex<Option<SlotHolder>>>,
+}
+
+struct SlotHolder {
+    task_id: String,
+    /// 답을 기다리는 호출자. `returnImmediately` 작업은 연결을 닫는 것이 정상이라 두지 않는다(`None`).
+    caller: Option<CallerLink>,
+}
+
+/// 외부 요청이 에이전트를 돌리는 자리 — 놓으면(작업이 끝나거나 호출이 버려지면) 돌아간다.
+pub struct ExternalSlot {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    holder: Arc<Mutex<Option<SlotHolder>>>,
+}
+
+impl Drop for ExternalSlot {
+    fn drop(&mut self) {
+        // 자리 주인을 지우는 것과 자리를 내놓는 것을 한 잠금 안에서 — 그 사이에 온 호출자가 엇갈린 상태를 보지 않게.
+        let mut holder = self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        *holder = None;
+        drop(self.permit.take());
+    }
+}
+
+/// 작업을 취소하지 못한 이유 — 없는 작업(404 · `-32001`)과 이미 끝난 작업(409 · `-32002`)을 구별한다(M-48).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelError {
+    NotFound(String),
+    NotCancelable(String),
+}
+
+impl CancelError {
+    fn http(&self) -> (u16, &'static str) {
+        match self {
+            CancelError::NotFound(_) => (404, "Not Found"),
+            CancelError::NotCancelable(_) => (409, "Conflict"),
+        }
+    }
+
+    fn rpc_code(&self) -> i32 {
+        match self {
+            CancelError::NotFound(_) => -32001,
+            CancelError::NotCancelable(_) => -32002,
+        }
+    }
+}
+
+impl std::fmt::Display for CancelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (CancelError::NotFound(why) | CancelError::NotCancelable(why)) = self;
+        f.write_str(why)
+    }
 }
 
 impl Default for A2aTaskStore {
@@ -739,6 +884,7 @@ impl Default for A2aTaskStore {
         A2aTaskStore {
             inner: Arc::default(),
             external_agent: Arc::new(tokio::sync::Semaphore::new(EXTERNAL_AGENT_CONCURRENCY)),
+            slot_holder: Arc::default(),
         }
     }
 }
@@ -749,6 +895,8 @@ struct TaskStoreState {
     order: Vec<String>,
     /// M-7: 작업별 취소 알림 — `cancel_task` 가 성공하면 켜져, 그 작업을 실제로 돌리는 쪽(서브 에이전트 호출)이 멈춘다.
     cancels: HashMap<String, tokio::sync::watch::Sender<bool>>,
+    /// 서버를 닫았다 — 이미 받아 둔 연결이 뒤늦게 맡기는 작업도 시작하자마자 멈춘다(M-11).
+    closed: bool,
 }
 
 impl A2aTaskStore {
@@ -757,9 +905,34 @@ impl A2aTaskStore {
     }
 
     /// 외부 요청이 에이전트를 돌릴 자리 하나를 잡는다. 이미 다른 외부 요청이 돌고 있으면 `None`(호출자는 바쁨으로 답한다).
-    /// 돌려받은 자리는 놓을 때(작업이 끝나거나 호출이 버려질 때) 자동으로 돌아온다.
-    pub fn try_external_agent_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.external_agent.clone().try_acquire_owned().ok()
+    /// 다만 그 요청의 호출자(`caller`)가 이미 떠났으면 그 작업을 멈추고 자리를 넘겨받는다(M-10).
+    pub async fn take_external_slot(&self, task_id: &str, caller: Option<CallerLink>) -> Option<ExternalSlot> {
+        let hold = |holder: &mut Option<SlotHolder>, permit| {
+            *holder = Some(SlotHolder { task_id: task_id.to_string(), caller });
+            ExternalSlot { permit: Some(permit), holder: self.slot_holder.clone() }
+        };
+        let abandoned = {
+            let mut holder = self.slot_holder.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(permit) = self.external_agent.clone().try_acquire_owned() {
+                return Some(hold(&mut holder, permit));
+            }
+            holder.as_ref().filter(|h| h.caller.as_ref().is_some_and(CallerLink::is_gone))?.task_id.clone()
+        };
+        let _ = self.cancel_task(&abandoned);
+        let permit = tokio::time::timeout(SLOT_HANDOVER_WAIT, self.external_agent.clone().acquire_owned()).await.ok()?.ok()?;
+        Some(hold(&mut self.slot_holder.lock().unwrap_or_else(|e| e.into_inner()), permit))
+    }
+
+    /// 서버를 닫을 때 — 끝나지 않은 작업을 모두 취소하고, 이미 받아 둔 연결이 새로 맡기는 작업도 돌리지 않는다.
+    pub fn close(&self) {
+        let running: Vec<String> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.tasks.values().filter(|t| !t.status.state.is_terminal()).map(|t| t.id.clone()).collect()
+        };
+        for id in running {
+            let _ = self.cancel_task(&id);
+        }
     }
 
     pub fn create_task(
@@ -817,12 +990,18 @@ impl A2aTaskStore {
 
     /// 이 작업의 취소 알림을 받는 쪽을 만든다. `cancel_task` 가 성공하면 값이 `true` 가 된다(작업이 없으면 항상 `false`).
     /// 작업이 끝나면(`update_status` 로 종단 상태) 알림은 정리되고, 받는 쪽은 "닫힘"이 된다.
+    /// 알림을 걸기 전에 이미 취소됐거나(자리를 기다리던 중) 서버가 닫혔으면 처음부터 `true` 다.
     pub fn register_cancel(&self, task_id: &str) -> tokio::sync::watch::Receiver<bool> {
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        if let Ok(mut guard) = self.inner.lock() {
-            if guard.tasks.contains_key(task_id) {
-                guard.cancels.insert(task_id.to_string(), tx);
-            }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.tasks.get(task_id).map(|t| t.status.state);
+        let (tx, rx) = tokio::sync::watch::channel(state == Some(TaskState::Canceled));
+        if state.is_some() {
+            guard.cancels.insert(task_id.to_string(), tx);
+        }
+        let closed = guard.closed;
+        drop(guard);
+        if closed {
+            let _ = self.cancel_task(task_id);
         }
         rx
     }
@@ -944,20 +1123,23 @@ impl A2aTaskStore {
         }
     }
 
-    pub fn cancel_task(&self, task_id: &str) -> Result<Task, String> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| "Task store mutex poisoned".to_string())?;
+    pub fn cancel_task(&self, task_id: &str) -> Result<Task, CancelError> {
+        self.cancel_task_scoped(task_id, None)
+    }
+
+    /// Z-04 · M-48: `agent` 가 있으면 다른 에이전트의 작업은 없는 것으로 본다.
+    pub fn cancel_task_scoped(&self, task_id: &str, agent: Option<&str>) -> Result<Task, CancelError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let task = guard
             .tasks
             .get_mut(task_id)
-            .ok_or_else(|| format!("Task '{task_id}' not found"))?;
+            .filter(|t| agent.map_or(true, |a| task_agent_matches(t, a)))
+            .ok_or_else(|| CancelError::NotFound(format!("Task '{task_id}' not found")))?;
         if task.status.state.is_terminal() {
-            return Err(format!(
+            return Err(CancelError::NotCancelable(format!(
                 "Task '{task_id}' is already in terminal state {}",
                 task.status.state.as_str()
-            ));
+            )));
         }
         let msg = Message::agent_text(
             "Task canceled",
@@ -1028,7 +1210,14 @@ pub fn append_a2a_task_log_to(path: &Path, entry: &A2aTaskLogEntry) -> Result<()
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
-    let mut line = serde_json::to_string(entry).map_err(|e| format!("serialize error: {e}"))?;
+    // M-43: 원격의 실패 본문은 수 MB 일 수 있다 — 통째로 적으면 기록 한 줄이 파일 상한을 넘어 다른 기록을 밀어낸다.
+    let mut entry = entry.clone();
+    if let Some(error) = entry.error.as_mut() {
+        if let Some((at, _)) = error.char_indices().nth(A2A_LOG_ERROR_CHARS) {
+            error.truncate(at);
+        }
+    }
+    let mut line = serde_json::to_string(&entry).map_err(|e| format!("serialize error: {e}"))?;
     // M-14: 한 줄을 쓰기 한 번으로 — `writeln!` 은 본문과 줄바꿈을 따로 써서 동시 기록 때 줄이 섞일 수 있다.
     line.push('\n');
     rotate_a2a_log_if_large(path, A2A_LOG_MAX_BYTES);
@@ -1183,6 +1372,10 @@ impl Dialect {
         if self == Dialect::V10 { "CancelTask" } else { "tasks/cancel" }
     }
 
+    pub fn list_method(self) -> &'static str {
+        if self == Dialect::V10 { "ListTasks" } else { "tasks/list" }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Dialect::Legacy => "A2A (card unknown)",
@@ -1270,10 +1463,11 @@ pub fn seed_negotiation(endpoint: &str, card_url_override: &str, binding: &str, 
     }
 }
 
-/// 시험·설정 변경 뒤에 협상 캐시를 비운다.
-pub fn clear_negotiation_cache() {
+/// 시험용: 이 주소의 협상 결과를 잊는다 — 전부 비우면 함께 도는 다른 시험이 심어 둔 결과까지 사라진다.
+#[cfg(test)]
+pub fn forget_negotiation(origin: &str) {
     if let Ok(mut g) = negotiation_cache().lock() {
-        g.clear();
+        g.retain(|key, _| key.strip_prefix(origin).map_or(true, |rest| rest.starts_with(|c: char| c.is_ascii_digit())));
     }
 }
 
@@ -1658,7 +1852,8 @@ impl A2aClient {
                 .get("message")
                 .and_then(|m| m.as_str())
                 .unwrap_or("JSON-RPC error");
-            return Err(format!("A2A JSON-RPC error: {msg}"));
+            let mark = if err.get("code").and_then(Value::as_i64) == Some(RPC_BUSY.into()) { BUSY_MARK } else { "" };
+            return Err(format!("{mark}A2A JSON-RPC error: {}", truncate_str_utf8(msg, A2A_LOG_ERROR_CHARS)));
         }
         let result_val = rpc_resp.get("result").unwrap_or(&rpc_resp);
         parse_send_message_response(result_val)
@@ -1821,6 +2016,69 @@ impl A2aClient {
         }
         serde_json::from_value::<Task>(val["result"].clone())
             .map_err(|e| format!("Task deserialize error: {e}"))
+    }
+
+    /// M-10(plan/49): 보내다 만 요청이 원격에 남긴 작업을 취소한다. 작업 id 는 서버가 정해 답을 받기 전에는 모르므로 이번 호출의
+    /// `contextId` 로 찾는다. 원격이 아직 작업을 만들지 않았을 수 있어 한 번 더 보고, 목록을 지원하지 않는 서버는 조용히 넘어간다.
+    pub async fn cancel_tasks_in_context(
+        endpoint_url: &str,
+        protocol_binding: &str,
+        auth_bearer: Option<&str>,
+        context_id: &str,
+        dialect: Dialect,
+    ) {
+        for wait_ms in [0, 800] {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            let Ok(found) = Self::unfinished_tasks_in_context(endpoint_url, protocol_binding, auth_bearer, context_id, dialect).await else {
+                return;
+            };
+            for id in &found {
+                let _ = Self::cancel_task_as(endpoint_url, protocol_binding, auth_bearer, id, 5, dialect).await;
+            }
+            if !found.is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// 이 대화의 끝나지 않은 작업 id 들. 필터를 무시하고 전부 돌려주는 서버도 있어 `contextId` 를 다시 확인한다 — 남의 작업을
+    /// 취소하지 않는다.
+    async fn unfinished_tasks_in_context(
+        endpoint_url: &str,
+        protocol_binding: &str,
+        auth_bearer: Option<&str>,
+        context_id: &str,
+        dialect: Dialect,
+    ) -> Result<Vec<String>, String> {
+        let base = endpoint_url.trim().trim_end_matches('/');
+        let client = a2a_http_client(5, 5, 5)?;
+        let binding = protocol_binding.trim().to_ascii_uppercase();
+        let req = if binding == "HTTP+JSON" || binding == "HTTP_JSON" || binding == "REST" {
+            client.get(format!("{base}/tasks?contextId={}", encode_path_segment(context_id)))
+        } else {
+            client.post(base).json(&JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: json!(uuid::Uuid::new_v4().to_string()),
+                method: dialect.list_method().to_string(),
+                params: json!({ "contextId": context_id }),
+            })
+        };
+        let mut req = with_version_header(req.timeout(Duration::from_secs(5)).header(A2A_HOPS_HEADER, outgoing_hops().to_string()), dialect);
+        if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        let body = crate::http_pool::read_bounded_text(resp, 8 * 1024 * 1024).await?;
+        let val: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let tasks = val.get("result").unwrap_or(&val).get("tasks").and_then(Value::as_array).ok_or("no task list")?;
+        let unfinished = |t: &&Value| {
+            t["contextId"] == context_id
+                && !serde_json::from_value::<TaskState>(t["status"]["state"].clone()).is_ok_and(|s| s.is_terminal())
+        };
+        Ok(tasks.iter().filter(unfinished).filter_map(|t| t["id"].as_str().map(str::to_string)).collect())
     }
 
     /// 보내기 전에 상대의 방언을 알아낸다 — Agent Card 한 번(가볍게 5초 안쪽)으로 정하고 결과를 기억한다(성공 10분 · 실패 1분).
@@ -2383,11 +2641,8 @@ async fn handle_http_conn(
         .then(|| path.strip_prefix("/tasks/")?.strip_suffix(":cancel"))
         .flatten()
     {
-        let tid = decode_path_segment(raw_tid);
-        return match store.cancel_task(&tid) {
-            Ok(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
-            Err(e) => write_json_response(&mut stream, 409, "Conflict", &json!({ "error": e })).await,
-        };
+        let cancelled = store.cancel_task(&decode_path_segment(raw_tid));
+        return write_cancel_response(&mut stream, cancelled).await;
     }
 
     // REL-H07: 에이전트별 하위 경로(`/agents/{id}/tasks...`) HTTP+JSON(REST) 라우팅 지원.
@@ -2411,14 +2666,8 @@ async fn handle_http_conn(
                 .then(|| tail.strip_prefix("tasks/")?.strip_suffix(":cancel"))
                 .flatten()
             {
-                let tid = decode_path_segment(raw_tid);
-                if store.get_task(&tid, None).is_some_and(|t| !task_agent_matches(&t, &scope)) {
-                    return write_json_response(&mut stream, 404, "Not Found", &json!({ "error": "task not found" })).await;
-                }
-                return match store.cancel_task(&tid) {
-                    Ok(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
-                    Err(e) => write_json_response(&mut stream, 409, "Conflict", &json!({ "error": e })).await,
-                };
+                let cancelled = store.cancel_task_scoped(&decode_path_segment(raw_tid), Some(&scope));
+                return write_cancel_response(&mut stream, cancelled).await;
             }
         }
     }
@@ -2427,7 +2676,7 @@ async fn handle_http_conn(
         let Ok(req) = serde_json::from_slice::<SendMessageRequest>(body_slice) else {
             return write_json_response(&mut stream, 400, "Bad Request", &json!({ "error": "invalid SendMessageRequest" })).await;
         };
-        return match call_handler(&handler, &work_sem, hops, None, req).await {
+        return match call_handler(&stream, &handler, &work_sem, hops, None, req).await {
             Ok(resp) => write_json_response(&mut stream, 200, "OK", &json!(resp)).await,
             Err(f) => {
                 let (code, reason, body) = failure_response(&f);
@@ -2444,7 +2693,7 @@ async fn handle_http_conn(
         let Ok(req) = serde_json::from_slice::<SendMessageRequest>(body_slice) else {
             return write_json_response(&mut stream, 400, "Bad Request", &json!({ "error": "invalid SendMessageRequest" })).await;
         };
-        return match call_handler(&handler, &work_sem, hops, Some(aid), req).await {
+        return match call_handler(&stream, &handler, &work_sem, hops, Some(aid), req).await {
             Ok(resp) => write_json_response(&mut stream, 200, "OK", &json!(resp)).await,
             Err(f) => {
                 let (code, reason, body) = failure_response(&f);
@@ -2483,7 +2732,7 @@ async fn handle_http_conn(
         let resp = match rpc.method.as_str() {
             "message/send" | "SendMessage" => {
                 match serde_json::from_value::<SendMessageRequest>(rpc.params.clone()) {
-                    Ok(req) => match call_handler(&handler, &work_sem, hops, agent_id, req).await {
+                    Ok(req) => match call_handler(&stream, &handler, &work_sem, hops, agent_id, req).await {
                         Ok(res) => JsonRpcResponse {
                             jsonrpc: "2.0".to_string(),
                             id: rpc.id,
@@ -2572,14 +2821,7 @@ async fn handle_http_conn(
             }
             "tasks/cancel" | "CancelTask" => {
                 match serde_json::from_value::<CancelTaskRequest>(rpc.params.clone()) {
-                    Ok(req) => match if store
-                        .get_task(&req.id, None)
-                        .is_some_and(|t| agent_id.as_deref().is_some_and(|a| !task_agent_matches(&t, a)))
-                    {
-                        Err(format!("Task '{}' not found", req.id))
-                    } else {
-                        store.cancel_task(&req.id)
-                    } {
+                    Ok(req) => match store.cancel_task_scoped(&req.id, agent_id.as_deref()) {
                         Ok(task) => JsonRpcResponse {
                             jsonrpc: "2.0".to_string(),
                             id: rpc.id,
@@ -2591,8 +2833,8 @@ async fn handle_http_conn(
                             id: rpc.id,
                             result: None,
                             error: Some(JsonRpcError {
-                                code: -32002,
-                                message: e,
+                                code: e.rpc_code(),
+                                message: e.to_string(),
                                 data: None,
                             }),
                         },
@@ -2658,6 +2900,17 @@ async fn handle_http_conn(
         &json!({ "error": format!("No route for {method} {path}") }),
     )
     .await
+}
+
+/// REST 취소 요청의 답.
+async fn write_cancel_response(stream: &mut TcpStream, cancelled: Result<Task, CancelError>) -> std::io::Result<()> {
+    match cancelled {
+        Ok(t) => write_json_response(stream, 200, "OK", &json!(t)).await,
+        Err(e) => {
+            let (code, reason) = e.http();
+            write_json_response(stream, code, reason, &json!({ "error": e.to_string() })).await
+        }
+    }
 }
 
 /// SEC-M01: DNS 리바인딩 방어 — `Host` 헤더가 있으면 루프백 호스트만 허용한다.
@@ -3319,10 +3572,10 @@ mod tests {
     const MSG_BODY: &str = r#"{"message":{"messageId":"m","role":"ROLE_USER","parts":[{"text":"x"}]}}"#;
 
     /// M-2 · M-3(plan/17): 느린 핸들러가 한도까지 묶여도 Agent Card·상태 조회는 계속 받고, 한도를 넘는 `message:send` 는 503,
-    /// 핸들러가 끝나지 않으면 시간 제한(504)으로 풀린다. (제한 시간 재정의 전역값을 쓰는 시험이라 한 시험 안에서 차례로 확인한다.)
+    /// 핸들러가 끝나지 않으면 시간 제한(504)으로 풀린다. (제한 시간을 바꿔 두는 시험이라 한 시험 안에서 차례로 확인한다.)
     #[tokio::test]
     async fn m2_hung_handlers_never_block_discovery_and_the_handler_limit_answers_503_then_504() {
-        TEST_HANDLER_TIMEOUT_MS.store(2500, std::sync::atomic::Ordering::SeqCst);
+        TEST_HANDLER_TIMEOUT_MS.set(2500);
         let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let entered_h = entered.clone();
         let handler: A2aMessageHandler = Arc::new(move |_a, _r| {
@@ -3380,7 +3633,7 @@ mod tests {
         let late = raw_http(addr, rpc_post("/message:send", "", MSG_BODY), Duration::from_secs(8)).await;
         assert!(late.starts_with("HTTP/1.1 504"), "{late}");
 
-        TEST_HANDLER_TIMEOUT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+        TEST_HANDLER_TIMEOUT_MS.set(0);
         server.abort();
     }
 
@@ -3535,9 +3788,15 @@ mod tests {
         assert_eq!(encode_path_segment("abc-DEF_1.2~x"), "abc-DEF_1.2~x");
         assert_eq!(encode_path_segment("a/b?c#d e"), "a%2Fb%3Fc%23d%20e");
         assert_eq!(encode_path_segment("../x"), "..%2Fx");
-        assert!(is_retryable_send_error("A2A JSON-RPC send failed: error sending request for url (http://x)"));
+        assert!(is_retryable_send_error(&format!("{CONNECT_MARK}A2A JSON-RPC send failed: error sending request for url (http://x)")));
+        assert!(is_retryable_send_error(&format!("{BUSY_MARK}A2A JSON-RPC error: {A2A_BUSY_MESSAGE}")));
+        assert!(!is_retryable_send_error("A2A JSON-RPC send failed: error sending request for url (http://x)"), "it broke after it was sent");
         assert!(is_retryable_send_error("HTTP 503: busy"));
         assert!(is_retryable_send_error("HTTP 429: slow down"));
+        for code in [500, 502, 504] {
+            let e = format!("HTTP {code}: it may have run");
+            assert_eq!((is_retryable_send_error(&e), may_still_be_running(&e)), (false, code != 500), "{e}");
+        }
         assert!(!is_retryable_send_error("HTTP 401: nope"));
         assert!(!is_retryable_send_error("HTTP 400: bad"));
         assert!(!is_retryable_send_error(&format!("{TIMEOUT_MARK}A2A JSON-RPC send failed: timed out")));
@@ -3767,7 +4026,7 @@ mod tests {
         let list = raw_http(addr, rpc("/agents/b", "tasks/list", "{}"), w).await;
         assert!(list.contains("tid-b") && list.contains("tid-none") && !list.contains("tid-a\""), "{list}");
         let cancel = raw_http(addr, rpc("/agents/b", "tasks/cancel", r#"{"id":"tid-a"}"#), w).await;
-        assert!(cancel.contains("-32002"), "{cancel}");
+        assert!(cancel.contains("-32001"), "{cancel}");
         assert!(!store.get_task("tid-a", None).unwrap().status.state.is_terminal());
         server.abort();
     }
@@ -3831,6 +4090,118 @@ mod tests {
         assert!(task_agent_matches(&t, "reviewer") && !task_agent_matches(&t, "other"));
         t.metadata = Some(json!({ "other": 1 }));
         assert!(task_agent_matches(&t, "x"));
+    }
+
+    // ───────────── plan/49 묶음 H ─────────────
+
+    /// M-48: 없는 작업(과 다른 에이전트의 작업)을 취소하면 "없음"(404 · -32001), 끝난 작업이면 "취소할 수 없음"(409 · -32002).
+    #[tokio::test]
+    async fn m48_an_unknown_task_is_not_found_and_a_finished_one_is_not_cancelable() {
+        let store = A2aTaskStore::new();
+        for (id, owner) in [("done", "a"), ("live", "b")] {
+            store.create_task(Some(id), None, Message::user_text("x", None), Some(json!({ "agentId": owner })));
+        }
+        store.update_status("done", TaskState::Completed, None);
+        let handler: A2aMessageHandler = Arc::new(|_a, _r| Box::pin(async { Err("unused".to_string()) }));
+        let (addr, server) =
+            A2aHttpServer::bind("127.0.0.1:0", Default::default(), Default::default(), store.clone(), handler, Arc::new(Mutex::new(None))).await.unwrap();
+        let w = Duration::from_secs(5);
+        for (path, status) in [
+            ("/tasks/nope:cancel", "404"),
+            ("/agents/a/tasks/nope:cancel", "404"),
+            ("/agents/a/tasks/live:cancel", "404"),
+            ("/tasks/done:cancel", "409"),
+            ("/agents/a/tasks/done:cancel", "409"),
+        ] {
+            let r = raw_http(addr, rpc_post(path, "", ""), w).await;
+            assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{path}: {r}");
+        }
+        for (path, id, code) in [("/", "nope", "-32001"), ("/agents/a", "live", "-32001"), ("/", "done", "-32002"), ("/agents/a", "done", "-32002")] {
+            let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"CancelTask","params":{{"id":"{id}"}}}}"#);
+            let r = raw_http(addr, rpc_post(path, "", &body), w).await;
+            assert!(r.contains(code), "{path} {id}: {r}");
+        }
+        assert!(!store.get_task("live", None).unwrap().status.state.is_terminal(), "남의 작업은 건드리지 않는다");
+        server.abort();
+    }
+
+    /// M-42 · M-50: 원격이 받지 못했거나(연결 실패) 바빠서 거절한 요청만 다시 보낸다 — 받은 뒤 끊긴 요청은 같은 일을 두 번 시킨다.
+    #[tokio::test]
+    async fn m42_m50_only_a_request_the_remote_never_ran_is_retryable() {
+        let send = |url: String| async move {
+            let req = SendMessageRequest { message: Message::user_text("x", None), ..Default::default() };
+            A2aClient::send_message(&url, "JSONRPC", None, &req, 10).await.unwrap_err()
+        };
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let e = send(format!("http://{closed}")).await;
+        assert!(is_retryable_send_error(&e), "연결하지 못한 요청은 다시 보낸다: {e}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broken = listener.local_addr().unwrap();
+        let hang_up = tokio::spawn(async move {
+            while let Ok((mut st, _)) = listener.accept().await {
+                let _ = st.read(&mut [0u8; 65536]).await;
+            }
+        });
+        let e = send(format!("http://{broken}")).await;
+        assert!(!is_retryable_send_error(&e), "보낸 뒤 끊긴 요청은 다시 보내지 않는다: {e}");
+        hang_up.abort();
+
+        for (reply, retry) in [(A2A_BUSY_MESSAGE, true), ("the agent failed", false)] {
+            let handler: A2aMessageHandler = Arc::new(move |_a, _r| Box::pin(async move { Err(reply.to_string()) }));
+            let (addr, server) =
+                A2aHttpServer::bind("127.0.0.1:0", Default::default(), Default::default(), A2aTaskStore::new(), handler, Arc::new(Mutex::new(None))).await.unwrap();
+            let e = send(format!("http://{addr}")).await;
+            assert!(e.contains(reply), "{e}");
+            assert_eq!(is_retryable_send_error(&e), retry, "{e}");
+            server.abort();
+        }
+    }
+
+    /// M-10: 호출자가 떠난 실행이 제때 멈추지 않으면 다음 호출자는 몇 초만 기다리고 바쁨을 받는다. 듣고 있는 호출자의 자리는 묻지도 않는다.
+    #[tokio::test]
+    async fn m10_a_run_that_does_not_stop_in_time_keeps_its_slot() {
+        let store = A2aTaskStore::new();
+        store.create_task(Some("old"), None, Message::user_text("x", None), None);
+        let caller = CallerLink::default();
+        let slot = store.take_external_slot("old", Some(caller.clone())).await.unwrap();
+        let started = Instant::now();
+        assert!(store.take_external_slot("new", None).await.is_none());
+        assert!(started.elapsed() < Duration::from_millis(500) && !store.get_task("old", None).unwrap().status.state.is_terminal());
+
+        caller.0.send_replace(CallerState::Closed);
+        assert!(store.take_external_slot("new", None).await.is_none());
+        let waited = started.elapsed();
+        assert!(waited >= SLOT_HANDOVER_WAIT && waited < SLOT_HANDOVER_WAIT * 2, "{waited:?}");
+        assert_eq!(store.get_task("old", None).unwrap().status.state, TaskState::Canceled);
+        drop(slot);
+        assert!(store.take_external_slot("new", None).await.is_some(), "놓은 자리는 바로 돌아온다");
+    }
+
+    /// 자리를 기다리는 사이 취소된 작업은 알림을 거는 순간부터 취소다 — 뒤늦게 돌지 않는다.
+    #[test]
+    fn m10_a_task_canceled_before_it_started_never_starts() {
+        let store = A2aTaskStore::new();
+        store.create_task(Some("t"), None, Message::user_text("x", None), None);
+        assert!(!*store.register_cancel("t").borrow());
+        store.cancel_task("t").unwrap();
+        assert!(*store.register_cancel("t").borrow());
+    }
+
+    /// M-43: 원격의 실패 문구는 수 MB 일 수 있다 — 기록에는 앞 4,000자만 남긴다(글자 경계).
+    #[test]
+    fn m43_a_long_error_is_capped_in_the_task_log() {
+        let dir = std::env::temp_dir().join(format!("connect-a2a-log-err-{}", uuid::Uuid::new_v4()));
+        let file = dir.join("a2a-tasks.jsonl");
+        for error in ["가나다".repeat(5000), "짧은 사유".to_string()] {
+            append_a2a_task_log_to(&file, &A2aTaskLogEntry { error: Some(error), summary: "s".into(), ..Default::default() }).unwrap();
+        }
+        let logged = read_recent_a2a_tasks_from(&file, 5);
+        assert_eq!(logged[0].error.as_deref(), Some("짧은 사유"));
+        let long = logged[1].error.as_deref().unwrap();
+        assert_eq!(long.chars().count(), 4000);
+        assert!("가나다".repeat(5000).starts_with(long) && logged[1].summary == "s");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

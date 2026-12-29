@@ -178,7 +178,7 @@ fn show_app_generation_values(
 ) {
     let Some(s) = settings else { return };
     // 파일이 없으면 앱 서버 주소가 채워져 있어도 엔진은 앱 설정으로 실행한다.
-    if saved && cfg.main_agent.server.is_base_url_configured() {
+    if saved && cfg.main_agent.server.has_own_generation_values() {
         return;
     }
     let now = connect_engine::agent_manager::AgentsConfig::default_from_settings(s).main_agent.server;
@@ -211,7 +211,7 @@ fn unpin_unchanged_main_server(
         (server.top_p, server.top_k, server.timeout_sec) = (unset.top_p, unset.top_k, unset.timeout_sec);
     }
     // 이미 비운 서버는 앱 설정을 따르므로, 보여 준 값을 파일에 남기지 않는다.
-    if !plain.main_agent.server.is_base_url_configured() || plain.unpin_main_server_if_app_default(settings) {
+    if !plain.main_agent.server.has_own_generation_values() || plain.unpin_main_server_if_app_default(settings) {
         *cfg = plain;
     }
 }
@@ -591,7 +591,10 @@ fn release_desktop_control(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cm
 fn clear_after_engine_exit(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
     release_desktop_control(ctx, proxy);
     const CLOSE: &str = "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.closeLeftCards()";
-    let _ = proxy.send_event(Cmd::EvalFireAndForget(CLOSE.into()));
+    const RUNS: &str = "window.__connectAgentManagerUi && window.__connectAgentManagerUi.onEngineExit()";
+    for script in [CLOSE, RUNS] {
+        let _ = proxy.send_event(Cmd::EvalFireAndForget(script.into()));
+    }
 }
 
 const BRAIN_NOTES_LIST: &str = "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onBrainNotesList";
@@ -833,7 +836,16 @@ fn resync_local_a2a(ctx: &Ctx) {
     let settings = connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(&ctx.config_file))).ok();
     let agents = connect_engine::agent_manager::load_agents_config(std::path::Path::new(&ctx.workspace), settings.as_ref());
     let agents = approved_a2a_config(agents, &ctx.workspace, &ctx.config_file);
-    let _ = sync_local_a2a_server(&ctx.local_a2a, &agents, &ctx.workspace);
+    let status = sync_local_a2a_server(&ctx.local_a2a, &agents, &ctx.workspace);
+    tell_a2a_failure(&ctx.local_a2a, &status);
+}
+
+/// 로컬 A2A 서버를 열지 못했으면 화면에 알린다 — 켜 두었는데 꺼져 있는 것을 관리 창을 열어야만 알 수 있었다 (plan/49 M-41).
+fn tell_a2a_failure(cell: &Arc<Mutex<LocalA2aInner>>, status: &LocalA2aStatus) {
+    let text = cell.lock().unwrap_or_else(|e| e.into_inner()).failure_to_tell(status);
+    if let Some(text) = text {
+        queue_notice(text);
+    }
 }
 
 fn spawn_a2a_resync(ctx: &Ctx) {
@@ -866,9 +878,25 @@ struct LocalA2aInner {
     live_token: Arc<Mutex<Option<String>>>,
     /// M-3(plan/17): 서버 수락 루프가 아직 도는가 — 예기치 않게 끝나면 거짓이 되어 화면이 "실행 중"을 계속 보이지 않는다.
     alive: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// 화면에 알린 (포트, 사유).
+    told_failure: Option<(u16, String)>,
 }
 
 impl LocalA2aInner {
+    /// 열지 못한 까닭을 알릴 글. 같은 (포트, 사유)는 한 번만 — 설정을 바꿀 때마다 다시 맞추므로 되풀이된다. 열리거나 끄면 잊는다.
+    fn failure_to_tell(&mut self, status: &LocalA2aStatus) -> Option<String> {
+        let failed = status.error.clone().filter(|_| !status.running).map(|error| (status.port, error));
+        if failed == self.told_failure {
+            return None;
+        }
+        self.told_failure = failed;
+        let (port, error) = self.told_failure.as_ref()?;
+        Some(tr!(
+            "로컬 A2A 서버를 시작하지 못했습니다(포트 {port}): {error}",
+            "Could not start the local A2A server (port {port}): {error}"
+        ))
+    }
+
     fn is_alive(&self) -> bool {
         self.running
             && self
@@ -907,26 +935,6 @@ fn sync_engine_ui_language(config_file: &str) {
     connect_engine::i18n::set_ui_language(lang, host_locale());
 }
 
-/// M-13(plan/17): 카드 변환이 실패하면 빈 맵으로 서버를 띄우지 않고 사유를 돌려준다.
-fn build_cards_hashmap(
-    cfg: &connect_engine::agent_manager::AgentsConfig,
-) -> Result<
-    (
-        HashMap<String, connect_engine::a2a::AgentCard>,
-        connect_engine::a2a::AgentCard,
-    ),
-    String,
-> {
-    let cards_val = connect_engine::agent_manager::build_all_agent_cards(cfg);
-    let cards_map: HashMap<String, connect_engine::a2a::AgentCard> =
-        serde_json::from_value(cards_val).map_err(|e| e.to_string())?;
-    let main_card = cards_map
-        .get(&cfg.main_agent.id)
-        .cloned()
-        .unwrap_or_default();
-    Ok((cards_map, main_card))
-}
-
 /// 설정 파일의 엔진 설정 — 읽을 수 없으면 기본값.
 fn desktop_settings(config_file: &str) -> connect_engine::config::Settings {
     connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(config_file)))
@@ -960,6 +968,18 @@ fn approved_a2a_config(
     cfg
 }
 
+/// 저장 응답에 싣는 설정 — 불러올 때처럼 앱 설정을 따르는 칸에는 실행에 쓰이는 값을 보인다 (plan/49 M-13).
+/// 파일에 적은 값과 `savedRevision` 은 그대로다.
+fn saved_agents_view(
+    cfg: &connect_engine::agent_manager::AgentsConfig,
+    settings: Option<&connect_engine::config::Settings>,
+    path: &std::path::Path,
+) -> Value {
+    let mut shown = cfg.clone();
+    show_app_generation_values(&mut shown, settings, true);
+    with_saved_revision(&shown, path)
+}
+
 fn ensure_a2a_local_token(cfg: &connect_engine::agent_manager::AgentsConfig, workspace: &str) -> Option<String> {
     connect_engine::agent::local_a2a_token(cfg, std::path::Path::new(workspace))
 }
@@ -991,18 +1011,7 @@ fn sync_local_a2a_server(
     }
 
     let desired_port = cfg.a2a.local_server_port.clamp(1024, 65535);
-    let (cards_map, main_card) = match build_cards_hashmap(cfg) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("[a2a] local A2A server not (re)started: could not build the Agent Cards ({e})");
-            let mut inner = cell.lock().unwrap_or_else(|e| e.into_inner());
-            inner.error = Some(connect_engine::i18n::tr(
-                &format!("Agent Card 를 만들지 못해 로컬 A2A 서버를 시작하지 않았습니다: {e}"),
-                &format!("Could not build the Agent Cards, so the local A2A server was not started: {e}"),
-            ));
-            return inner.status();
-        }
-    };
+    let (cards_map, main_card) = connect_engine::agent_manager::build_served_agent_cards(cfg);
     {
         let mut inner = cell.lock().unwrap_or_else(|e| e.into_inner());
         if inner.is_alive() && inner.port == desired_port {
@@ -3587,11 +3596,13 @@ fn handle_normal_ipc(
                                 let mut runtime_cfg = cfg.clone();
                                 let loaded = connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(&cfg_t)));
                                 close_a2a_unless_usable(&mut runtime_cfg, &loaded);
+                                let shown = saved_agents_view(&cfg, loaded.as_ref().ok(), &saved_path);
                                 runtime_cfg.apply_runtime_settings(&loaded.unwrap_or_default(), ws_path);
                                 let a2a_status = sync_local_a2a_server(&a2a_t, &runtime_cfg, &ws_t);
+                                tell_a2a_failure(&a2a_t, &a2a_status);
                                 serde_json::json!({
                                     "ok": true,
-                                    "config": with_saved_revision(&cfg, &saved_path),
+                                    "config": shown,
                                     "localA2aServer": a2a_status,
                                     "agentCards": agent_cards,
                                     "configPath": saved_path.to_string_lossy(),
@@ -3790,10 +3801,13 @@ fn start_host_threads(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>, i
                 st.as_ref(),
             );
             let init_am_cfg = approved_a2a_config(init_am_cfg, &ctx_w.workspace, &ctx_w.config_file);
-            let _ = sync_local_a2a_server(&ctx_w.local_a2a, &init_am_cfg, &ctx_w.workspace);
+            // 화면은 아직 없다 — 안내는 `ready` 를 받을 때까지 남아 있다.
+            let status = sync_local_a2a_server(&ctx_w.local_a2a, &init_am_cfg, &ctx_w.workspace);
+            tell_a2a_failure(&ctx_w.local_a2a, &status);
         }
         // 엔진은 사용자 입력(prompt)이 올 때 시작한다.
         // 초기 헤더 · 파일 트리 · 세션 목록은 웹뷰가 `ready` 를 보낼 때 한 번에 전송한다(BUG-010 중복 스캔 제거).
+        let mut page_ready = false;
         loop {
             // SX-1(코드감사 2026-12-02): 이 루프 한 iteration에서 패닉이 나면 이 스레드가
             // 조용히 죽어 창은 떠 있는데 이후 어떤 입력도 영구 무응답이 된다(로그·재시작 없음).
@@ -3815,6 +3829,11 @@ fn start_host_threads(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>, i
                 handle_normal_ipc(&mut ctx_w, &proxy_w, m, &mut batch);
                 flush_notices(&proxy_w);
                 handle_priority_ipc(&ctx_w, &proxy_w, ipc_inbox.take_priority());
+            }
+            // 뒤에서 도는 일(A2A 서버 맞추기 · 에이전트 저장)이 남긴 안내는 다음 요청을 기다리지 않고 보인다.
+            page_ready |= batch.ready;
+            if page_ready {
+                flush_notices(&proxy_w);
             }
             // 잡혀 있던 대화 파일을 놓았으면 지난 대화를 그린다. 이 반복은 200ms 마다 돈다 — 기다릴 동안 파일을 읽지 않는다.
             let unread = ctx_w.shown.lock().unwrap_or_else(|e| e.into_inner()).is_unread();
@@ -9473,6 +9492,8 @@ fn update_profile(config_file: &str, workspace: &str, m: &Value) -> Result<Strin
     let mut old_names = vec![orig.to_string()];
     old_names.extend(other_key_names(&cfg, orig));
     list = ensure_profile_list(&cfg);
+    // 이 항목을 가리키던 이름 — 새 항목에 없는 것은 에이전트 설정에서도 바꾼다(plan/49 M-09).
+    let called: Vec<String> = profile_names(&list[pos]).map(str::to_string).collect();
     // `id` 가 이름과 다른 항목은 `id` 를 지킨다 — 그 `id` 로 저장한 키와 설정이 남는다.
     let id = list[pos]["id"].as_str().filter(|id| !id.is_empty() && *id != orig).unwrap_or(new_name).to_string();
     list[pos] = serde_json::json!({
@@ -9506,6 +9527,16 @@ fn update_profile(config_file: &str, workspace: &str, m: &Value) -> Result<Strin
         save_api_key_secret_for(config_file, workspace, Some(new_name), k, Some(base_url))?;
     }
     config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
+    let gone: Vec<String> = called.into_iter().filter(|name| *name != id && name != new_name).collect();
+    // 이름이 그대로면 에이전트 설정을 열 일이 없다 — 읽지 못하는 파일을 이름 변경 실패로 알리게 된다.
+    if !gone.is_empty() {
+        if let Err(e) = connect_engine::agent_manager::rename_server_profile(std::path::Path::new(workspace), &gone, new_name) {
+            queue_notice(tr!(
+                "프로필 이름은 바꿨지만 이 프로필을 쓰는 에이전트의 설정을 고치지 못했습니다({e}). 에이전트 관리 창에서 프로필을 다시 고르세요.",
+                "The profile was renamed, but the agents that use it could not be updated ({e}). Pick the profile again in the agent manager."
+            ));
+        }
+    }
     Ok(new_name.to_string())
 }
 
@@ -14913,20 +14944,79 @@ mod tests {
         assert!(st.running, "expected local A2A server running: {:?}", st.error);
         assert_eq!(st.port, port);
 
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        stream
-            .write_all(b"GET /.well-known/agent-card.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .unwrap();
-        let mut raw = String::new();
-        let _ = stream.read_to_string(&mut raw);
+        let card = || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            stream
+                .write_all(b"GET /.well-known/agent-card.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut raw = String::new();
+            let _ = stream.read_to_string(&mut raw);
+            raw
+        };
+        let raw = card();
         assert!(raw.contains("200 OK"), "unexpected HTTP response: {raw}");
         assert!(raw.contains("Desktop A2A Main"), "missing card name: {raw}");
+
+        // M-46(plan/49): 부를 수 있는 에이전트가 생기면 기본 카드는 그 에이전트다. 모델 이름은 싣지 않고, 필요한 토큰은 적는다.
+        cfg.sub_agents.push(connect_engine::agent_manager::SubAgentConfig { id: "helper".into(), name: "Helper".into(), ..Default::default() });
+        assert!(sync_local_a2a_server(&a2a_cell, &cfg, ws.to_str().unwrap()).running);
+        let raw = card();
+        assert!(raw.contains("Helper") && raw.contains("/agents/helper") && raw.contains("httpAuthSecurityScheme"), "{raw}");
+        assert!(!raw.contains("Desktop A2A Main") && !raw.contains("modelId"), "{raw}");
 
         cfg.a2a.local_server_enabled = false;
         let stopped = sync_local_a2a_server(&a2a_cell, &cfg, ws.to_str().unwrap());
         assert!(!stopped.running);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// plan/49 M-41 — 포트를 다른 프로그램이 쓰면 화면에 알린다. 다시 맞출 때마다 되풀이하지 않고, 까닭이 달라지면 다시 알린다.
+    #[test]
+    fn a_local_a2a_server_that_cannot_open_is_told_once_per_port_and_reason() {
+        use std::net::TcpListener;
+        let ws = tmp("local-a2a-busy");
+        let cell = Arc::new(Mutex::new(LocalA2aInner::default()));
+        let mut cfg = connect_engine::agent_manager::AgentsConfig::default();
+        cfg.a2a.local_server_enabled = true;
+        let mut sync = |port: u16, enabled: bool| {
+            cfg.a2a.local_server_port = port;
+            cfg.a2a.local_server_enabled = enabled;
+            let status = sync_local_a2a_server(&cell, &cfg, ws.to_str().unwrap());
+            let told = cell.lock().unwrap().failure_to_tell(&status);
+            (status.running, told)
+        };
+        let (first, second) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
+        let (busy, other) = (first.local_addr().unwrap().port(), second.local_addr().unwrap().port());
+
+        let (running, told) = sync(busy, true);
+        let told = told.expect("포트를 쓸 수 없는 것을 알린다");
+        assert!(!running && told.contains(&busy.to_string()), "{told}");
+        assert_eq!(sync(busy, true), (false, None), "같은 까닭은 되풀이하지 않는다");
+        assert!(sync(other, true).1.is_some_and(|t| t.contains(&other.to_string())), "포트가 다르면 새 사정이다");
+        assert_eq!(sync(other, false), (false, None), "끄면 알릴 것이 없다");
+        assert!(sync(other, true).1.is_some(), "다시 켰는데 또 못 열었다");
+        drop(second);
+        assert_eq!(sync(other, true), (true, None), "열렸다");
+        sync(other, false);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// plan/49 M-41 — 서버를 맞추는 곳은 결과를 버리지 않고, 안내는 화면이 준비된 뒤에 뒤에서 생긴 것까지 보낸다.
+    #[test]
+    fn a2a_failures_reach_the_page_from_every_place_that_opens_the_server() {
+        let src = include_str!("main.rs").replace("\r\n", "\n");
+        let part = |start: &str, end: &str| src.split(start).nth(1).and_then(|s| s.split(end).next()).unwrap_or("").to_string();
+        for (place, text) in [
+            ("다시 맞추기", part("fn resync_local_a2a(ctx: &Ctx) {", "\n}\n")),
+            ("저장", part("\"agentManager:save\" => {", "\"agentManager:saveSecret\" => {")),
+            ("시작", part("sync_api_key_secret(&ctx_w.config_file, &ctx_w.workspace);\n", "let mut page_ready = false;")),
+        ] {
+            assert!(text.contains("tell_a2a_failure("), "{place}");
+        }
+        assert!(!src.contains(concat!("let _ = ", "sync_local_a2a_server(")), "결과를 버린다");
+        let turn = part("let mut page_ready = false;", "take_damage_notices()");
+        assert!(turn.contains("page_ready |= batch.ready;") && turn.contains("if page_ready {\n                flush_notices(&proxy_w);"));
     }
 
     fn parse_engine_skill(file: &std::path::Path) -> connect_engine::p11_runtime::SkillRecord {
@@ -17104,6 +17194,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// plan/49 M-09 — 프로필 이름을 바꾸면 그 프로필을 고른 에이전트도 새 이름을 가리킨다.
+    #[test]
+    fn a_renamed_profile_keeps_the_agents_that_use_it() {
+        use connect_engine::agent_manager::{load_existing_agents_config, primary_agents_config_path, save_agents_config, AgentsConfig, SubAgentConfig};
+        let (dir, cfg, ws) = two_profiles("rename-agents", "a");
+        let folder = std::path::Path::new(&ws);
+        // 시험 프로세스의 임시 데이터 폴더다 — 실제 사용자 설정이 아니다.
+        assert!(primary_agents_config_path(folder).starts_with(std::env::temp_dir()));
+        let mut agents = AgentsConfig::default();
+        let mut sub = SubAgentConfig { id: "uses_b".into(), name: "uses_b".into(), ..Default::default() };
+        sub.server.base_url = "http://127.0.0.1:8002/v1".into();
+        sub.server.model_id = "m".into();
+        sub.server.profile = "b".into();
+        agents.sub_agents = vec![sub];
+        save_agents_config(folder, &agents).unwrap();
+        let used = || load_existing_agents_config(folder).unwrap().sub_agents[0].server.profile.clone();
+        let entry = |orig: &str, name: &str| serde_json::json!({ "originalName": orig, "name": name, "engine": "openai-compat", "baseUrl": "http://127.0.0.1:8002/v1", "model": "m" });
+        update_profile(&cfg, &ws, &entry("b", "b")).unwrap();
+        assert_eq!(used(), "b");
+        update_profile(&cfg, &ws, &entry("b", "renamed-b")).unwrap();
+        assert_eq!(used(), "renamed-b");
+        let _ = std::fs::remove_file(primary_agents_config_path(folder));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_deleted_key_does_not_come_back_from_an_old_work_folder() {
         let (dir, cfg, ws) = two_profiles("deleted-returns", "a");
@@ -17199,6 +17314,11 @@ mod overlay_dialog_tests {
         rest.split(end).next().unwrap_or(rest)
     }
 
+    /// 체크아웃에 따라 줄끝이 다르다.
+    fn lf(src: &str) -> String {
+        src.replace("\r\n", "\n")
+    }
+
     #[test]
     fn editor_tab_key_indents_lines_and_keeps_undo() {
         assert!(ENHANCE.contains("I.editorTab(area, t.relPath || t.name, ev.shiftKey)"), "BUG-016");
@@ -17281,7 +17401,15 @@ mod overlay_dialog_tests {
     #[test]
     fn agents_are_deleted_or_replaced_only_after_asking() {
         assert!(between(AGENTS, "function deleteSubAgent(idx)", "splice(").contains("window.confirm("), "BUG-099");
-        assert!(between(AGENTS, "function importConfig(parsed)", "state.config = parsed;").contains("window.confirm("), "BUG-099");
+        // 가져오기: 사라질 에이전트가 있으면 물음의 [바꾸기] 를 눌러야만 목록을 통째로 바꾼다.
+        let agents = lf(AGENTS);
+        let import = between(&agents, "function importConfig(parsed)", "\n  }\n");
+        assert!(import.contains("if (!lost.length) { replaceWithFile(file); return; }\n    askImport(file, lost.length);"), "BUG-099");
+        assert!(!import.contains("state.config ="), "BUG-099: 묻기 전에 바꾸지 않는다");
+        assert!(between(&agents, "function replaceWithFile(file)", "\n  }\n").contains("state.config = file;"), "BUG-099");
+        assert_eq!(agents.matches("replaceWithFile(").count(), 3, "BUG-099: 정의 · 잃을 것이 없을 때 · [바꾸기]");
+        let ask = between(&agents, "function askImport(file, lost)", "\n  }\n");
+        assert!(ask.contains(r#"'[data-import="replace"]').addEventListener("click", function () { close(); replaceWithFile(file); }"#), "BUG-099");
         assert!(AGENTS.contains("ccAmRestoreBuiltins") && AGENTS.contains("data.builtinAgents"), "BUG-099");
         let builtins = builtin_agents_json(None);
         assert_eq!(
@@ -17291,6 +17419,172 @@ mod overlay_dialog_tests {
                     + connect_engine::skill_agents::builtin_skill_agents().len()
             ),
         );
+    }
+
+    /// plan/49 M-12 — VS Code 의 확인은 물음 하나만 기억해 잇달아 물으면 [바꾸기] 에 닿지 못한다. 창 안에서 셋 중 하나를 고른다.
+    #[test]
+    fn importing_agents_asks_once_with_three_answers() {
+        let agents = lf(AGENTS);
+        let ask = between(&agents, "function askImport(file, lost)", "\n  }\n");
+        assert!(!ask.contains("window.confirm("));
+        for (key, ko, en) in [("add", "더하기", "Add"), ("replace", "바꾸기", "Replace"), ("cancel", "취소", "Cancel")] {
+            assert!(ask.contains(&format!(r#"data-import="{key}">' + esc(ko ? "{ko}" : "{en}")"#)), "{key}");
+        }
+        assert!(ask.contains(r#"setAttribute("aria-modal", "true")"#) && ask.contains(r#"ask.querySelector("button").focus();"#));
+        assert!(agents.contains("if (cancelImport) cancelImport(); else closeModal();"), "Esc 는 물음만 닫는다");
+    }
+
+    /// plan/49 M-51 · M-52 — 설정 창의 에이전트 탭도 저장 중 다시 보내지 않고, 저장 · 불러오기 응답이 편집을 덮지 않는다.
+    #[test]
+    fn settings_agents_tab_keeps_edits_made_while_waiting() {
+        let overlay = lf(OVERLAY);
+        let save = between(&overlay, "function saveAgents()", "\n    }\n");
+        assert!(save.contains("}, 15000);") && save.contains("stopFullSave();"), "답이 없으면 다시 누를 수 있다");
+        assert!(between(&overlay, "saveAgentsBtn.addEventListener(", "});").contains("if (agentsState.saving) return;"));
+        assert_eq!(overlay.matches(r#"type: "agentManager:save","#).count(), 1, "저장은 saveAgents 로만 보낸다");
+        let host = between(&overlay, "var agentsHost = window.__connectDesktopSettingsAgents = {", "onA2aVerifyResult: function");
+        assert!(host.contains("if (!agentsState.config || (!agentsState.dirty && !agentFieldInUse())) {\n            agentsState.config = data.config;"));
+        assert!(host.contains("if (res.config && !edited && !agentFieldInUse()) agentsState.config = res.config;"));
+        assert!(host.contains("agentsState.dirty = edited;") && host.contains("agentsState.config.savedRevision = res.config.savedRevision;"));
+        let refresh = between(&overlay, "refreshBtn.addEventListener(", "\n      });\n");
+        assert_eq!(refresh.matches("window.confirm(").count(), 1, "VS Code 에서도 답할 수 있게 한 번만 묻는다");
+        assert!(refresh.find("window.confirm(") < refresh.find("agentsState.config = null;"));
+        // 저장을 누른 뒤에 고친 것이 있으면 창을 닫지 않는다.
+        assert!(overlay.contains("if (closingAfterSettingsSave && !settingsChanged()) {"));
+    }
+
+    /// plan/49 M-53 — 버리고 닫으면 편집본도 버린다. 실행 목록과 노드 상태는 편집이 아니다.
+    #[test]
+    fn closing_the_agent_window_drops_the_discarded_edits() {
+        let agents = lf(AGENTS);
+        let close = between(&agents, "function closeModal()", "\n  }\n");
+        let dropped = between(close, "if (!window.confirm(msg)) return;", "\n    }\n");
+        assert!(dropped.contains("state.dirty = false;") && dropped.contains("state.config = null;"));
+        assert!(!close.contains("state.runs") && !close.contains("state.nodeStatus"));
+    }
+
+    /// plan/49 M-54 — 파일에 `server` 가 없는 에이전트를 화면도 엔진과 같은 값으로 읽는다.
+    #[test]
+    fn agents_without_a_server_section_get_the_engine_defaults() {
+        use connect_engine::agent_manager::{AgentServerConfig, AgentsConfig};
+        let agents = lf(AGENTS);
+        let shown: Value = serde_json::from_str(between(&agents, "var ENGINE_SERVER = ", ";\n")).unwrap();
+        // `profile` 과 `launch` 는 기본값이면 저장할 때 빠진다 — 견줄 때는 넣는다.
+        let full = |server: &AgentServerConfig| {
+            let mut all = serde_json::to_value(server).unwrap();
+            all["profile"] = server.profile.clone().into();
+            all["launch"] = serde_json::to_value(&server.launch).unwrap();
+            all
+        };
+        assert_eq!(shown, full(&AgentServerConfig::default()));
+        // 엔진이 생략을 이 값으로 읽는다 — 하위 에이전트는 기본 서버, 메인은 앱 서버(빈 주소).
+        let omitted = serde_json::json!({ "main_agent": { "id": "m" }, "sub_agents": [{ "id": "a" }] });
+        let read: AgentsConfig = serde_json::from_value(omitted).unwrap();
+        assert_eq!(full(&read.sub_agents[0].server), shown);
+        let mut main = shown.clone();
+        main["base_url"] = "".into();
+        assert_eq!(full(&read.main_agent.server), main);
+        assert!(agents.contains(r#"if (!cfg.main_agent.server) cfg.main_agent.server = Object.assign({}, ENGINE_SERVER, { base_url: "" });"#));
+    }
+
+    /// plan/49 M-08 — 메인 생성 값을 고치면 주소와 상관없이 "따로 정한 값" 표시가 남는다. 표시가 있으면 앱 값으로 덮지 않는다.
+    #[test]
+    fn main_values_on_the_default_address_are_marked_and_kept() {
+        let agents = lf(AGENTS);
+        let mark = between(&agents, "function markMainEdited()", "\n    }\n");
+        assert!(mark.find("agent.server.own_values = true;").unwrap() < mark.find("!app.baseUrl").unwrap(), "{mark}");
+        let mut settings = connect_engine::config::Settings::default();
+        settings.base_url = connect_engine::agent_manager::AgentServerConfig::default().base_url;
+        settings.model = "local".into();
+        settings.temperature = 0.33;
+        let mut cfg = connect_engine::agent_manager::AgentsConfig::default_from_settings(&settings);
+        cfg.main_agent.server.own_values = true;
+        cfg.main_agent.server.temperature = 1.5;
+        let mut shown = cfg.clone();
+        show_app_generation_values(&mut shown, Some(&settings), true);
+        assert_eq!(shown.main_agent.server.temperature, 1.5);
+        unpin_unchanged_main_server(&mut shown, &settings);
+        assert!(shown.main_agent.server.has_own_generation_values());
+        // 표시가 없으면 예전처럼 앱 설정 값을 보인다.
+        cfg.main_agent.server.own_values = false;
+        show_app_generation_values(&mut cfg, Some(&settings), true);
+        assert_eq!(cfg.main_agent.server.temperature, 0.33);
+    }
+
+    /// plan/49 M-56 — 뒤에서 도는 위임은 차례가 끝나도 "실행 중" 이고, 엔진이 끝나면 닫힌다. 병렬 · 후처리의 실패에는 대신 처리할 메인이 없다.
+    #[test]
+    fn background_runs_stay_open_until_the_engine_ends() {
+        let agents = lf(AGENTS);
+        let close = between(&agents, "function closeOpenRuns(engineGone)", "\n  }\n");
+        assert!(close.contains(r#"r.status === "running" && (engineGone || !r.background)"#), "{close}");
+        assert!(agents.contains("onEngineExit: function () { closeOpenRuns(true); }"));
+        let source = lf(include_str!("main.rs"));
+        assert!(between(&source, "fn clear_after_engine_exit(", "\n}\n").contains("__connectAgentManagerUi.onEngineExit()"));
+        assert!(agents.contains(r#"run.fallback && run.stage !== "PARALLEL" && run.stage !== "POST_PROCESS""#));
+    }
+
+    /// plan/49 M-39 — 다른 에이전트도 쓰는 키는 칸을 비워도 지우지 않고 이 에이전트에서만 떼어 낸다.
+    #[test]
+    fn clearing_a_shared_key_only_detaches_it_from_this_agent() {
+        let agents = lf(AGENTS);
+        let branch = between(&agents, "var sharing = rawVal ? [] : othersUsingKey(agent);", "// 빈 값 저장은");
+        assert!(branch.contains("window.confirm(") && branch.contains(r#"agent.server.api_key_ref = "";"#) && branch.contains("return;"));
+        assert!(!branch.contains("agentManager:saveSecret"));
+        let others = between(&agents, "function othersUsingKey(agent)", "\n  }\n");
+        assert!(others.contains("state.config.main_agent") && others.contains("state.config.sub_agents") && others.contains("auth_ref"));
+    }
+
+    /// plan/49 M-57 — 고친 파일을 같은 이름으로 다시 고를 수 있고, 같은 스킬은 두 번 들어가지 않는다.
+    #[test]
+    fn uploading_a_skill_again_replaces_it() {
+        let agents = lf(AGENTS);
+        assert!(between(&agents, r#"upIn.addEventListener("change","#, "\n      });\n").contains(r#"upIn.value = "";"#));
+        let imported = between(&agents, "onSkillImported: function (res)", "\n    },\n");
+        assert_eq!(imported.matches("putSkill(").count(), 2, "목록 · 에이전트");
+        assert!(!imported.contains(".push("));
+    }
+
+    /// plan/49 M-58 — 연결 정보를 고치면 앞의 시험 결과와 모델 목록을 지운다. 치던 칸이 사라지지 않게 다시 그리지 않는다.
+    #[test]
+    fn changing_the_connection_forgets_the_old_test_result() {
+        let agents = lf(AGENTS);
+        let forget = between(&agents, "function forgetConnection(agentId, keepList)", "\n  }\n");
+        assert!(forget.contains("delete state.connTest[agentId];") && forget.contains("delete state.modelsCache[agentId];"));
+        assert!(forget.contains("state.latestConnSeq[agentId] = ++state.reqSeq;"), "늦게 온 옛 답도 버린다");
+        assert!(!forget.contains("render()") && !forget.contains("redraw()"));
+        for field in ["prov", "burl", "kref", "msel", "minp", "inh", "profSel"] {
+            let event = if ["burl", "kref", "minp"].contains(&field) { "input" } else { "change" };
+            let handler = between(&agents, &format!(r#"{field}.addEventListener("{event}", function () {{"#), "state.dirty = true;");
+            assert!(handler.contains("forgetConnection(agent.id"), "{field}");
+        }
+        assert!(between(&agents, "onSecretSaved: function (res)", "state.dirty = true;").contains("forgetConnection(tgt.id);"));
+    }
+
+    /// plan/49 M-59 — 내보낸 파일에는 실행 인자와 환경 변수가 적힌 그대로 들어간다.
+    #[test]
+    fn the_export_notice_says_what_is_written_as_is() {
+        let agents = lf(AGENTS);
+        let export = between(&agents, r#"exportBtn.addEventListener("click","#, "\n    });\n");
+        assert!(!export.contains("참조만 포함"));
+        assert!(export.contains("실행 인자와 환경 변수는 적힌 그대로") && export.contains("arguments and environment variables are included as written"));
+    }
+
+    /// plan/49 M-45 — 메인 대화는 저장된 전송 방식을 읽지 않으므로 원격 선택지를 보이지 않는다. 저장된 값은 바꾸지 않는다.
+    #[test]
+    fn the_main_agent_is_not_offered_a_remote_transport() {
+        let agents = lf(AGENTS);
+        let fields = between(&agents, "var transportFields = isMain", "rightTabBody =");
+        let (main, sub) = fields.split_once("        :\n").expect("메인 · 하위");
+        assert!(main.contains("메인 에이전트는 항상") && main.contains("The main agent always"));
+        for id in ["ccAmA2aTransport", "ccAmA2aEndpoint", "ccAmA2aCardUrl", "ccAmA2aAuthRef"] {
+            assert!(!main.contains(id) && sub.contains(id), "{id}");
+        }
+        let overlay = lf(OVERLAY);
+        let (main, sub) = between(&overlay, "Transport (Local LLM vs Remote A2A)", "var epWrap =").split_once("} else {").expect("메인 · 하위");
+        assert!(main.contains("if (isMain) {") && main.contains("The main agent always") && !main.contains("a2a_remote"));
+        assert!(sub.contains(r#"select(["a2a_local", "a2a_remote"]"#));
+        assert!(overlay.contains(r#"if (!isMain && ag.a2a.transport === "a2a_remote") {"#), "주소 칸");
+        assert!(!agents.contains("main_agent.a2a.transport =") && !overlay.contains("main_agent.a2a.transport ="));
     }
 
     #[test]
@@ -17341,6 +17635,46 @@ mod overlay_dialog_tests {
 
         show_app_generation_values(&mut edited, Some(&settings), true);
         assert_eq!(edited.main_agent.server.temperature, 1.5, "따로 정한 값은 그대로");
+    }
+
+    /// plan/49 M-13 — 저장한 직후에도 불러올 때와 같은 값을 보인다. 파일과 `savedRevision` 은 저장한 그대로다.
+    #[test]
+    fn the_save_response_shows_the_same_app_values_as_the_load_response() {
+        let mut settings = connect_engine::config::Settings::default();
+        settings.base_url = "http://app.example.test/v1".into();
+        (settings.temperature, settings.max_tokens, settings.top_p) = (0.33, 1234, Some(0.5));
+        (settings.top_k, settings.request_timeout_ms) = (Some(7), 900_000);
+        let dir = std::env::temp_dir().join(format!("connect-agents-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agents_config.json");
+        let mut cfg = connect_engine::agent_manager::AgentsConfig::default();
+        cfg.main_agent.server.base_url = String::new();
+        let written = serde_json::to_string(&cfg).unwrap();
+        std::fs::write(&path, &written).unwrap();
+
+        let saved = saved_agents_view(&cfg, Some(&settings), &path);
+        let mut loaded = cfg.clone();
+        show_app_generation_values(&mut loaded, Some(&settings), true);
+        assert_eq!(saved, with_saved_revision(&loaded, &path));
+        let server = &saved["main_agent"]["server"];
+        assert_eq!((&server["temperature"], &server["max_tokens"], &server["timeout_sec"]), (&0.33.into(), &1234.into(), &900.into()));
+        assert_eq!(saved["savedRevision"], agents_config_revision(&path));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+        assert!(!agents_saved_elsewhere(&saved, &path), "다음 저장이 거절되지 않는다");
+        // 보인 값을 그대로 다시 저장해도 앱 설정을 따르는 채로 남는다.
+        let mut again: connect_engine::agent_manager::AgentsConfig = serde_json::from_value(saved).unwrap();
+        unpin_unchanged_main_server(&mut again, &settings);
+        assert!(again.main_agent.server.base_url.is_empty());
+        assert_eq!(again.main_agent.server.timeout_sec, connect_engine::agent_manager::DEFAULT_SERVER_TIMEOUT_SEC);
+        // 따로 정한 메인 서버의 값은 바꾸지 않는다.
+        cfg.main_agent.server.base_url = "http://pinned.example.test/v1".into();
+        cfg.main_agent.server.temperature = 1.5;
+        assert_eq!(saved_agents_view(&cfg, Some(&settings), &path)["main_agent"]["server"]["temperature"], 1.5);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let main = lf(include_str!("main.rs"));
+        let handler = between(&main, "\"agentManager:save\" => {", "\"agentManager:saveSecret\" => {");
+        assert!(handler.contains("saved_agents_view(&cfg,"), "저장 처리기가 쓴다");
     }
 
     /// 최상위에 잘못 적은 생성 값은 설정 화면에 칸이 없다 — 저장하면 지워져 파일이 다시 읽혀야 한다.

@@ -163,10 +163,31 @@ impl ParallelAgentTaskStore {
     /// 원본 규약 — `workspaceStatePaths(workspace).agents` = `.connect-code/agents.json`.
     /// `apply_agent_merge` 가 완료된 task 의 브랜치를 여기에서 resolves.
     pub fn load(workspace: &Path) -> Self {
-        let path = crate::storage::root(&workspace).join("agents.json");
+        let path = Self::file(workspace);
         // Q-09: 손상된 파일은 `.corrupt-*.bak` 로 보관하고 빈 목록으로 시작한다.
         let tasks: Vec<ParallelAgentTask> = crate::storage::read_json_or_backup(&path);
         ParallelAgentTaskStore { tasks }
+    }
+
+    fn file(workspace: &Path) -> std::path::PathBuf {
+        crate::storage::root(workspace).join("agents.json")
+    }
+
+    /// `deps` 가운데 `counts` 가 아니라고 한 작업을 그 작업이 이어받은 작업으로 바꾼다 — A → B(바꾼 것 없음) → C 에서 C 는
+    /// A 에 이어진 작업이다. 기록이 없는 id 는 그대로 둔다.
+    pub fn nearest_dependencies(&self, deps: &[String], counts: impl Fn(&ParallelAgentTask) -> bool) -> Vec<String> {
+        let (mut out, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        let mut stack: Vec<&String> = deps.iter().rev().collect();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match self.get(id) {
+                Some(t) if !counts(t) => stack.extend(t.depends_on.iter().rev()),
+                _ => out.push(id.clone()),
+            }
+        }
+        out
     }
 
     /// 전체 목록.
@@ -194,8 +215,11 @@ impl ParallelAgentTaskStore {
     /// RC-8(실행 QA 4차 2026-12-03): 예전 호출부는 `load`(잠금 없음) → `add` → `save`(쓰기만 잠금)
     /// 였다. 백그라운드 위임 둘이 거의 동시에 끝나면 늦게 저장하는 쪽이 낡은 스냅샷으로 먼저 끝난
     /// 쪽의 기록을 덮어써 `agents.json` 에서 작업 하나가 사라졌다(15회 중 3회). `f` 가 끝나면 저장한다.
+    ///
+    /// 같은 폴더를 연 다른 프로세스도 이 파일을 고친다 — 파일 잠금을 함께 잡는다.
     pub fn update<R>(workspace: &Path, f: impl FnOnce(&mut ParallelAgentTaskStore) -> R) -> R {
         let _guard = agents_store_lock();
+        let _file = crate::session::lock_shared_state(&Self::file(workspace));
         let mut store = ParallelAgentTaskStore::load(workspace);
         let out = f(&mut store);
         store.write_unlocked(workspace);
@@ -205,13 +229,14 @@ impl ParallelAgentTaskStore {
     /// `.connect-code/agents.json` 에 현재 태스크 목록을 영속화한다.
     pub fn save(&self, workspace: &Path) {
         let _guard = agents_store_lock();
+        let _file = crate::session::lock_shared_state(&Self::file(workspace));
         self.write_unlocked(workspace);
     }
 
     /// 잠금은 호출자가 쥔다 (`save` · `update`). std `Mutex` 는 재진입이 안 된다.
     fn write_unlocked(&self, workspace: &Path) {
         // Q-09: 공용 원자적 쓰기 — 교체가 안 될 때 원본을 먼저 지우던 자체 폴백을 없앴다.
-        let path = crate::storage::root(&workspace).join("agents.json");
+        let path = Self::file(workspace);
         let pruned = self.pruned();
         if let Err(e) = crate::storage::save_json_atomic(&path, pruned.as_deref().unwrap_or(&self.tasks)) {
             crate::storage::warn_save_failed_once("agents.json", &e);
@@ -560,6 +585,67 @@ mod tests {
         assert!(store.get("b").is_some(), "second record was lost: {:?}", store.list());
         assert_eq!(store.list().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn finished(id: &str, changed: &[&str], deps: &[&str]) -> ParallelAgentTask {
+        ParallelAgentTask {
+            id: id.into(),
+            title: id.into(),
+            objective: String::new(),
+            status: "completed".into(),
+            write_scope: vec![],
+            changed_paths: changed.iter().map(|s| s.to_string()).collect(),
+            depends_on: deps.iter().map(|s| s.to_string()).collect(),
+            blocked_on_deps: vec![],
+            left_elsewhere: vec![],
+        }
+    }
+
+    /// plan/49 M-29: 다른 프로세스가 파일을 고치는 동안은 기다렸다가 다시 읽고 쓴다 — 기다리지 않으면 어느 한쪽의 기록이 사라진다.
+    #[test]
+    fn records_from_another_process_survive_a_simultaneous_update() {
+        let dir = std::env::temp_dir().join(format!("connect-agents-m29-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = ParallelAgentTaskStore::file(&dir);
+        // 다른 프로세스: 잠그고 읽은 뒤 한참 있다가 쓴다.
+        let other = crate::session::SessionFileLock::acquire_blocking(&file);
+        assert!(other.held());
+        let mine = {
+            let dir = dir.clone();
+            std::thread::spawn(move || ParallelAgentTaskStore::update(&dir, |store| store.add(finished("mine", &[], &[]))))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        crate::storage::save_json_atomic(&file, &[finished("theirs", &[], &[])]).unwrap();
+        drop(other);
+        mine.join().unwrap();
+        let store = ParallelAgentTaskStore::load(&dir);
+        assert!(store.get("mine").is_some() && store.get("theirs").is_some(), "{:?}", store.list());
+        let _ = std::fs::remove_dir_all(crate::storage::root(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/49 M-07: 바꾼 것이 없는 작업을 건너뛰어 실제로 이어받은 작업을 찾는다.
+    #[test]
+    fn nearest_dependencies_look_through_tasks_that_changed_nothing() {
+        let changed = |t: &ParallelAgentTask| !t.changed_paths.is_empty();
+        let store = ParallelAgentTaskStore {
+            tasks: vec![
+                finished("a", &["x"], &[]),
+                finished("review1", &[], &["a"]),
+                finished("review2", &[], &["review1"]),
+                finished("b", &["y"], &["a"]),
+                finished("both", &[], &["review1", "b"]),
+                finished("loop1", &[], &["loop2"]),
+                finished("loop2", &[], &["loop1"]),
+            ],
+        };
+        let near = |deps: &[&str]| store.nearest_dependencies(&deps.iter().map(|s| s.to_string()).collect::<Vec<_>>(), changed);
+        assert_eq!(near(&["a"]), ["a"]);
+        assert_eq!(near(&["review2"]), ["a"], "검토가 둘 이어져도 앞의 작업을 찾는다");
+        assert_eq!(near(&["review1", "review2"]), ["a"], "같은 작업은 한 번만");
+        assert_eq!(near(&["both"]), ["a", "b"], "갈라진 두 작업은 둘 다");
+        assert_eq!(near(&["unknown"]), ["unknown"]);
+        assert!(near(&["loop1"]).is_empty(), "순환이어도 끝난다");
     }
 
     /// plan/44 S-08: 끝난 기록만 상한으로 자르고, 병합 대기·진행 중·누군가 기다리는 기록은 남긴다.

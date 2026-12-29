@@ -111,6 +111,48 @@ fn an_unreachable_sub_agent_is_reported_on_stderr() {
     }
 }
 
+/// plan/49 M-15 — 병렬 · 후처리 실패는 답에 적힌다. 필수 병렬 에이전트가 실패하면 후처리는 돌지 않는다. 종료 코드는 그대로다.
+#[test]
+fn a_failed_parallel_or_post_agent_is_told_in_the_answer() {
+    let sb = Sandbox::new("stage-failure");
+    let run = |parallel: &str, post: &str, fallback: bool| {
+        let agent = |id: &str, stage: &str, server: &str| {
+            serde_json::json!({
+                "id": id, "name": id, "execution_mode": "ALWAYS_ON", "execution_stage": stage, "max_retries": 0,
+                "server": { "provider_type": "openai_compatible", "base_url": server, "model_id": "m", "inherit_main": false }
+            })
+        };
+        let agents = serde_json::json!({
+            "enabled": true,
+            "routing_policy": { "fallback_to_main_on_sub_error": fallback },
+            "sub_agents": [agent("side-check", "PARALLEL", parallel), agent("last-check", "POST_PROCESS", post)]
+        });
+        std::fs::write(sb.root.join("data/agents_config.json"), agents.to_string()).unwrap();
+        let out = sb.run(&["run", "hello", "--output-format", "json", "--host-language", "ko-KR"]);
+        let shown: String = text(&out.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["type"] == "summary")
+            .filter_map(|event| event["text"].as_str().map(str::to_string))
+            .collect();
+        (out.status.code(), shown, text(&out.stderr), text(&out.stdout))
+    };
+    let failed = |id: &str| format!("하위 에이전트 '{id}' 실패");
+    let (code, answer, _, _) = run("stub://ok", "stub://ok", true);
+    assert_eq!(code, Some(0), "{answer}");
+    assert!(answer.contains("### [병렬 서브 에이전트: side-check]") && answer.contains("### [후처리 검증: last-check]") && !answer.contains("실패"), "{answer}");
+    for (parallel, post, bad, good) in [("stub://fail_a", "stub://ok", "side-check", "last-check"), ("stub://ok", "stub://fail_b", "last-check", "side-check")] {
+        let (code, answer, errors, _) = run(parallel, post, true);
+        assert_eq!(code, Some(0), "폴백이 켜져 있으면 성공이다: {answer}");
+        assert!(answer.contains(&failed(bad)) && !answer.contains(&failed(good)) && answer.contains(&format!(": {good}]")), "{answer}");
+        assert!(errors.contains(&failed(bad)) && !errors.contains("메인 에이전트가 대신"), "{errors}");
+    }
+    let (code, answer, _, events) = run("stub://fail_a", "stub://ok", false);
+    assert_ne!(code, Some(0), "{answer}");
+    assert!(answer.contains(&failed("side-check")) && !answer.contains("last-check"), "{answer}");
+    assert!(!events.contains("last-check"), "후처리는 시작하지 않는다: {events}");
+}
+
 #[test]
 fn models_says_in_the_chosen_language_that_the_server_refused_the_connection() {
     let sb = Sandbox::new("models-refused");

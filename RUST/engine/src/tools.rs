@@ -273,7 +273,7 @@ pub fn worker_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "worker_task".into(),
-            description: "Start a sub-agent worker task in the background (title+prompt) and read its result with background_output; without a title, list existing tasks.".into(),
+            description: "Start a sub-agent worker task in the background (title+prompt) and read its result with background_output; without a title, list existing tasks. It works in an isolated git worktree that starts from the last commit: uncommitted workspace changes are not visible to it, and its changes come into the workspace with apply_agent_merge.".into(),
             permission: "write-light".into(),
             aliases: vec!["workerTask".into()],
             required: vec![],
@@ -294,7 +294,7 @@ pub fn worker_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "background_output".into(),
-            description: "Get the current status and output of a background worker task by its task ID.".into(),
+            description: "Get the status and output of a background task by its task ID. While the task is still running this waits up to 30 seconds for news, so to keep waiting just call it again; do not use sleep commands.".into(),
             permission: "read".into(),
             aliases: vec!["backgroundOutput".into()],
             required: vec!["id".into()],
@@ -913,6 +913,8 @@ pub fn is_slow_readonly_tool(name: &str) -> bool {
             | "pdf_read"
             | "brain_query"
             | "brain_read"
+            // 아직 도는 작업의 소식을 기다린다.
+            | "background_output"
     )
 }
 
@@ -1493,7 +1495,7 @@ impl ToolExecutor {
     /// 실패하면(디스크 오류 등) 조용히 생략한다(기존 `ContextStore::open` 호출부와 동일한 동작).
     pub fn store_file_fact(&mut self, cwd: &Path, path: &str, fingerprint: &str, content: &str) {
         // 저장을 끄면 어느 경로로 불러도 파일 내용을 남기지 않는다.
-        if self.settings.as_ref().is_some_and(|s| !crate::context_store::enabled(&s.raw)) {
+        if self.settings.as_ref().is_some_and(|s| !crate::context_store::enabled(&s.raw)) || !crate::context_store::keeps_file_facts(cwd) {
             return;
         }
         if let Some(store) = self.context_store_for(cwd) {
@@ -2319,7 +2321,7 @@ fn execute_with_options(
                         format!("read {} of {} lines", end - start, total)
                     };
                     let outcome = ToolOutcome::ok(msg, res);
-                    if index_read_file_inline {
+                    if index_read_file_inline && crate::context_store::keeps_file_facts(cwd) {
                         if let Some((fp, body)) = fact {
                             if let Ok(store) = crate::context_store::ContextStore::open(cwd) {
                                 let _ = store.store_file_fact(path, &fp, &body);
@@ -3093,23 +3095,54 @@ fn execute_with_options(
             }
             let task_id = uuid::Uuid::new_v4().simple().to_string();
             let objective = crate::multiedit::SubagentRunner::build_objective(title, prompt, &[], &[], "");
-            match spawn_background_delegate(cwd, settings, title, &agent, &task_id, &objective, &[], &[]) {
-                Ok(wid) => ToolOutcome::ok(
-                    format!("worker task started: {wid}"),
-                    json!({ "id": wid, "taskId": task_id, "agent": agent, "status": "running" }),
-                ),
+            let unseen = unseen_changes_note(cwd);
+            let shown = crate::agent_manager::ShownDelegation { name: title.to_string(), instruction: prompt.to_string(), background: true, images: 0 };
+            match spawn_background_delegate(cwd, settings, title, &agent, &task_id, &objective, &[], &[], shown) {
+                Ok(wid) => {
+                    let mut value = json!({ "id": wid, "taskId": task_id, "agent": agent, "status": "running" });
+                    if let Some(note) = unseen {
+                        value["note"] = json!(note);
+                    }
+                    ToolOutcome::ok(format!("worker task started: {wid}"), value)
+                }
                 Err(msg) => ToolOutcome::err(msg, json!({ "agent": agent })),
             }
         }
         "worker_task_output" | "worker_task_stop" | "background_output" | "background_cancel" => {
+            let id = input["id"].as_str().unwrap_or("");
+            let mut note = None;
             if matches!(name, "worker_task_stop" | "background_cancel") {
                 if permission == PermissionMode::ReadOnly {
                     return ToolOutcome::denied("readOnly mode: cancelling a background job is disabled");
                 }
-                let id = input["id"].as_str().unwrap_or("");
-                cancel_background_job(id);
+                if cancel_background_job(id) {
+                    note = Some("it is saving what it did so far; background_output shows its last report and the branch with its unfinished changes, if any");
+                } else if let Some(pid) = crate::background::WorkerTaskStore::load(cwd).running_elsewhere(id) {
+                    // 중지 신호는 이 프로세스의 작업에만 간다 — 기록만 "중지" 로 바꾸면 도는 작업을 멈췄다고 말하는 것이 된다.
+                    return ToolOutcome::err(
+                        format!("task {id} was not cancelled: it is running in another Connect Code window or program (process {pid}). It can only be cancelled there."),
+                        json!({ "id": id, "status": "running" }),
+                    );
+                }
             }
-            let (ok, result, message) = crate::background::run_tool(name, input, cwd);
+            let waited = name == "background_output" && {
+                let limit = Duration::from_millis(BACKGROUND_OUTPUT_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed));
+                crate::background::wait_for_news(cwd, id, limit, || background_cancels().lock().is_ok_and(|map| map.contains_key(id)))
+            };
+            let (ok, mut result, message) = crate::background::run_tool(name, input, cwd);
+            if waited {
+                // 반복 판정이 이 표시를 본다(`ToolLoopGuard::forgive_waits`).
+                result["waited"] = json!(true);
+                if matches!(result["status"].as_str(), Some(crate::background::PENDING | crate::background::RUNNING)) {
+                    note = Some("still running; call background_output again to keep waiting, or go on with other work");
+                }
+            }
+            if ok && matches!(result["status"].as_str(), Some(crate::background::COMPLETED | crate::background::FAILED)) {
+                finished_job_was_seen(id);
+            }
+            if let Some(note) = note.filter(|_| ok) {
+                result["note"] = json!(note);
+            }
             ToolOutcome { ok, result, message, policy_denied: None, images: Vec::new() }
         }
         "brain_write" | "brain_query" | "brain_read" => {
@@ -3919,7 +3952,7 @@ fn try_read_file_streaming_slice(
         format!("read {} of {} lines", collected.len(), total_lines)
     };
     let outcome = ToolOutcome::ok(msg, res);
-    if index_read_file_inline {
+    if index_read_file_inline && crate::context_store::keeps_file_facts(cwd) {
         if let Some(fp_hex) = fp {
             if let Ok(store) = crate::context_store::ContextStore::open(cwd) {
                 let _ = store.store_file_fact(path, &fp_hex, &content);
@@ -4335,6 +4368,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         }
         seen
     });
+    records.iter().map(|t| &t.id).chain(&failed_tasks).for_each(|id| finished_job_was_seen(id));
     // 병합할 것만 고른다 — 이미 들어간 작업·바꾼 것이 없는 작업·브랜치가 사라진 작업은 충돌 판정에 넣지 않는다.
     let in_repo = crate::p13_merge::is_git_repo_in(cwd);
     let mut branches: Vec<crate::p13_merge::BranchChanges> = Vec::new();
@@ -4376,6 +4410,13 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         branches.push(crate::p13_merge::BranchChanges { branch, task_id: t.id.clone(), files, depends_on: t.depends_on.clone() });
     }
     mark_tasks_merged(cwd, &landed);
+    // 바꾼 것이 없거나 이미 합쳐서 함께 병합하지 않는 작업이 사이에 있어도 이어서 한 작업임을 안다 — 모르면 같은 파일을 고친 것을
+    // 충돌로 보고 거절한다.
+    let store = crate::p18_compact::ParallelAgentTaskStore::load(cwd);
+    let merging: std::collections::HashSet<String> = branches.iter().map(|b| b.task_id.clone()).collect();
+    for b in &mut branches {
+        b.depends_on = store.nearest_dependencies(&b.depends_on, |t| merging.contains(&t.id));
+    }
     // 49차 BUG-026: 무시되는 이름으로 쓴 파일은 병합해도 오지 않는다 — 남겨 둔 워크트리에서 읽어 결과에도 적는다.
     let not_arrived = || -> Option<String> {
         let worktrees = crate::storage::root(cwd).join("worktrees");
@@ -5559,10 +5600,19 @@ pub async fn dispatch_delegate_task_async(
 ) -> ToolOutcome {
     let title = input["title"].as_str().unwrap_or("").to_string();
     let mut prompt = input["prompt"].as_str().unwrap_or("").to_string();
+    let instruction = prompt.clone();
     // 등록 에이전트(구현 · 디버거)의 역할 프롬프트 — 대화 이력에는 남기지 않고 실행할 때만 지시문 앞에 붙는다.
     if let Some(role) = input[crate::agent_manager::ROLE_PROMPT_KEY].as_str().filter(|r| !r.trim().is_empty()) {
         prompt = format!("{role}\n\n{prompt}");
     }
+    // 함께 보낼 이미지 — 메인의 지시와 같은 표시로 싣는다. 걸러 낸 것은 결과에 적는다.
+    let images = &input[crate::agent_manager::IMAGES_KEY];
+    let paths = |key: &str| -> Vec<&str> { images[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect() };
+    for path in paths("send") {
+        prompt.push_str(&format!("\n\n[Attachment: {path}]"));
+    }
+    let sent_images = paths("send").len();
+    let skipped_images = paths("skipped").join(", ");
     // 등록 에이전트에 따로 정한 온도·최대 토큰이 있으면 이 위임에만 적용한다.
     let generation = &input[crate::agent_manager::GENERATION_KEY];
     let mut own_settings = None;
@@ -5630,17 +5680,19 @@ pub async fn dispatch_delegate_task_async(
     // git 호출은 블로킹 풀에서 — 런타임 워커를 붙잡으면 동시에 시작한 위임이 줄을 선다.
     let (cwd_o, settings_o) = (cwd.to_path_buf(), settings.cloned());
     let (refusal, unseen) = await_blocking(move || match sandbox_refusal(&cwd_o, settings_o.as_ref()) {
-        Some(why) => (Some(why), 0),
-        None => (None, crate::p13_merge::execute_git_status_in(Some(&cwd_o)).map(|f| f.len()).unwrap_or(0)),
+        Some(why) => (Some(why), None),
+        None => (None, unseen_changes_note(&cwd_o)),
     })
     .await;
     if let Some(why) = refusal {
         return ToolOutcome::err(why, json!({}));
     }
-    // 하위 에이전트가 못 보는 변경 — 결과에 알려 메인 에이전트가 "검토했다"고 믿지 않게 한다.
-    let unseen_note = (unseen > 0).then(|| {
-        format!("{unseen} uncommitted change(s) in the workspace were not visible to the sub-agent (it works from the last commit).")
-    });
+    let notes: Vec<String> = unseen
+        .into_iter()
+        .chain((!skipped_images.is_empty()).then(|| format!("Images not sent to the sub-agent (missing file, outside the workspace, or a name with ']'): {skipped_images}.")))
+        .collect();
+    let result_note = (!notes.is_empty()).then(|| notes.join(" "));
+    let shown = crate::agent_manager::ShownDelegation { name: title.clone(), instruction, background, images: sent_images };
     if background {
         let has_runner = delegate_runner().lock().unwrap_or_else(|e| e.into_inner()).is_some() || settings.is_some();
         if !has_runner {
@@ -5662,6 +5714,7 @@ pub async fn dispatch_delegate_task_async(
             &objective,
             &write_scope,
             &depends_on,
+            shown,
         ) {
             Ok(id) => id,
             Err(msg) => return ToolOutcome::err(msg, json!({ "agent": agent })),
@@ -5673,7 +5726,7 @@ pub async fn dispatch_delegate_task_async(
             "status": "running",
             "background": true,
         });
-        if let Some(note) = &unseen_note {
+        if let Some(note) = &result_note {
             value["note"] = json!(note);
         }
         return ToolOutcome::ok(format!("background delegate started: {wid}"), value);
@@ -5699,6 +5752,7 @@ pub async fn dispatch_delegate_task_async(
         &write_scope,
         &depends_on,
         cancel_rx,
+        shown,
     )
     .await
     {
@@ -5711,7 +5765,7 @@ pub async fn dispatch_delegate_task_async(
             if wt.is_dir() && (crate::multiedit::repo_root(cwd).is_none() || !wt.join(".git").exists()) && non_git_worktree_has_files(wt) {
                 value["warning"] = json!(plain_folder_warning(cwd, &r.worktree_path));
             }
-            if let Some(note) = &unseen_note {
+            if let Some(note) = &result_note {
                 value["note"] = json!(note);
             }
             if r.status == "completed" {
@@ -5752,6 +5806,21 @@ fn sandbox_refusal(cwd: &Path, settings: Option<&crate::config::Settings>) -> Op
         "위임하려면 커밋이 하나 이상 있는 git 저장소가 필요합니다. 하위 에이전트는 git 워크트리에서 일하므로, 없으면 빈 폴더에서 시작해 프로젝트 파일을 하나도 보지 못합니다. `git init` 후 커밋하거나 설정 parallelAgents.allowNonGit 을 켜세요.",
         "Delegation needs a git repository with at least one commit. The sub-agent works in a git worktree; without one it starts in an empty folder and sees none of the project files. Run `git init` and commit, or turn on parallelAgents.allowNonGit.",
     ))
+}
+
+/// 하위 에이전트가 못 보는(커밋하지 않은) 변경이 있다는 안내 — 결과에 적어 메인 에이전트가 "검토했다"고 믿지 않게 한다.
+/// git 이 답하지 않은 것을 "변경 없음" 으로 읽지 않는다.
+fn unseen_changes_note(cwd: &Path) -> Option<String> {
+    match crate::p13_merge::execute_git_status_in(Some(cwd)) {
+        Ok(files) if files.is_empty() => None,
+        Ok(files) => Some(format!(
+            "{} uncommitted change(s) in the workspace were not visible to the sub-agent (it works from the last commit).",
+            files.len()
+        )),
+        Err(_) => crate::multiedit::repo_root(cwd).map(|_| {
+            "git did not say whether the workspace has uncommitted changes; if it does, the sub-agent does not see them (it works from the last commit).".to_string()
+        }),
+    }
 }
 
 /// 의존 id 가 배경 실행 기록 id(`wid`)이면 작업 id 로 바꾼다.
@@ -5810,7 +5879,7 @@ fn delegate_run(
     objective: &str,
 ) -> Option<crate::multiedit::SubagentResult> {
     block_on_sync_boundary(
-        || delegate_run_with_meta_async(cwd, settings, agent, task_id, objective, &[], &[], None),
+        || run_delegation(cwd, settings, agent, task_id, objective, &[], &[], None),
         |_| None,
     )
 }
@@ -5832,6 +5901,26 @@ async fn delegate_run_with_meta_async(
     write_scope: &[String],
     depends_on: &[String],
     cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    shown: crate::agent_manager::ShownDelegation,
+) -> Option<crate::multiedit::SubagentResult> {
+    let stopped = cancel_rx.clone();
+    let work = run_delegation(cwd, settings, agent, task_id, objective, write_scope, depends_on, cancel_rx);
+    match settings {
+        Some(st) => crate::agent_manager::show_delegation(agent, shown, st, stopped, work).await,
+        None => work.await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_delegation(
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+    agent: &str,
+    task_id: &str,
+    objective: &str,
+    write_scope: &[String],
+    depends_on: &[String],
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Option<crate::multiedit::SubagentResult> {
     use futures_util::FutureExt;
     let fake = delegate_runner().lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -5839,13 +5928,15 @@ async fn delegate_run_with_meta_async(
         return None;
     }
     // git 워크트리 준비 · 정리는 프로세스 스폰이라 블로킹 풀에서 — 같은 태스크의 다른 future 도 막지 않는다.
-    let (cwd_o, task_o) = (cwd.to_path_buf(), task_id.to_string());
-    let single_dep = match depends_on {
-        [one] => Some(format!("connect-medit/{one}")),
-        _ => None,
-    };
+    let (cwd_o, task_o, deps_o) = (cwd.to_path_buf(), task_id.to_string(), depends_on.to_vec());
     let (wt_dir, work_dir, branch, start, has_head) = await_blocking(move || {
-        // 선행 작업이 하나이고 아직 병합 전이면 그 결과에서 이어서 시작한다.
+        // 선행 작업이 하나이고 아직 병합 전이면 그 결과에서 이어서 시작한다. 검토만 해서 바꾼 것이 없는 작업은 브랜치가 없으므로
+        // 그 작업이 이어받은 작업에서 시작한다 — 마지막 커밋에서 시작하면 앞서 고친 것을 보지 못한다.
+        let deps = crate::p18_compact::ParallelAgentTaskStore::load(&cwd_o).nearest_dependencies(&deps_o, |t| !t.changed_paths.is_empty());
+        let single_dep = match deps.as_slice() {
+            [one] => Some(format!("connect-medit/{one}")),
+            _ => None,
+        };
         let base = single_dep.filter(|b| {
             // 모르면 그 브랜치에서 시작해 본다 — 선행 작업의 결과 없이 시작하는 것보다 만들지 못했다고 알리는 편이 낫다.
             matches!(crate::p13_merge::branch_state(&cwd_o, b), crate::p13_merge::BranchState::Open(_) | crate::p13_merge::BranchState::Unknown)
@@ -6151,6 +6242,31 @@ pub fn cancel_all_background_jobs() {
     prune_finished_background_jobs();
 }
 
+/// 끝났지만 결과를 아무도 보지 않은 백그라운드 위임.
+struct FinishedJob {
+    workspace: PathBuf,
+    wid: String,
+    task_id: String,
+    title: String,
+    ok: bool,
+}
+
+static FINISHED_JOBS: std::sync::Mutex<Vec<FinishedJob>> = std::sync::Mutex::new(Vec::new());
+
+/// 끝났지만 모델이 결과를 읽지 않은 이 작업공간의 백그라운드 위임(제목, 성공 여부). 한 번 돌려준 것은 다시 주지 않는다.
+/// 모델이나 사용자가 중지한 것은 들지 않는다.
+pub fn take_finished_background_jobs(cwd: &Path) -> Vec<(String, bool)> {
+    let mut jobs = FINISHED_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    let (mine, others): (Vec<_>, Vec<_>) = jobs.drain(..).partition(|job| job.workspace == cwd);
+    *jobs = others;
+    mine.into_iter().map(|job| (job.title, job.ok)).collect()
+}
+
+/// 모델이 끝난 작업의 결과를 읽었거나 병합했다 — 끝났다고 따로 알리지 않는다. `id` 는 기록 id 이거나 작업 id 다.
+fn finished_job_was_seen(id: &str) {
+    FINISHED_JOBS.lock().unwrap_or_else(|e| e.into_inner()).retain(|job| job.wid != id && job.task_id != id);
+}
+
 struct BgCancelCleanup(String, String);
 impl Drop for BgCancelCleanup {
     fn drop(&mut self) {
@@ -6201,6 +6317,8 @@ fn remember_finished_alias(wid: String, task_id: String) {
 
 /// 의존하는 작업을 기다리는 최대 시간(밀리초) — 기본 30분. 시험이 줄여 쓴다.
 static DEPENDENCY_WAIT_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(30 * 60 * 1000);
+/// `background_output` 이 아직 도는 작업의 소식을 기다리는 최대 시간(밀리초). 시험이 줄여 쓴다.
+static BACKGROUND_OUTPUT_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(30_000);
 
 #[derive(Debug, PartialEq, Eq)]
 enum DependencyState {
@@ -6329,6 +6447,7 @@ fn spawn_background_delegate(
     objective: &str,
     write_scope: &[String],
     depends_on: &[String],
+    shown: crate::agent_manager::ShownDelegation,
 ) -> Result<String, String> {
     prune_finished_background_jobs();
     // 한도 검사부터 등록(`BACKGROUND_JOBS`)까지 한 잠금 — 동시에 들어온 두 호출이 같은 빈 자리를 보고 한도를 넘지 않게(plan/44 S-09).
@@ -6372,7 +6491,8 @@ fn spawn_background_delegate(
     }
     let (cwd_bg, settings_bg) = (cwd.to_path_buf(), settings.cloned());
     let (agent_bg, objective_bg) = (agent.to_string(), objective.to_string());
-    let (wid_bg, task_bg) = (wid.clone(), task_id.to_string());
+    let (wid_bg, task_bg, title_bg) = (wid.clone(), task_id.to_string(), title.to_string());
+    let stopped = cancel_rx.clone();
     let max_bg = max_concurrency;
     let (scope_bg, deps_bg) = (write_scope.to_vec(), depends_on.to_vec());
     // 스레드가 시작하기 전에 센다 — 시작 직후의 틈에 다른 호출이 이 작업을 "실행 중"으로 세지 않게.
@@ -6434,6 +6554,7 @@ fn spawn_background_delegate(
                     &scope_bg,
                     &deps_bg,
                     Some(cancel_rx),
+                    shown,
                 )
                 .await
             })
@@ -6451,6 +6572,11 @@ fn spawn_background_delegate(
                 (false, format!("delegate task panicked: {msg}"))
             }
         };
+        // 기록보다 먼저 올린다 — 기록을 보고 결과를 읽은 모델이 이 목록에서 지울 수 있게.
+        if !*stopped.borrow() {
+            let job = FinishedJob { workspace: cwd_bg.clone(), wid: wid_bg.clone(), task_id: task_bg.clone(), title: title_bg, ok };
+            FINISHED_JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job);
+        }
         // E-5(QA 3차): 완료 기록은 최신 파일 위에서, 한 잠금 안에서 (낡은 스냅샷으로 덮지 않는다).
         crate::background::WorkerTaskStore::update(&cwd_bg, |store| {
             let _ = store.complete(&wid_bg, ok, &message);
@@ -6517,31 +6643,49 @@ pub fn running_background_jobs() -> usize {
         .unwrap_or(0)
 }
 
-/// 프로세스를 끝내기 전에 백그라운드 위임을 기다린다 — 끝내면 스레드가 죽어 일이 사라진다.
-/// `limit` 이 지나거나 `stop` 이 참이면 남은 작업을 실패로 기록하고 그 수를 돌려준다.
-pub fn finish_background_jobs(limit: Duration, stop: &dyn Fn() -> bool) -> usize {
+/// `workspace` 에서 맡긴 것 가운데 아직 끝나지 않은 백그라운드 위임의 id.
+pub fn unfinished_background_jobs(workspace: &Path) -> Vec<String> {
+    BACKGROUND_JOBS
+        .lock()
+        .map(|jobs| jobs.iter().filter(|(_, h, dir)| dir == workspace && !h.is_finished()).map(|(id, _, _)| id.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// 멈추라고 한 백그라운드 위임이 하던 일을 브랜치에 저장하도록 기다리는 최대 시간. 보통 1~2초면 끝난다.
+const SAVE_GRACE: Duration = Duration::from_secs(10);
+
+/// 프로세스를 끝내기 전에 `workspace` 의 백그라운드 위임을 기다린다 — 끝내면 스레드가 죽어 일이 사라진다.
+/// `limit` 이 지나거나 `stop` 이 참이면 남은 작업에 중지를 알리고, 하던 일을 저장할 시간을 준 뒤 그 수를 돌려준다.
+pub fn finish_background_jobs(workspace: &Path, limit: Duration, stop: &dyn Fn() -> bool) -> usize {
     let deadline = Instant::now() + limit;
-    while running_background_jobs() > 0 && Instant::now() < deadline && !stop() {
+    while !unfinished_background_jobs(workspace).is_empty() && Instant::now() < deadline && !stop() {
         std::thread::sleep(Duration::from_millis(100));
     }
+    // Q-40: 기록만 실패로 바꾸고 스레드를 그냥 두면 하위 에이전트가 계속 돌며 워크트리·프로세스를 붙잡는다 —
+    // 먼저 중지 신호를 보내 스스로 정리하며 끝나게 한다.
+    let told = unfinished_background_jobs(workspace);
+    for id in &told {
+        cancel_background_job(id);
+    }
+    let deadline = Instant::now() + SAVE_GRACE;
+    while !told.is_empty() && !unfinished_background_jobs(workspace).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let Ok(mut jobs) = BACKGROUND_JOBS.lock() else {
-        return 0;
+        return told.len();
     };
-    let mut unfinished = 0;
-    for (id, handle, workspace) in jobs.drain(..) {
+    let (mine, others) = jobs.drain(..).partition::<Vec<_>, _>(|(_, _, dir)| dir == workspace);
+    *jobs = others;
+    for (id, handle, _) in mine {
         if handle.is_finished() {
             let _ = handle.join();
         } else {
-            unfinished += 1;
-            // Q-40: 기록만 실패로 바꾸고 스레드를 그냥 두면 하위 에이전트가 계속 돌며 워크트리·프로세스를 붙잡는다 —
-            // 먼저 중지 신호를 보내 스스로 정리하며 끝나게 한다.
-            cancel_background_job(&id);
-            crate::background::WorkerTaskStore::update(&workspace, |store| {
+            crate::background::WorkerTaskStore::update(workspace, |store| {
                 let _ = store.complete(&id, false, "실행이 끝나 작업을 마치지 못하고 중단했습니다.");
             });
         }
     }
-    unfinished
+    told.len()
 }
 
 /// 테스트용 — `delegate_task` 의 sub-agent 실행을 fake 로 교체한다.
@@ -11488,6 +11632,8 @@ pub(crate) mod tests {
                 "{name}"
             );
         }
+        // 도는 작업을 기다리는 동안에도 중지가 들어야 한다.
+        assert!(ex.detach_slow_readonly("background_output", &json!({ "id": "x" }), &dir, PermissionMode::WorkspaceWrite).is_some());
         // 입력 검증에 실패하면 분리하지 않는다(기존 경로가 오류를 낸다).
         assert!(ex.detach_slow_readonly("grep", &json!({}), &dir, PermissionMode::WorkspaceWrite).is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -13236,11 +13382,195 @@ pub(crate) mod tests {
         let wid = a.result["id"].as_str().unwrap().to_string();
         let watcher = background_cancels().lock().unwrap().get(&wid).expect("cancel sender").subscribe();
         assert!(!*watcher.borrow());
-        let unfinished = finish_background_jobs(Duration::from_millis(0), &|| true);
+        assert_eq!(finish_background_jobs(&std::env::temp_dir(), Duration::ZERO, &|| true), 0, "다른 폴더의 작업은 건드리지 않는다");
+        assert!(!*watcher.borrow());
+        let unfinished = finish_background_jobs(&dir, Duration::from_millis(0), &|| true);
         assert_eq!(unfinished, 1);
         assert!(*watcher.borrow(), "the unfinished job must have been told to stop");
         set_delegate_runner(None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 커밋 하나가 있는 저장소. git 이 없는 환경이면 `None`.
+    fn bg_repo(tag: &str) -> Option<PathBuf> {
+        let dir = bg_dir(tag);
+        if !bg_git(&dir, &["init", "-q"]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        assert!(bg_git(&dir, &["add", "-A"]) && bg_git(&dir, &["commit", "-qm", "init"]));
+        Some(dir)
+    }
+
+    fn bg_git(dir: &Path, args: &[&str]) -> bool {
+        let mut cmd = crate::safe_git::SafeGit::new(dir).command();
+        cmd.args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args);
+        cmd.output().is_ok_and(|o| o.status.success())
+    }
+
+    fn run_bg_tool(name: &str, input: Value, dir: &Path) -> ToolOutcome {
+        execute(name, &input, dir, PermissionMode::WorkspaceWrite, None)
+    }
+
+    /// plan/49 M-06·M-27·M-28: 도는 작업은 소식이 있을 때까지 기다리고, 끝난 작업은 바로 답한다. 엔진을 끝낼 때는 중지를 알리고
+    /// 마지막 보고가 남을 때까지 기다린다.
+    #[test]
+    fn background_output_waits_for_a_running_task_only() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = bg_dir("m06");
+        set_delegate_runner(Some(Box::new(|_a, _t, o| {
+            std::thread::sleep(Duration::from_millis(1500));
+            (!o.contains("[BAD]"), "the-report".into())
+        })));
+        let _ = take_finished_background_jobs(&dir);
+        let job = bg_call(&dir, "SLOW", &[]);
+        let id = job.result["id"].as_str().unwrap().to_string();
+        let ask = |id: &str| run_bg_tool("background_output", json!({ "id": id }), &dir);
+        BACKGROUND_OUTPUT_WAIT_MS.store(300, std::sync::atomic::Ordering::Relaxed);
+        // 시작했다는 첫 출력에 곧바로 돌아올 수 있다 — 두 번째는 끝까지 기다린다.
+        let first = ask(&id);
+        let started = Instant::now();
+        let second = ask(&id);
+        let took = started.elapsed();
+        BACKGROUND_OUTPUT_WAIT_MS.store(30_000, std::sync::atomic::Ordering::Relaxed);
+        for out in [&first, &second] {
+            assert!(out.ok && out.result["waited"] == true, "{}", out.result);
+            assert!(out.result["note"].as_str().unwrap_or("").contains("still running"), "{}", out.result);
+        }
+        assert!(took >= Duration::from_millis(250), "기다리지 않고 답했다: {took:?}");
+        // 끝나면 남은 시간을 채우지 않고 돌아온다.
+        let started = Instant::now();
+        let done = ask(&id);
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+        assert_eq!(done.result["status"], "completed", "{}", done.result);
+        assert!(done.result.to_string().contains("the-report"), "{}", done.result);
+        let again = ask(&id);
+        assert!(again.result.get("waited").is_none() && again.result.get("note").is_none(), "끝난 작업은 기다리지 않는다: {}", again.result);
+
+        // 끝난 것은 한 번만 알리고, 다른 폴더의 것은 섞이지 않는다. 중지한 것과 이미 결과를 읽은 것(SLOW)은 알리지 않는다.
+        let bad = bg_call(&dir, "BAD", &[]);
+        let stopped = bg_call(&dir, "STOP", &[]);
+        let stopped_id = stopped.result["id"].as_str().unwrap().to_string();
+        let cancel = run_bg_tool("background_cancel", json!({ "id": stopped_id }), &dir);
+        assert!(cancel.ok && cancel.result["note"].as_str().unwrap_or("").contains("saving"), "{} {}", cancel.message, cancel.result);
+        assert!(bad.ok && wait_until(Duration::from_secs(20), || running_background_jobs() == 0));
+        assert!(take_finished_background_jobs(&std::env::temp_dir().join("elsewhere")).is_empty());
+        assert_eq!(take_finished_background_jobs(&dir), [("BAD".to_string(), false)]);
+        assert!(take_finished_background_jobs(&dir).is_empty());
+        let task = crate::background::WorkerTaskStore::load(&dir).get(&stopped_id).cloned().unwrap();
+        assert_eq!(task.status, crate::background::STOPPED);
+        assert!(!task.output.is_empty(), "중지한 작업도 마지막 보고를 남긴다");
+
+        // 끝낼 때: 기다린 만큼 저장이 끝나 "마치지 못하고 중단" 으로 덮이지 않는다.
+        let last = bg_call(&dir, "LAST", &[]);
+        assert_eq!(finish_background_jobs(&dir, Duration::ZERO, &|| true), 1);
+        set_delegate_runner(None);
+        let task = crate::background::WorkerTaskStore::load(&dir).get(last.result["id"].as_str().unwrap()).cloned().unwrap();
+        assert!(!matches!(task.status.as_str(), crate::background::RUNNING | crate::background::PENDING), "{}", task.status);
+        assert!(!task.output.iter().any(|line| line.contains("마치지 못하고")), "{:?}", task.output);
+        let _ = std::fs::remove_dir_all(crate::storage::root(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/49 M-28: 다른 프로세스가 돌리는 작업은 여기서 멈출 수 없다 — 멈췄다고 답하지 않는다.
+    #[test]
+    fn a_task_of_another_process_is_not_reported_as_cancelled() {
+        let dir = bg_dir("m28");
+        let mut other = if cfg!(windows) {
+            std::process::Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap()
+        } else {
+            std::process::Command::new("sleep").arg("60").spawn().unwrap()
+        };
+        let file = crate::storage::root(&dir).join("workers.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let task = |id: &str, status: &str| json!({ "id": id, "title": id, "status": status, "owner_pid": other.id() });
+        std::fs::write(&file, json!([task("theirs", "running"), task("done", "completed")]).to_string()).unwrap();
+        for tool in ["background_cancel", "worker_task_stop"] {
+            let out = run_bg_tool(tool, json!({ "id": "theirs" }), &dir);
+            assert!(!out.ok && out.message.contains("another Connect Code window"), "{tool}: {}", out.message);
+        }
+        let status = |id: &str| crate::background::WorkerTaskStore::load(&dir).get(id).unwrap().status.clone();
+        assert_eq!(status("theirs"), crate::background::RUNNING);
+        // 끝난 작업은 예전처럼 끝난 그대로라고 답한다.
+        let done = run_bg_tool("background_cancel", json!({ "id": "done" }), &dir);
+        assert!(!done.message.contains("another Connect Code window"), "{}", done.message);
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = std::fs::remove_dir_all(crate::storage::root(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/49 M-07: A → 검토(바꾼 것 없음) → C 는 A 의 결과에서 시작하고, 같은 파일을 고쳐도 충돌로 거절되지 않는다.
+    #[test]
+    fn a_task_after_a_review_continues_from_the_reviewed_work() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dir) = bg_repo("m07") else { return };
+        let ws = dir.clone();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen_c = seen.clone();
+        set_delegate_runner(Some(Box::new(move |_a, task_id, objective| {
+            let file = crate::storage::root(&ws).join("worktrees").join(task_id).join("base.txt");
+            let body = std::fs::read_to_string(&file).unwrap_or_default().replace('\r', "");
+            if !objective.contains("[REVIEW]") {
+                let step = if objective.contains("[A]") { "a" } else { "c" };
+                std::fs::write(&file, format!("{body}{step}\n")).unwrap();
+            }
+            seen_c.lock().unwrap().push(body);
+            (true, "ok".into())
+        })));
+        let run = |title: &str, deps: Vec<String>| {
+            let out = run_bg_tool("delegate_task", json!({ "title": title, "prompt": "p", "agent_id": "executor", "depends_on": deps }), &dir);
+            assert!(out.ok, "{title}: {}", out.message);
+            out.result["taskId"].as_str().or(out.result["task_id"].as_str()).unwrap().to_string()
+        };
+        let a = run("A", vec![]);
+        let review = run("REVIEW", vec![a]);
+        run("C", vec![review]);
+        set_delegate_runner(None);
+        assert_eq!(*seen.lock().unwrap(), ["base\n", "base\na\n", "base\na\n"], "C 는 A 가 고친 것을 봐야 한다");
+        let merged = run_bg_tool("apply_agent_merge", json!({ "all": true }), &dir);
+        assert!(merged.ok, "{} {}", merged.message, merged.result);
+        assert_eq!(std::fs::read_to_string(dir.join("base.txt")).unwrap().replace('\r', ""), "base\na\nc\n");
+        let _ = std::fs::remove_dir_all(crate::storage::root(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/49 M-31·M-32·M-33: 위임에 이미지가 함께 가고, 못 보낸 이미지와 못 보는 변경을 결과에 적는다.
+    #[test]
+    fn a_delegation_says_what_the_sub_agent_did_not_get() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dir) = bg_repo("m31") else { return };
+        set_delegate_runner(Some(Box::new(|_a, _t, objective| (true, objective.to_string()))));
+        let input = json!({
+            "title": "T", "prompt": "look", "agent_id": "executor",
+            "agent_images": { "send": ["C:/shots/one.png", "C:/shots/two.png"], "skipped": ["missing.png"] },
+        });
+        let out = run_bg_tool("delegate_task", input, &dir);
+        assert!(out.ok, "{}", out.message);
+        let message = out.result["message"].as_str().unwrap();
+        assert!(message.contains("[Attachment: C:/shots/one.png]") && message.contains("[Attachment: C:/shots/two.png]"), "{message}");
+        let note = out.result["note"].as_str().unwrap_or("");
+        assert!(note.contains("missing.png") && !note.contains("uncommitted"), "{note}");
+
+        std::fs::write(dir.join("base.txt"), "changed\n").unwrap();
+        let worker = run_bg_tool("worker_task", json!({ "title": "W", "prompt": "p", "agent": "executor" }), &dir);
+        assert!(worker.ok, "{}", worker.message);
+        assert!(worker.result["note"].as_str().unwrap_or("").contains("1 uncommitted change"), "{}", worker.result);
+        assert!(wait_until(Duration::from_secs(20), || running_background_jobs() == 0));
+        set_delegate_runner(None);
+
+        // git 이 답하지 못하면 "변경 없음" 이 아니라 모른다고 한다.
+        std::fs::write(dir.join(".git/index"), "not an index").unwrap();
+        let note = unseen_changes_note(&dir).unwrap_or_default();
+        assert!(note.contains("did not say"), "{note}");
+        assert!(unseen_changes_note(&bg_dir("m32")).is_none(), "git 저장소가 아니면 말할 것이 없다");
+        let _ = std::fs::remove_dir_all(crate::storage::root(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn shown() -> crate::agent_manager::ShownDelegation {
+        crate::agent_manager::ShownDelegation { name: "t".into(), instruction: "p".into(), background: true, images: 0 }
     }
 
     /// plan/44 S-09: 의존하는 작업을 기다리는 스레드는 실행 한도(`defaultConcurrency`)를 차지하지 않는다 ·
@@ -13263,15 +13593,15 @@ pub(crate) mod tests {
         let two = limit(2);
         let obj = |t: &str| crate::multiedit::SubagentRunner::build_objective(t, "p", &[], &[], "");
         // A 실행 중, B 는 A 를 기다림 → 예전엔 한도 2 가 A·B 로 차 독립 작업 C 가 거절됐다.
-        spawn_background_delegate(&dir, Some(&two), "A", "executor", "s09-a", &obj("A"), &[], &[]).expect("A");
-        spawn_background_delegate(&dir, Some(&two), "B", "executor", "s09-b", &obj("B"), &[], &["s09-a".to_string()]).expect("B");
-        let c = spawn_background_delegate(&dir, Some(&two), "C", "executor", "s09-c", &obj("C"), &[], &[]);
+        spawn_background_delegate(&dir, Some(&two), "A", "executor", "s09-a", &obj("A"), &[], &[], shown()).expect("A");
+        spawn_background_delegate(&dir, Some(&two), "B", "executor", "s09-b", &obj("B"), &[], &["s09-a".to_string()], shown()).expect("B");
+        let c = spawn_background_delegate(&dir, Some(&two), "C", "executor", "s09-c", &obj("C"), &[], &[], shown());
         assert!(c.is_ok(), "독립 작업 C 는 기다리는 B 때문에 거절되면 안 된다: {c:?}");
         // 기다리는 작업의 동시 상한.
         let wide = limit(16);
         let mut rejected = false;
         for i in 0..(MAX_WAITING_BACKGROUND_JOBS + 2) {
-            let r = spawn_background_delegate(&dir, Some(&wide), &format!("W{i}"), "executor", &format!("s09-w{i}"), &obj("W"), &[], &["s09-a".to_string()]);
+            let r = spawn_background_delegate(&dir, Some(&wide), &format!("W{i}"), "executor", &format!("s09-w{i}"), &obj("W"), &[], &["s09-a".to_string()], shown());
             if let Err(why) = &r {
                 assert!(why.contains("waiting for dependencies"), "{why}");
                 rejected = true;
@@ -13307,9 +13637,9 @@ pub(crate) mod tests {
         let mut one = crate::config::Settings::default();
         one.raw = json!({ "backgroundTasks": { "defaultConcurrency": 1 } });
         let obj = |t: &str| crate::multiedit::SubagentRunner::build_objective(t, "p", &[], &[], "");
-        spawn_background_delegate(&dir, Some(&one), "A", "executor", "s09b-a", &obj("A"), &[], &[]).expect("A");
+        spawn_background_delegate(&dir, Some(&one), "A", "executor", "s09b-a", &obj("A"), &[], &[], shown()).expect("A");
         for (title, tid) in [("B", "s09b-b"), ("C", "s09b-c"), ("D", "s09b-d")] {
-            spawn_background_delegate(&dir, Some(&one), title, "executor", tid, &obj(title), &[], &["s09b-a".to_string()]).expect(title);
+            spawn_background_delegate(&dir, Some(&one), title, "executor", tid, &obj(title), &[], &["s09b-a".to_string()], shown()).expect(title);
         }
         for tid in ["s09b-b", "s09b-c", "s09b-d"] {
             assert!(wait_until(Duration::from_secs(40), || task_status(&dir, tid).as_deref() == Some("completed")), "{tid} must finish");

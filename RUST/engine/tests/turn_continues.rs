@@ -391,3 +391,65 @@ fn a_stop_around_hooks_neither_runs_nor_loses_the_injected_prompt() {
     assert_eq!(run.session.matches("also this").count(), 1, "훅 앞의 저장: {}", run.session);
     assert!(run.session.contains("[중단됨]"), "{}", run.session);
 }
+
+// ---------------------------------------------------------------- 실행 현황에 보이는 위임
+
+/// plan/49 M-56: `delegate_task` 도 다른 하위 에이전트처럼 시작 · 진행 · 끝을 `agentRun` 으로 알린다 — 한 실행은 한 `runId` 다.
+#[test]
+fn a_delegation_is_reported_from_start_to_end() {
+    let root = std::env::temp_dir().join(format!("connect-delegation-{}", uuid::Uuid::new_v4().simple()));
+    let (ws, home) = (root.join("ws"), root.join("home"));
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(ws.join("note.txt"), "hello").unwrap();
+    // 위임은 커밋이 있는 저장소에서만 된다.
+    for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init"]] {
+        assert!(Command::new("git").arg("-C").arg(&ws).args(args).status().unwrap().success(), "{args:?}");
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let url = spawn_scripted(seen.clone(), |n| match n {
+        0 => Some(tool_answer("delegate_task", serde_json::json!({ "title": "look around", "agent_id": "explore", "prompt": "FIND THE NOTE" }))),
+        1 => Some(tool_answer("glob", serde_json::json!({ "pattern": "*.txt" }))),
+        2 => Some(text_answer("THE REPORT")),
+        _ => Some(text_answer("done")),
+    });
+    let config = root.join("config.json");
+    std::fs::write(&config, format!(r#"{{"engine":"openai-compat","baseUrl":"{url}","model":"mock-model","mode":"run","permissionMode":"workspaceWrite"}}"#)).unwrap();
+    let run = |format: &str| {
+        seen.lock().unwrap().clear();
+        let out = Command::new(env!("CARGO_BIN_EXE_connect-engine"))
+            .args(["run", "go", "--output-format", format])
+            .arg("--cwd")
+            .arg(&ws)
+            .arg("--config")
+            .arg(&config)
+            .env("CONNECT_CODE_DATA_DIR", home.join("Connect Code"))
+            .env("CONNECT_CODE_LOG_DIR", home.join("logs"))
+            .env("CONNECT_CLAUDE_HOME", home.join(".claude"))
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("APPDATA", home.join("AppData").join("Roaming"))
+            .env("LOCALAPPDATA", home.join("AppData").join("Local"))
+            .env_remove("CONNECT_CODE_ENGINE")
+            .env_remove("CONNECT_CODE_BASE_URL")
+            .env_remove("CONNECT_CODE_MODEL")
+            .env_remove("CONNECT_CODE_PROFILE")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run connect-engine");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let shown = run("webview");
+    let runs: Vec<serde_json::Value> = shown.lines().filter_map(|l| serde_json::from_str(l).ok()).filter(|m: &serde_json::Value| m["type"] == "agentRun").collect();
+    assert!(runs.len() >= 3, "{shown}");
+    let (first, last) = (&runs[0], runs.last().unwrap());
+    assert!(runs.iter().all(|r| r["runId"] == first["runId"] && r["name"] == "look around" && r["agentId"] == "explore"), "{runs:?}");
+    assert_eq!((first["status"].as_str(), first["model"].as_str(), first["server"].as_str()), (Some("running"), Some("mock-model"), Some(url.as_str())));
+    assert_eq!((first["objective"].as_str(), first["background"].as_bool()), (Some("FIND THE NOTE"), Some(false)));
+    assert_eq!(last["status"], "done", "{last}");
+    assert_eq!(last["tools"], serde_json::json!(["glob"]), "{last}");
+    assert!(last["output"].as_str().unwrap().contains("THE REPORT"), "{last}");
+    // 사람이 보는 터미널에는 내지 않는다.
+    assert!(!run("tty").contains("agentRun"));
+    let _ = std::fs::remove_dir_all(&root);
+}

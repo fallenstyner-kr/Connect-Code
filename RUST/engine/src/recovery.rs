@@ -138,7 +138,7 @@ pub fn parse_go_duration_ms(text: &str) -> Option<u64> {
 /// 프로세스/서브에이전트가 같은 타이밍에 재시도를 몰아서(thundering herd) 서버를
 /// 더 압박하지 않게 한다. 암호학적 품질이 필요한 용도가 아니라 새 의존성 없이
 /// 시간 기반으로 흔든다.
-fn jitter_ratio() -> f64 {
+pub(crate) fn jitter_ratio() -> f64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     static COUNTER: AtomicU64 = AtomicU64::new(0);

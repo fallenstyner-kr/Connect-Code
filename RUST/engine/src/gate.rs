@@ -112,9 +112,11 @@ pub struct ArtifactRepository {
 }
 
 impl ArtifactRepository {
+    /// 위임용 워크트리에서는 원래 프로젝트의 저장소를 쓴다(plan/49 M-30) — 위임마다 다시 쓰이지 않는 폴더가 쌓이지 않게.
     pub fn open(workspace: &std::path::Path) -> Self {
+        let project = crate::tools::worktree_project(workspace);
         ArtifactRepository {
-            artifacts_dir: crate::storage::root(&workspace).join("artifacts"),
+            artifacts_dir: crate::storage::root(project.as_deref().unwrap_or(workspace)).join("artifacts"),
         }
     }
 

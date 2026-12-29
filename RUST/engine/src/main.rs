@@ -1015,12 +1015,12 @@ async fn agents_cli(args: &args::CliArgs) -> anyhow::Result<()> {
     let action = args.agent_manager_action.as_deref().unwrap_or("list").trim().to_ascii_lowercase();
     match action.as_str() {
         "list" | "status" => {
-            let v = agent_manager::slash_agent_manager(&cwd, &action);
+            let v = agent_manager::slash_agent_manager(&cwd, &action, settings.as_ref());
             println!("{}", v["text"].as_str().unwrap_or(""));
             Ok(())
         }
         "validate" => {
-            let v = agent_manager::slash_agent_manager(&cwd, "validate");
+            let v = agent_manager::slash_agent_manager(&cwd, "validate", settings.as_ref());
             if v["ok"].as_bool().unwrap_or(false) {
                 println!("{}", v["text"].as_str().unwrap_or(""));
                 Ok(())
@@ -1246,11 +1246,7 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
                     cfg
                 }
             };
-            let result = match load_warning {
-                Some(warning) => Err(vec![warning]),
-                None => agent_manager::validate_agents_config(&cfg),
-            };
-            match result {
+            match agent_manager::validate_loaded_config(&cfg, load_warning) {
                 Ok(()) => println!(
                     "{}",
                     serde_json::json!({ "ok": true, "errors": [] })

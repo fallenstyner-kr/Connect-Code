@@ -38,7 +38,7 @@ pub fn parse_text_tool_calls(text: &str) -> Vec<TextToolCall> {
         }
     }
     // 2) name({...}) 형태.
-    for (name, args) in extract_call_exprs(text) {
+    for (name, args, _) in extract_call_exprs(text) {
         if let Ok(v) = serde_json::from_str::<Value>(&args) {
             if v.is_object() {
                 out.push(TextToolCall { name, input: v });
@@ -46,6 +46,66 @@ pub fn parse_text_tool_calls(text: &str) -> Vec<TextToolCall> {
         }
     }
     out
+}
+
+/// 글의 끝이 [`parse_text_tool_calls`] 가 읽는 호출이고 그 앞은 짧은 말뿐인가 — 답이나 보고서에 든 예시는 호출이 아니다.
+pub fn ends_with_text_call(text: &str) -> bool {
+    const LEAD_IN_CHARS: usize = 200;
+    let text = text.trim_end_matches(|c: char| c.is_whitespace() || c == '`' || c == ';');
+    let total = text.chars().count();
+    let calls = extract_call_exprs(text);
+    if calls.last().is_some_and(|(_, _, range)| range.end == total) {
+        return calls[0].2.start <= LEAD_IN_CHARS;
+    }
+    text.split_once("```tool_call").is_some_and(|(before, block)| !block.contains("```") && before.chars().count() <= LEAD_IN_CHARS)
+}
+
+/// `<tool_call>{"name": …, "arguments": {…}}</tool_call>` — 도구 호출 해석을 켜지 않은 서버가 Qwen·Hermes 계열
+/// 모델의 호출을 글로 그대로 보낸다. 안쪽이 `<function=이름><parameter=키>값</parameter></function>` 인 꼴(Qwen3-Coder)도
+/// 읽는다 — 그 값은 모두 글자다. 하위 에이전트만 쓴다(plan/49 M-19).
+pub fn parse_tagged_tool_calls(text: &str) -> Vec<TextToolCall> {
+    text.split("<tool_call>").skip(1).filter_map(|part| Some(tagged_call(part)?.0)).collect()
+}
+
+/// [`parse_tagged_tool_calls`] 가 호출로 읽은 부분을 걷어낸 나머지 글.
+pub fn without_tagged_tool_calls(text: &str) -> String {
+    let mut parts = text.split("<tool_call>");
+    let mut out = parts.next().unwrap_or("").to_string();
+    for part in parts {
+        match tagged_call(part) {
+            Some((_, rest)) => out.push_str(rest),
+            None => out.extend(["<tool_call>", part]),
+        }
+    }
+    out.trim().to_string()
+}
+
+/// `<tool_call>` 뒤의 글 → (호출, 닫는 태그 뒤의 글). 서버가 닫는 태그에서 끊어 보내면 나머지 전부가 호출이다.
+fn tagged_call(part: &str) -> Option<(TextToolCall, &str)> {
+    let (body, rest) = part.split_once("</tool_call>").unwrap_or((part, ""));
+    if let Some(function) = body.trim().strip_prefix("<function=") {
+        return Some((function_call(function)?, rest));
+    }
+    let call: Value = serde_json::from_str(body.trim()).ok()?;
+    let input = call.get("arguments").or_else(|| call.get("parameters")).cloned().unwrap_or_else(|| json!({}));
+    // 인자를 글로 한 번 더 감싸 적는 모델이 있다.
+    let input = input.as_str().and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or(input);
+    let call = TextToolCall { name: call["name"].as_str()?.to_string(), input };
+    (!call.name.is_empty() && call.input.is_object()).then_some((call, rest))
+}
+
+/// `<function=` 뒤의 글 → 호출. 값의 앞뒤 줄바꿈 하나씩은 꼴의 일부다.
+fn function_call(text: &str) -> Option<TextToolCall> {
+    let (name, params) = text.trim().strip_suffix("</function>")?.split_once('>')?;
+    let mut input = serde_json::Map::new();
+    for param in params.split("<parameter=").skip(1) {
+        let (key, value) = param.split_once('>')?;
+        let value = value.trim_end().strip_suffix("</parameter>")?;
+        let value = value.strip_prefix('\n').unwrap_or(value);
+        input.insert(key.trim().to_string(), json!(value.strip_suffix('\n').unwrap_or(value)));
+    }
+    let name = name.trim().to_string();
+    (!name.is_empty()).then_some(TextToolCall { name, input: Value::Object(input) })
 }
 
 /// ```` ```<lang> ```` 코드 블록 본문 목록.
@@ -64,8 +124,8 @@ fn extract_code_blocks(text: &str, lang: &str) -> Vec<String> {
     out
 }
 
-/// `name({...})` 표현식 — 이름 + 중괄호 균형 JSON 본문.
-fn extract_call_exprs(text: &str) -> Vec<(String, String)> {
+/// `name({...})` 표현식 — 이름 + 중괄호 균형 JSON 본문 + 글에서의 자리(글자 수).
+fn extract_call_exprs(text: &str) -> Vec<(String, String, std::ops::Range<usize>)> {
     let mut out = Vec::new();
     let bytes: Vec<char> = text.chars().collect();
     let n = bytes.len();
@@ -131,7 +191,7 @@ fn extract_call_exprs(text: &str) -> Vec<(String, String)> {
                         }
                         if close < n && bytes[close] == ')' {
                             let body: String = bytes[body_start..=end].iter().collect();
-                            out.push((name, body));
+                            out.push((name, body, start..close + 1));
                             i = close + 1;
                             continue;
                         }
@@ -164,6 +224,57 @@ pub fn to_tool_calls(calls: &[TextToolCall]) -> Vec<crate::provider::ToolCall> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_tagged_calls() {
+        let text = "먼저 봅니다.\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n</tool_call>\n<tool_call>{\"name\": \"glob\", \"arguments\": \"{\\\"pattern\\\": \\\"*.rs\\\"}\"}</tool_call>";
+        let calls = parse_tagged_tool_calls(text);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!((calls[0].name.as_str(), &calls[0].input["path"]), ("read_file", &json!("a.txt")));
+        assert_eq!(calls[1].input["pattern"], "*.rs");
+        assert_eq!(without_tagged_tool_calls(text), "먼저 봅니다.");
+        for not_a_call in ["<tool_call>{\"name\": \"read_file\"", "<tool_call>설명</tool_call>", "<tool_call><function=read_file><parameter=path>a.t", "글뿐"] {
+            assert!(parse_tagged_tool_calls(not_a_call).is_empty(), "{not_a_call}");
+            assert_eq!(without_tagged_tool_calls(not_a_call), not_a_call);
+        }
+        // 서버가 닫는 태그에서 끊어 보낸 호출.
+        let cut = "봅니다.\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n";
+        assert_eq!(parse_tagged_tool_calls(cut)[0].input["path"], "a.txt");
+        assert_eq!(without_tagged_tool_calls(cut), "봅니다.");
+    }
+
+    #[test]
+    fn parses_the_function_form_of_a_tagged_call() {
+        let text = "<tool_call>\n<function=grep>\n<parameter=pattern>\nfn a<T>() {\n  1\n</parameter>\n<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>\n<tool_call><function=list_dir></function></tool_call>";
+        let calls = parse_tagged_tool_calls(text);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!((calls[0].name.as_str(), &calls[0].input), ("grep", &json!({ "pattern": "fn a<T>() {\n  1", "limit": "5" })));
+        assert_eq!((calls[1].name.as_str(), &calls[1].input), ("list_dir", &json!({})));
+        assert_eq!(without_tagged_tool_calls(text), "");
+    }
+
+    #[test]
+    fn an_example_inside_an_answer_is_not_a_call() {
+        let long = "가".repeat(300);
+        for call in [
+            "read_file({\"path\": \"a\"})",
+            "먼저 봅니다: `read_file({\"path\": \"a\"})`\n",
+            "```\nread_file({\"path\": \"a\"})\ngrep({\"pattern\": \"b\"});\n```",
+            "```tool_call\n{\"name\": \"read_file\", \"arguments\": {}}\n```",
+        ] {
+            assert!(ends_with_text_call(call), "{call}");
+        }
+        for answer in [
+            "Use read_file({\"path\": \"a\"}).".to_string(),
+            "`read_file({\"path\": \"a\"})` 를 부르면 됩니다".to_string(),
+            format!("{long} read_file({{\"path\": \"a\"}})"),
+            format!("{long}\n```tool_call\n{{}}\n```"),
+            "```tool_call\n{}\n```\n이렇게 적습니다.".to_string(),
+            "글뿐".to_string(),
+        ] {
+            assert!(!ends_with_text_call(&answer), "{answer}");
+        }
+    }
 
     #[test]
     fn parses_tool_call_code_block() {

@@ -10,6 +10,7 @@
 //! - 같은 포트를 다른 모델이 쓰는 동안에는 기다렸다가 바꿔 켠다.
 //! - 엔진이 갑자기 죽어도 서버가 남지 않는다(Windows 작업 객체). 다른 OS 는 정상 종료 때만 정리한다.
 //! - 다른 Connect Code 프로세스가 같은 포트의 서버를 쓰는 동안에는 끄지 않는다(공유 파일 잠금).
+//! - 다른 Connect Code 가 같은 포트에 **다른 모델**을 켜 두었으면 그 모델에 보내지 않고 차례를 기다린다.
 
 use crate::agent_manager::AgentServerConfig;
 use crate::exec_trust::{ExecItem, ExecKind};
@@ -30,6 +31,8 @@ const MAX_STARTUP_TIMEOUT_SEC: u64 = 1_800;
 const CONNECT_WAIT: Duration = Duration::from_millis(700);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(200);
+/// 같은 포트의 다른 모델이 비기를 기다리는 한도 — 비지 않으면 끝없이 기다리지 않고 알린다.
+const TURN_WAIT: Duration = Duration::from_secs(1_800);
 
 /// 하위 에이전트 서버를 필요할 때 켜기 위한 설정.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -83,6 +86,8 @@ pub struct LaunchSpec {
     port: u16,
     idle: Duration,
     startup: Duration,
+    /// 같은 포트의 다른 모델이 비기를 기다리는 한도.
+    turn: Duration,
 }
 
 /// 이 서버 설정이 "필요할 때 켜기" 면 실행 내용, 아니면 `None`. 설정이 잘못됐으면 사유.
@@ -132,6 +137,7 @@ fn build_spec(server: &AgentServerConfig) -> Result<LaunchSpec, String> {
         port,
         idle: Duration::from_secs(launch.idle_sec.min(MAX_IDLE_SEC)),
         startup: Duration::from_secs(launch.startup_timeout_sec.clamp(5, MAX_STARTUP_TIMEOUT_SEC)),
+        turn: TURN_WAIT,
     })
 }
 
@@ -225,6 +231,7 @@ impl LaunchSpec {
     /// 연결 테스트는 호스트가 60초에 끊는다 — 그 안에 답이 나오게 기다림을 줄인다.
     pub fn with_startup_at_most(mut self, limit: Duration) -> Self {
         self.startup = self.startup.min(limit);
+        self.turn = self.turn.min(limit);
         self
     }
 }
@@ -267,6 +274,8 @@ struct ServerProcess {
     job: crate::tools::ChildJobGuard,
     fingerprint: String,
     log: PathBuf,
+    /// 이 포트의 서버를 우리가 켰다는 표시([`claim_port`]) — 서버가 끝나면 놓는다.
+    owner: Mutex<Option<File>>,
 }
 
 impl ServerProcess {
@@ -320,6 +329,7 @@ impl ServerProcess {
             job,
             fingerprint: spec.exec_item().fingerprint,
             log,
+            owner: Mutex::new(None),
         })
     }
 
@@ -351,6 +361,12 @@ impl ServerProcess {
         }
         let _ = child.kill();
         let _ = child.wait();
+        self.release_port();
+    }
+
+    /// 끝난 서버의 표를 아직 쥔 곳이 있어도 포트는 다음 서버에게 내준다.
+    fn release_port(&self) {
+        locked(&self.owner).take();
     }
 
     /// 서버가 남긴 마지막 몇 줄 — 왜 켜지지 않았는지 알리는 데 쓴다.
@@ -383,15 +399,19 @@ fn slot(port: u16) -> Arc<Slot> {
 
 // ================================================================ 프로세스 사이의 공유 잠금
 
-fn lock_file(port: u16) -> std::io::Result<File> {
-    let dir = trust_scope().join("model-servers");
+fn lock_dir() -> PathBuf {
+    trust_scope().join("model-servers")
+}
+
+fn lock_file(port: u16, kind: &str) -> std::io::Result<File> {
+    let dir = lock_dir();
     std::fs::create_dir_all(&dir)?;
-    File::options().create(true).truncate(false).read(true).write(true).open(dir.join(format!("{port}.lock")))
+    File::options().create(true).truncate(false).read(true).write(true).open(dir.join(format!("{port}.{kind}")))
 }
 
 /// "이 포트의 서버를 쓰는 중" 표시. 파일을 닫으면(프로세스가 죽어도) 풀린다. 잠글 수 없는 파일 시스템이면 표시 없이 쓴다.
 async fn share(port: u16) -> Option<File> {
-    let file = lock_file(port).ok()?;
+    let file = lock_file(port, "lock").ok()?;
     // 배타 잠금은 서버를 끄는 잠깐만 잡힌다.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -410,11 +430,33 @@ enum Alone {
 }
 
 fn no_other_process(port: u16) -> Alone {
-    let Ok(file) = lock_file(port) else { return Alone::Yes(None) };
+    let Ok(file) = lock_file(port, "lock") else { return Alone::Yes(None) };
     match file.try_lock() {
         Ok(()) => Alone::Yes(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Alone::No,
         Err(_) => Alone::Yes(None),
+    }
+}
+
+enum PortOwner {
+    /// 이 포트에 서버를 켠 Connect Code 가 없다 — 이제 우리 차례다(잠글 수 없는 파일 시스템이면 표시 없이).
+    Ours(Option<File>),
+    /// 다른 Connect Code 가 켠 서버가 있다. 사용자가 켠 서버는 이 표시가 없다.
+    Theirs { same_model: bool },
+}
+
+/// 서버를 켜는 쪽이 그 서버가 도는 동안 쥐는 잠금. 프로세스가 죽으면 풀린다.
+/// 어떤 모델인지는 옆 파일에 지문으로 적는다 — 잠근 파일은 Windows 에서 다른 프로세스가 읽지 못한다.
+fn claim_port(port: u16, fingerprint: &str) -> PortOwner {
+    let Ok(file) = lock_file(port, "owner") else { return PortOwner::Ours(None) };
+    let model = lock_dir().join(format!("{port}.model"));
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = std::fs::write(&model, fingerprint);
+            PortOwner::Ours(Some(file))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => PortOwner::Theirs { same_model: std::fs::read_to_string(&model).is_ok_and(|m| m == fingerprint) },
+        Err(_) => PortOwner::Ours(None),
     }
 }
 
@@ -441,6 +483,12 @@ impl Lease {
     /// 우리가 켠 서버인가.
     pub fn started_here(&self) -> bool {
         self.process.is_some()
+    }
+
+    /// 우리가 켠 그 서버가 아직 돌고 있는가. 아니면 새 표를 기다리기 전에 놓아야 한다 — 쥔 채 기다리면 자기 자리가 비기를
+    /// 끝없이 기다린다.
+    pub fn still_running(&self) -> bool {
+        self.process.as_ref().is_some_and(|p| p.alive())
     }
 }
 
@@ -501,11 +549,19 @@ pub async fn acquire(spec: &LaunchSpec, note: &(dyn Fn(&str) + Send + Sync)) -> 
     let slot = slot(spec.port);
     let fingerprint = spec.exec_item().fingerprint;
     let mut told = false;
+    let deadline = Instant::now() + spec.turn;
     loop {
+        if Instant::now() >= deadline {
+            let secs = spec.turn.as_secs();
+            return Err(tr(
+                &format!("같은 포트({})의 다른 모델이 {secs}초가 지나도 비지 않았습니다. 그 모델을 쓰는 작업이나 다른 Connect Code 창을 확인하거나, 에이전트마다 다른 포트를 정하세요.", spec.port),
+                &format!("Another model on port {} was still in use after {secs}s. Check the work or the other Connect Code window that uses it, or give each agent its own port.", spec.port),
+            ));
+        }
         let shared = share(spec.port).await;
         let mut running = slot.running.clone().lock_owned().await;
-        if running.as_ref().is_some_and(|p| !p.alive()) {
-            *running = None;
+        if let Some(dead) = running.take_if(|p| !p.alive()) {
+            dead.release_port();
         }
         if let Some(process) = running.clone() {
             if process.fingerprint == fingerprint {
@@ -528,13 +584,14 @@ pub async fn acquire(spec: &LaunchSpec, note: &(dyn Fn(&str) + Send + Sync)) -> 
                 }
             }
             drop(running);
-            if !std::mem::replace(&mut told, true) {
-                note(&tr(
-                    &format!("같은 포트({})의 다른 모델이 일을 마치기를 기다리는 중", spec.port),
-                    &format!("Waiting for another model on port {} to finish", spec.port),
-                ));
-            }
-            tokio::time::sleep(POLL).await;
+            wait_turn(spec, note, &mut told).await;
+            continue;
+        }
+        let owner = claim_port(spec.port, &fingerprint);
+        if matches!(owner, PortOwner::Theirs { same_model: false }) {
+            // 다른 창이 다른 모델을 켜 두었다 — 그 창이 다 쓰고 끄면 우리 것을 켠다.
+            drop((shared, running));
+            wait_turn(spec, note, &mut told).await;
             continue;
         }
         if listening(spec).await {
@@ -543,14 +600,32 @@ pub async fn acquire(spec: &LaunchSpec, note: &(dyn Fn(&str) + Send + Sync)) -> 
             drop(running);
             return wait_ready(spec, lease, None).await;
         }
+        let PortOwner::Ours(owner) = owner else {
+            // 다른 창이 같은 모델을 켜는 중 — 포트가 열리면 그 서버를 쓴다.
+            drop((shared, running));
+            tokio::time::sleep(POLL).await;
+            continue;
+        };
         note(&tr(&format!("모델 서버를 켜는 중 ({})", spec.address()), &format!("Starting the model server ({})", spec.address())));
         let started = Instant::now();
         let process = Arc::new(ServerProcess::spawn(spec)?);
+        *locked(&process.owner) = owner;
         *running = Some(process.clone());
         let lease = Lease::new(&slot, Some(process), spec.idle, shared);
         drop(running);
         return wait_ready(spec, lease, Some((started, note))).await;
     }
+}
+
+/// 같은 포트의 다른 모델이 비기를 잠깐 기다린다. 기다린다는 말은 한 번만 한다.
+async fn wait_turn(spec: &LaunchSpec, note: &(dyn Fn(&str) + Send + Sync), told: &mut bool) {
+    if !std::mem::replace(told, true) {
+        note(&tr(
+            &format!("같은 포트({})의 다른 모델이 일을 마치기를 기다리는 중", spec.port),
+            &format!("Waiting for another model on port {} to finish", spec.port),
+        ));
+    }
+    tokio::time::sleep(POLL).await;
 }
 
 type StartNote<'a> = Option<(Instant, &'a (dyn Fn(&str) + Send + Sync))>;
@@ -668,6 +743,7 @@ mod tests {
             port,
             idle,
             startup: Duration::from_secs(20),
+            turn: TURN_WAIT,
         }
     }
 
@@ -780,6 +856,65 @@ mod tests {
         assert!(listening(&spec).await, "다른 창이 쓰는 서버를 껐다");
         drop(other);
         assert!(closed_within(&spec, Duration::from_secs(10)).await);
+    }
+
+    /// M-01: 켜 둔 서버가 죽은 뒤 다른 모델이 그 포트를 쓰면, 예전 표를 쥔 채 기다리지 않고 그 모델이 끝난 뒤 다시 켠다.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lease_of_a_dead_server_does_not_block_its_own_retry() {
+        let port = free_port();
+        let (a, b) = (spec(port, "a", Duration::ZERO), spec(port, "b", Duration::ZERO));
+        let held = acquire(&a, &quiet).await.unwrap();
+        assert!(held.still_running());
+        held.process.as_ref().unwrap().stop();
+        assert!(!held.still_running());
+        let other = acquire(&b, &quiet).await.unwrap();
+        let retry = tokio::spawn(async move {
+            // `agent_manager` 의 재시도와 같은 순서.
+            let held = Some(held).filter(Lease::still_running);
+            assert!(held.is_none());
+            acquire(&a, &quiet).await
+        });
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!retry.is_finished(), "쓰는 중인 모델을 밀어냈다");
+        drop(other);
+        let again = tokio::time::timeout(Duration::from_secs(20), retry).await.expect("자기 자리를 기다리며 멈췄다").unwrap().unwrap();
+        assert_eq!(mode_of(port).await, "a");
+        drop(again);
+    }
+
+    /// 비지 않는 포트는 끝없이 기다리지 않고 까닭을 알린다. 연결 테스트의 짧은 한도도 이 기다림에 든다.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_for_another_model_ends_with_a_reason() {
+        let port = free_port();
+        let busy = acquire(&spec(port, "a", Duration::ZERO), &quiet).await.unwrap();
+        let started = Instant::now();
+        let why = acquire(&spec(port, "b", Duration::ZERO).with_startup_at_most(Duration::from_secs(1)), &quiet).await.err().expect("기다리다 끝나야 한다");
+        assert!(why.contains(&port.to_string()), "{why}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drop(busy);
+    }
+
+    /// M-25: 다른 창이 같은 포트에 켠 **다른 모델**에는 보내지 않는다. 그 창이 끄면 우리 것을 켠다. 같은 모델이면 함께 쓴다.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_windows_model_on_the_same_port_is_not_used_by_mistake() {
+        let port = free_port();
+        let (theirs, mine) = (spec(port, "a", Duration::ZERO), spec(port, "b", Duration::ZERO));
+        let PortOwner::Ours(owner) = claim_port(port, &theirs.exec_item().fingerprint) else { panic!("비어 있어야 한다") };
+        let server = ServerProcess::spawn(&theirs).unwrap();
+        while !ready(&theirs).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let same = acquire(&theirs, &quiet).await.unwrap();
+        assert!(!same.started_here(), "같은 모델은 그대로 쓴다");
+        drop(same);
+        let next = tokio::spawn(async move { acquire(&mine, &quiet).await });
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(!next.is_finished(), "다른 창의 다른 모델에 보냈다");
+        server.stop();
+        drop(owner);
+        let lease = tokio::time::timeout(Duration::from_secs(20), next).await.unwrap().unwrap().unwrap();
+        assert!(lease.started_here());
+        assert_eq!(mode_of(port).await, "b");
     }
 
     /// 하위 에이전트 호출 전체: 승인 전에는 켜지 않고, 승인하면 켜서 답을 받은 뒤 끈다.

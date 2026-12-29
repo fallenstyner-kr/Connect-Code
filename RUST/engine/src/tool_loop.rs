@@ -69,6 +69,25 @@ impl ToolLoopGuard {
     }
 }
 
+impl ToolLoopGuard {
+    /// 아직 도는 백그라운드 작업을 실제로 기다린 턴은 반복으로 세지 않는다 — 같은 호출을 다시 보내는 것이 기다리는 방법이다.
+    /// 끝난 작업을 자꾸 묻는 호출은 기다리지 않으므로 그대로 센다. `results` 는 이 턴의 도구 결과다.
+    pub fn forgive_waits(&mut self, calls: &[ToolCall], results: &[Value]) {
+        let waited = |tc: &ToolCall| {
+            crate::tools::normalize_tool_name(&loggable_call(tc).0) == "background_output"
+                && results
+                    .iter()
+                    .filter(|m| m["tool_call_id"] == tc.id.as_str())
+                    .filter_map(|m| m["content"].as_str())
+                    .any(|text| first_json(text).is_some_and(|v| v["waited"] == true))
+        };
+        if calls.iter().any(waited) {
+            self.streak = 0;
+            self.last = None;
+        }
+    }
+}
+
 fn fingerprint(calls: &[ToolCall]) -> String {
     use sha2::{Digest, Sha256};
     calls
@@ -224,6 +243,33 @@ mod tests {
         assert_eq!(seen, [Run, Run, Recover(1), Run, Run, Recover(2), Run, Run, Stop(3)]);
         let mut off = ToolLoopGuard::default();
         assert_eq!((0..3).map(|_| off.observe(&read("a"), false)).last(), Some(Stop(3)));
+    }
+
+    /// plan/49 M-06: 도는 작업을 기다리는 같은 호출은 반복이 아니다. 끝난 작업을 자꾸 묻는 것은 반복이다.
+    #[test]
+    fn waiting_for_a_running_background_task_is_not_a_loop() {
+        let ask = vec![call("b", "background_output", json!({ "id": "w1" }))];
+        let mut guard = ToolLoopGuard::default();
+        for turn in 0..12 {
+            assert_eq!(guard.observe(&ask, true), Verdict::Run, "turn {turn}");
+            guard.forgive_waits(&ask, &[result("b", json!({ "status": "running", "waited": true }))]);
+        }
+        let mut guard = ToolLoopGuard::default();
+        let seen: Vec<Verdict> = (0..9)
+            .map(|_| {
+                let verdict = guard.observe(&ask, true);
+                guard.forgive_waits(&ask, &[result("b", json!({ "status": "completed" }))]);
+                verdict
+            })
+            .collect();
+        assert_eq!(seen.last(), Some(&Verdict::Stop(3)), "{seen:?}");
+        // 다른 도구의 결과에 같은 표시가 들어 있어도 봐주지 않는다.
+        let mut guard = ToolLoopGuard::default();
+        for _ in 0..2 {
+            guard.observe(&read("a"), true);
+            guard.forgive_waits(&read("a"), &[result("r", json!({ "waited": true }))]);
+        }
+        assert_eq!(guard.observe(&read("a"), true), Verdict::Recover(1));
     }
 
     #[test]

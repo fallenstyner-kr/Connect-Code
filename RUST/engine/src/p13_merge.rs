@@ -441,8 +441,24 @@ pub fn execute_git_merge_in(cwd: Option<&Path>, branch: &str) -> Result<(), Stri
             .collect(),
         Err(e) => format!("git merge did not finish: {e}"),
     };
-    let _ = execute_git_merge_abort_in(cwd);
-    Err(why)
+    Err(undo_failed_merge(cwd, why))
+}
+
+/// 실패한 병합을 되돌리고 사유를 돌려준다. 되돌리지 못했으면 그것도 적는다.
+fn undo_failed_merge(cwd: Option<&Path>, why: String) -> String {
+    match execute_git_merge_abort_in(cwd) {
+        // 시작도 못 한 병합은 되돌릴 것이 없어 실패한다 — 반쯤 된 병합이 남아 있을 때만 알린다.
+        Err(abort) if merge_in_progress(cwd) != Some(false) => format!(
+            "{why}. The half-finished merge could not be undone ({}) and may still be in the workspace: run `git merge --abort` there before anything else",
+            abort.trim()
+        ),
+        _ => why,
+    }
+}
+
+/// 끝나지 않은 병합이 있는가. git 이 답하지 않으면 `None`.
+fn merge_in_progress(cwd: Option<&Path>) -> Option<bool> {
+    crate::safe_git::output_within(git(cwd).args(["rev-parse", "-q", "--verify", "MERGE_HEAD"]), GIT_TIMEOUT).ok().map(|o| o.status.success())
 }
 
 /// git merge abort — 충돌 시 현재 merge 상태 취소.
@@ -691,6 +707,49 @@ mod tests {
         let mut cyc_b = branch("c2", "B", &["y"]);
         cyc_b.depends_on = vec!["A".into()];
         assert_eq!(topological_task_order(&[cyc_a, cyc_b, a1]).len(), 2);
+    }
+
+    /// plan/49 M-34: 병합이 실패하고 되돌리지도 못했으면 작업 폴더에 반쯤 된 병합이 남았다고 알린다.
+    #[test]
+    fn a_merge_that_could_not_be_undone_is_reported() {
+        let dir = std::env::temp_dir().join(format!("connect-p13-abort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let mut cmd = crate::safe_git::SafeGit::new(&dir).command();
+            cmd.args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args);
+            cmd.output().is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return; // git 이 없는 환경.
+        }
+        let commit = |body: &str| {
+            std::fs::write(dir.join("f.txt"), body).unwrap();
+            assert!(git(&["add", "-A"]) && git(&["commit", "-qm", body.trim()]));
+        };
+        commit("base\n");
+        assert!(git(&["checkout", "-qb", "side"]));
+        commit("side\n");
+        assert!(git(&["checkout", "-q", "-"]));
+        commit("main\n");
+        // 시작하지 못한 병합 — 되돌릴 것이 없으니 예전과 같은 사유만 낸다.
+        let lock = dir.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let why = execute_git_merge_in(Some(&dir), "side").unwrap_err();
+        assert!(!why.contains("could not be undone"), "{why}");
+        std::fs::remove_file(&lock).unwrap();
+        // 반쯤 된 병합이 남아 있고 되돌리기도 막힌다.
+        assert!(!git(&["merge", "side"]), "충돌해야 한다");
+        std::fs::write(&lock, "").unwrap();
+        let why = undo_failed_merge(Some(&dir), "CONFLICT in f.txt".into());
+        assert!(why.starts_with("CONFLICT") && why.contains("could not be undone") && why.contains("git merge --abort"), "{why}");
+        std::fs::remove_file(&lock).unwrap();
+        // 되돌릴 수 있으면 조용히 되돌린다.
+        assert!(git(&["merge", "--abort"]));
+        let why = execute_git_merge_in(Some(&dir), "side").unwrap_err();
+        assert!(why.contains("CONFLICT") && !why.contains("could not be undone"), "{why}");
+        assert_eq!(merge_in_progress(Some(&dir)), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn branch(branch: &str, task_id: &str, files: &[&str]) -> BranchChanges {

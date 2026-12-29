@@ -111,8 +111,17 @@
     reqSeq: 0,
     saving: null,         // 저장을 보낸 순간의 설정(JSON 글) — 응답 전에는 다시 저장하지 않는다
     latestConnSeq: {},
+    listOnlySeq: {},     // agentId -> 시험하는 동안 모델 이름만 고친 연결 시험 번호. 그 답에서는 모델 목록만 받는다
     latestDiscoverSeq: {},
     latestVerifySeq: {}
+  };
+
+  // 파일에 `server` 가 없거나 칸이 빠진 에이전트에 엔진이 쓰는 값(AgentServerConfig::default) — 시험이 엔진과 견준다.
+  var ENGINE_SERVER = {
+    "provider_type": "openai_compatible", "base_url": "http://127.0.0.1:11434/v1", "api_key_ref": "", "model_id": "",
+    "temperature": 0.2, "top_p": 1.0, "top_k": 0, "max_tokens": 4096, "context_window": 32768, "timeout_sec": 60,
+    "inherit_main": false, "profile": "", "image_size": "",
+    "launch": { "enabled": false, "program": "", "args": "", "env": "", "idle_sec": 60, "startup_timeout_sec": 180 }
   };
 
   function ensureConfigShape(cfg) {
@@ -126,6 +135,8 @@
       require_token: true
     }, cfg.a2a || {});
     if (cfg.main_agent) {
+      // 메인은 주소가 비어 있어야 앱 서버를 따른다.
+      if (!cfg.main_agent.server) cfg.main_agent.server = Object.assign({}, ENGINE_SERVER, { base_url: "" });
       cfg.main_agent.role = cfg.main_agent.role || "";
       cfg.main_agent.description = cfg.main_agent.description || "";
       if (!Array.isArray(cfg.main_agent.skills)) cfg.main_agent.skills = [];
@@ -143,13 +154,10 @@
     if (!Array.isArray(cfg.sub_agents)) cfg.sub_agents = [];
     cfg.sub_agents.forEach(function (sub) {
       sub.role = sub.role || "";
-      if (sub.server && typeof sub.server === "object") {
-        if (sub.server.top_k == null) sub.server.top_k = 0;
-        sub.server.inherit_main = sub.server.inherit_main === true;
-        sub.server.launch = Object.assign({
-          enabled: false, program: "", args: "", env: "", idle_sec: 60, startup_timeout_sec: 180
-        }, sub.server.launch || {});
-      }
+      if (!sub.server || typeof sub.server !== "object") sub.server = {};
+      Object.keys(ENGINE_SERVER).forEach(function (k) { if (sub.server[k] == null) sub.server[k] = ENGINE_SERVER[k]; });
+      sub.server.inherit_main = sub.server.inherit_main === true;
+      sub.server.launch = Object.assign({}, ENGINE_SERVER.launch, sub.server.launch);
       if (!Array.isArray(sub.skills)) sub.skills = [];
       if (!Array.isArray(sub.mcp_bindings)) sub.mcp_bindings = [];
       sub.a2a = Object.assign({
@@ -176,6 +184,8 @@
       "body.vscode-light .cc-am-win{background:var(--panel,#ffffff);color:var(--text,#1e293b);box-shadow:0 20px 52px rgba(15,23,42,.25)}" +
       /* 색 글은 밝은 바탕에서 4.5:1 이 되는 색으로 바꾼다 — 아래 규칙은 var(--cc-…, 어두운 색) 를 쓴다 (49차 BUG-107). */
       "body.vscode-light .cc-am-win{--cc-warn:#7c4f00;--cc-info:#1e40af;--cc-note:#1e40af;--cc-ok:#04603f;--cc-err:#a50011;--cc-teal:#0b5d56;--cc-off:#374151}" +
+      ".cc-am-ask{width:min(480px,94vw);height:auto;padding:16px;gap:12px;line-height:1.55}" +
+      ".cc-am-ask ul{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:6px}" +
       /* Header */
       ".cc-am-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;background:var(--panel-2,#1b2230);border-bottom:1px solid var(--line,#2a3240);flex:0 0 auto}" +
       ".cc-am-title-wrap{display:flex;align-items:center;gap:10px;flex-wrap:wrap}" +
@@ -322,6 +332,35 @@
     if (server.inherit_main) return appModel();
     var p = (server.profile && !isImageServer(server)) ? findProfile(server.profile) : null;
     return (p && p.model) || server.model_id || "";
+  }
+  function modelOptionsHtml(models, current) {
+    return '<option value="">' + esc(ko ? "-- 모델 선택 또는 아래 입력 --" : "-- Select model or enter below --") + '</option>' +
+      models.map(function (m) {
+        return '<option value="' + esc(m) + '"' + (current === m ? " selected" : "") + '>' + esc(m) + '</option>';
+      }).join("");
+  }
+  function testBadgeHtml(testInfo) {
+    if (!testInfo) return '<span style="color:var(--muted,#94a3b8)">' + esc(ko ? "연결 테스트로 지연시간과 모델 목록을 확인하세요." : "Run Connection Test to probe latency & models.") + '</span>';
+    if (testInfo.testing) return '<span>⏳ ' + esc(ko ? "연결 확인 중..." : "Testing connection...") + '</span>';
+    return '<span style="color:' + (testInfo.ok ? "var(--cc-ok,#34d399)" : "var(--cc-err,#f87171)") + ';font-weight:700">' +
+      (testInfo.ok ? "● " : "✕ ") + esc(testInfo.message || testInfo.status) +
+      (testInfo.latencyMs != null ? (" (" + testInfo.latencyMs + "ms)") : "") + '</span>';
+  }
+  // 연결 정보를 고치면 앞의 "정상 연결"과 모델 목록은 다른 서버의 것이다. 창을 다시 그리면 치던 칸이 사라지므로
+  // 보이는 자리만 고친다. 모델만 바꿨을 때는(`keepList`) 서버가 그대로이므로 받아 둔 모델 목록도 그대로 쓴다.
+  function forgetConnection(agentId, keepList) {
+    var tested = (state.connTest[agentId] || {}).models;
+    if (keepList && (state.connTest[agentId] || {}).testing) state.listOnlySeq[agentId] = state.latestConnSeq[agentId];
+    else if (!keepList) delete state.listOnlySeq[agentId];
+    if (!keepList) delete state.modelsCache[agentId];
+    else if (!state.modelsCache[agentId] && tested && tested.length) state.modelsCache[agentId] = tested;
+    delete state.connTest[agentId];
+    state.latestConnSeq[agentId] = ++state.reqSeq; // 아직 오지 않은 답도 옛 서버의 것이다
+    if (state.selectedId !== agentId) return;
+    var badge = document.getElementById("ccAmTestBadge");
+    var list = document.getElementById("ccAmModelSelect");
+    if (badge) badge.innerHTML = testBadgeHtml(null);
+    if (list && !keepList) list.innerHTML = modelOptionsHtml([], "");
   }
   // 고른 프로필의 연결 정보를 칸에도 적어 둔다 — 프로필이 지워지면 이 값이 쓰인다.
   function applyProfile(server, name) {
@@ -476,10 +515,26 @@
 
   function sameId(a, b) { return String(a || "").toLowerCase() === String(b || "").toLowerCase(); }
 
+  // `agent` 가 쓰는 저장된 키(또는 이 에이전트 이름으로 저장된 키)를 함께 가리키는 다른 에이전트들의 이름.
+  function othersUsingKey(agent) {
+    var keys = [agent.server.api_key_ref, "keychain:" + agent.id].filter(function (ref) { return /^keychain:/.test(ref || ""); });
+    return [state.config.main_agent].concat(state.config.sub_agents || []).filter(function (other) {
+      if (other === agent) return false;
+      return [other.server && other.server.api_key_ref, other.a2a && other.a2a.auth_ref].some(function (ref) { return keys.indexOf(ref) >= 0; });
+    }).map(function (other) { return other.name || other.id; });
+  }
+
   // 목록에 없는 기본 에이전트.
   function missingBuiltins() {
     var subs = (state.config && state.config.sub_agents) || [];
     return state.builtins.filter(function (b) { return !subs.some(function (s) { return sameId(s.id, b.id); }); });
+  }
+
+  // 같은 스킬을 다시 올리면 있던 자리에 새 것을 넣는다 — 순서와 켬/끔은 그대로다.
+  function putSkill(list, skill, added) {
+    var old = list.filter(function (s) { return sameId(s.skill_id, skill.skill_id); })[0];
+    if (old) Object.assign(old, skill);
+    else list.push(Object.assign({}, skill, added));
   }
 
   function restoreBuiltins() {
@@ -495,37 +550,84 @@
   // 파일 가져오기 — 지금 목록에 있는 것이 파일에 없으면 말없이 지우지 않고, 더할지 통째로 바꿀지 묻는다 (49차 BUG-099).
   function importConfig(parsed) {
     if (!parsed || !parsed.main_agent) throw new Error("main_agent missing");
-    var incoming = ensureConfigShape(deepClone(parsed)).sub_agents;
-    var current = state.config.sub_agents;
-    var lost = current.filter(function (s) { return !incoming.some(function (n) { return sameId(n.id, s.id); }); });
-    var done = ko ? "설정을 불러왔습니다. [저장]을 눌러 적용하세요." : "Imported config. Click Save to apply.";
-    if (lost.length && window.confirm(ko
-      ? "파일의 하위 에이전트 " + incoming.length + "개를 지금 목록(" + current.length + "개)에 더할까요?\n같은 id 는 파일 것으로 바꾸고, 나머지 에이전트와 공통 설정은 그대로 둡니다.\n\n[취소]를 누르면 목록 전체를 바꿀지 묻습니다."
-      : "Add the " + incoming.length + " sub-agent(s) in the file to your " + current.length + "?\nAgents with the same id are replaced; the others and the common settings stay.\n\nCancel asks whether to replace the whole list.")) {
-      var added = 0;
-      incoming.forEach(function (agent) {
-        for (var i = 0; i < current.length; i++) if (sameId(current[i].id, agent.id)) { current[i] = agent; return; }
-        current.push(agent);
-        added++;
-      });
-      if (incoming.length) state.selectedId = incoming[0].id;
-      done = ko
-        ? added + "개를 더하고 " + (incoming.length - added) + "개를 바꿨습니다. [저장]을 눌러 적용하세요."
-        : "Added " + added + ", replaced " + (incoming.length - added) + ". Click Save to apply.";
-    } else if (!lost.length || window.confirm(ko
-      ? "목록 전체를 파일 내용으로 바꿀까요? 파일에 없는 에이전트 " + lost.length + "개가 사라집니다.\n\n[취소]를 누르면 가져오지 않습니다."
-      : "Replace the whole list with the file? " + lost.length + " agent(s) not in the file are removed.\n\nCancel imports nothing.")) {
-      parsed.savedRevision = state.config.savedRevision;
-      state.config = parsed;
-      state.invalid = {};
-      state.selectedId = parsed.main_agent.id || "main_agent";
-    } else {
-      showToast(ko ? "가져오지 않았습니다." : "Nothing was imported.", false);
-      return;
-    }
+    var file = ensureConfigShape(deepClone(parsed));
+    var lost = state.config.sub_agents.filter(function (s) { return !file.sub_agents.some(function (n) { return sameId(n.id, s.id); }); });
+    if (!lost.length) { replaceWithFile(file); return; }
+    askImport(file, lost.length);
+  }
+
+  function imported(message) {
     state.dirty = true;
     render();
-    showToast(done, false);
+    showToast(message, false);
+  }
+
+  function replaceWithFile(file) {
+    file.savedRevision = state.config.savedRevision;
+    state.config = file;
+    state.invalid = {};
+    state.selectedId = file.main_agent.id || "main_agent";
+    imported(ko ? "설정을 불러왔습니다. [저장]을 눌러 적용하세요." : "Imported config. Click Save to apply.");
+  }
+
+  function addFromFile(file) {
+    var current = state.config.sub_agents;
+    var incoming = file.sub_agents;
+    var added = 0;
+    incoming.forEach(function (agent) {
+      for (var i = 0; i < current.length; i++) if (sameId(current[i].id, agent.id)) { current[i] = agent; return; }
+      current.push(agent);
+      added++;
+    });
+    if (incoming.length) state.selectedId = incoming[0].id;
+    imported(ko
+      ? added + "개를 더하고 " + (incoming.length - added) + "개를 바꿨습니다. [저장]을 눌러 적용하세요."
+      : "Added " + added + ", replaced " + (incoming.length - added) + ". Click Save to apply.");
+  }
+
+  // 물음이 떠 있으면 그것을 취소하는 함수 — Esc 는 관리 창보다 물음을 먼저 닫는다.
+  var cancelImport = null;
+
+  // 확인 창을 잇달아 띄우지 않는다: VS Code 의 확인은 물음 하나만 기억해서 둘째 물음의 답에 닿지 못했다.
+  // 관리 창과 같은 바탕(cc-am-backdrop)을 body 에 따로 두어, 뒤의 창을 다시 그려도 남고 초점도 installDialogFocus 가 가둔다.
+  function askImport(file, lost) {
+    if (cancelImport) cancelImport();
+    var ask = document.createElement("div");
+    ask.id = "connectAgentImportAsk";
+    ask.className = "cc-am-backdrop is-open";
+    ask.setAttribute("role", "dialog");
+    ask.setAttribute("aria-modal", "true");
+    ask.setAttribute("aria-labelledby", "ccAmAskTitle");
+    ask.innerHTML =
+      '<div class="cc-am-win cc-am-ask">' +
+      '  <div class="cc-am-title" id="ccAmAskTitle">' + esc(ko ? "가져온 설정을 어떻게 넣을까요?" : "How should the file be imported?") + '</div>' +
+      '  <div>' + esc(ko
+        ? "파일의 하위 에이전트는 " + file.sub_agents.length + "개이고, 지금 목록의 " + lost + "개는 파일에 없습니다."
+        : "The file has " + file.sub_agents.length + " sub-agent(s). " + lost + " in your list are not in the file.") + '</div>' +
+      '  <ul>' +
+      '    <li><strong>' + esc(ko ? "더하기" : "Add") + '</strong> — ' + esc(ko
+        ? "지금 목록에 더합니다. 같은 id 는 파일 것으로 바꾸고, 나머지 에이전트와 공통 설정은 그대로 둡니다."
+        : "Adds them to your list. Agents with the same id are replaced; the others and the common settings stay.") + '</li>' +
+      '    <li><strong>' + esc(ko ? "바꾸기" : "Replace") + '</strong> — ' + esc(ko
+        ? "공통 설정까지 모두 파일 내용으로 바꿉니다. 파일에 없는 에이전트 " + lost + "개가 사라집니다."
+        : "Replaces everything with the file, common settings included. " + lost + " agent(s) not in the file are removed.") + '</li>' +
+      '  </ul>' +
+      '  <div class="cc-am-actions" style="justify-content:flex-end">' +
+      '    <button type="button" class="cc-am-btn is-primary" data-import="add">' + esc(ko ? "더하기" : "Add") + '</button>' +
+      '    <button type="button" class="cc-am-btn is-danger" data-import="replace">' + esc(ko ? "바꾸기" : "Replace") + '</button>' +
+      '    <button type="button" class="cc-am-btn" data-import="cancel">' + esc(ko ? "취소" : "Cancel") + '</button>' +
+      '  </div>' +
+      '</div>';
+    function close() { ask.remove(); cancelImport = null; }
+    cancelImport = function () {
+      close();
+      showToast(ko ? "가져오지 않았습니다." : "Nothing was imported.", false);
+    };
+    ask.querySelector('[data-import="add"]').addEventListener("click", function () { close(); addFromFile(file); });
+    ask.querySelector('[data-import="replace"]').addEventListener("click", function () { close(); replaceWithFile(file); });
+    ask.querySelector('[data-import="cancel"]').addEventListener("click", cancelImport);
+    document.body.appendChild(ask);
+    ask.querySelector("button").focus();
   }
 
   function deleteSubAgent(idx) {
@@ -611,7 +713,7 @@
         if (document.querySelector(".connect-cmd-backdrop")) return;
         ev.preventDefault();
         ev.stopImmediatePropagation();
-        closeModal();
+        if (cancelImport) cancelImport(); else closeModal();
       }
     }, true);
     return bd;
@@ -663,6 +765,9 @@
       var msg = ko ? "저장하지 않은 에이전트/MCP 변경 사항이 있습니다. 저장하지 않고 닫을까요?" : "You have unsaved Agent/MCP changes. Discard and close?";
       if (!window.confirm(msg)) return;
       state.dirty = false;
+      // 버린 편집본을 남기면 다시 열어 파일을 읽기 전에 저장할 때 그 편집까지 저장된다. 시험 결과도 버린 주소의 것이다.
+      state.config = null;
+      Object.keys(state.latestConnSeq).forEach(function (id) { forgetConnection(id); });
     }
     state.open = false;
     state.pendingDraft = null;
@@ -868,25 +973,10 @@
 
     // Right inspector tab body
     var rightTabBody = "";
+    var blueNote = function (text) {
+      return '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:var(--cc-note,#93c5fd)">' + esc(text) + '</div>';
+    };
     if (state.activeTab === "server") {
-      var modelOpts = '<option value="">' + esc(ko ? "-- 모델 선택 또는 아래 입력 --" : "-- Select model or enter below --") + '</option>';
-      modelsList.forEach(function (m) {
-        modelOpts += '<option value="' + esc(m) + '"' + (srv.model_id === m ? " selected" : "") + '>' + esc(m) + '</option>';
-      });
-      var testBadge = "";
-      if (testInfo) {
-        if (testInfo.testing) {
-          testBadge = '<span>⏳ ' + esc(ko ? "연결 확인 중..." : "Testing connection...") + '</span>';
-        } else {
-          var badgeCol = testInfo.ok ? "var(--cc-ok,#34d399)" : "var(--cc-err,#f87171)";
-          testBadge = '<span style="color:' + badgeCol + ';font-weight:700">' +
-            (testInfo.ok ? "● " : "✕ ") + esc(testInfo.message || testInfo.status) +
-            (testInfo.latencyMs != null ? (" (" + testInfo.latencyMs + "ms)") : "") + '</span>';
-        }
-      } else {
-        testBadge = '<span style="color:var(--muted,#94a3b8)">' + esc(ko ? "연결 테스트로 지연시간과 모델 목록을 확인하세요." : "Run Connection Test to probe latency & models.") + '</span>';
-      }
-
       var remoteBanner = (!isMain && agentA2a.transport === "a2a_remote")
         ? '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:var(--cc-note,#93c5fd)">' +
           esc(ko ? "현재 이 에이전트는 [외부 A2A 서버(a2a_remote)] 모드로 설정되어 있습니다. 실제 호출은 [A2A 통신] 탭의 Endpoint URL로 전송됩니다." : "Remote A2A transport is active. Calls route to the Endpoint URL in the [A2A] tab.") +
@@ -900,9 +990,6 @@
         '  <input type="checkbox" id="ccAmInherit"' + (inherit ? " checked" : "") + '/>' +
         '  <span class="cc-am-label" style="margin:0">' + esc(ko ? "메인 에이전트와 같은 서버 · 모델 사용" : "Use the main agent's server and model") + '</span>' +
         '</label>';
-      var blueNote = function (text) {
-        return '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:var(--cc-note,#93c5fd)">' + esc(text) + '</div>';
-      };
       var inheritNote = blueNote((ko ? "메인 에이전트(활성 프로필)의 서버를 그대로 씁니다: " : "Uses the main agent's (active profile's) server: ") + appServerText() +
         (ko ? ". 다른 모델이 필요하면 위 체크를 끄세요. 아래 값(온도·Top P·Top K·최대 토큰·컨텍스트)은 이 에이전트 전용입니다." : ". Uncheck above to pick another model. The values below (temperature, Top P, Top K, max tokens, context) belong to this agent."));
 
@@ -1001,7 +1088,7 @@
         '<div class="cc-am-field">' +
         '  <span class="cc-am-label">Model ID</span>' +
         '  <div class="cc-am-row">' +
-        '    <select class="cc-am-select" id="ccAmModelSelect" style="flex:1">' + modelOpts + '</select>' +
+        '    <select class="cc-am-select" id="ccAmModelSelect" style="flex:1">' + modelOptionsHtml(modelsList, srv.model_id) + '</select>' +
         '    <button type="button" class="cc-am-btn" id="ccAmFetchModelsBtn" style="white-space:nowrap">↻ ' + esc(ko ? "모델 조회" : "Models") + '</button>' +
         '  </div>' +
         '  <input class="cc-am-input" id="ccAmModelInput" type="text" placeholder="qwen2.5-coder:14b / gpt-4o" value="' + esc(srv.model_id || "") + '"/>' +
@@ -1017,7 +1104,7 @@
         '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "이미지 크기 (이미지 서버 전용 · 비우면 새로 그릴 땐 512x512, 이미지를 고칠 땐 입력 크기)" : "Image size (image server only; empty = 512x512 for new pictures, the input size when editing)") + '</span><input class="cc-am-input" id="ccAmImgSize" type="text" placeholder="512x512" value="' + esc(srv.image_size || "") + '"/></div>' +
         '</div>' +
         '<div class="cc-am-test-box">' +
-        '  <div style="flex:1;min-width:140px">' + testBadge + '</div>' +
+        '  <div id="ccAmTestBadge" style="flex:1;min-width:140px">' + testBadgeHtml(testInfo) + '</div>' +
         '  <button type="button" class="cc-am-btn is-primary" id="ccAmTestConnBtn">⚡ ' + esc(ko ? "연결 테스트" : "Test Connection") + '</button>' +
         '</div>';
     } else if (state.activeTab === "skills") {
@@ -1165,8 +1252,19 @@
         tasksHtml = '<div style="color:var(--muted,#94a3b8);font-size:11px;padding:4px">' + esc(ko ? "기록된 A2A 태스크가 없습니다." : "No recent A2A tasks logged.") + '</div>';
       }
 
-      rightTabBody =
-        localSrvHtml +
+      var bindingField =
+        '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "프로토콜 바인딩" : "Protocol Binding") + '</span>' +
+        '    <select class="cc-am-select" id="ccAmA2aBinding">' +
+        '      <option value="JSONRPC"' + (agentA2a.protocol_binding !== "HTTP+JSON" ? " selected" : "") + '>JSONRPC (POST / · message/send)</option>' +
+        '      <option value="HTTP+JSON"' + (agentA2a.protocol_binding === "HTTP+JSON" ? " selected" : "") + '>HTTP+JSON (REST · /message:send)</option>' +
+        '    </select>' +
+        '  </div>';
+      // 메인 대화는 저장된 전송 방식을 읽지 않는다 — 고를 수 있게 두면 원격으로 도는 것처럼 보인다. 저장된 값은 건드리지 않는다.
+      // 바인딩은 메인의 AgentCard 에도 적히므로 남긴다.
+      var transportFields = isMain
+        ? blueNote(ko ? "메인 에이전트는 항상 이 앱에서 실행됩니다. 원격 A2A 서버 호출은 하위 에이전트에서만 고를 수 있습니다." : "The main agent always runs in this app. Only sub-agents can call a remote A2A server.") +
+          bindingField
+        :
         '<div class="cc-am-grid2">' +
         '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "A2A 전송 방식" : "A2A Transport") + '</span>' +
         '    <select class="cc-am-select" id="ccAmA2aTransport">' +
@@ -1174,12 +1272,7 @@
         '      <option value="a2a_remote"' + (agentA2a.transport === "a2a_remote" ? " selected" : "") + '>' + esc(ko ? "원격 A2A 서버 직접 호출 (a2a_remote)" : "Remote A2A Server (a2a_remote)") + '</option>' +
         '    </select>' +
         '  </div>' +
-        '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "프로토콜 바인딩" : "Protocol Binding") + '</span>' +
-        '    <select class="cc-am-select" id="ccAmA2aBinding">' +
-        '      <option value="JSONRPC"' + (agentA2a.protocol_binding !== "HTTP+JSON" ? " selected" : "") + '>JSONRPC (POST / · message/send)</option>' +
-        '      <option value="HTTP+JSON"' + (agentA2a.protocol_binding === "HTTP+JSON" ? " selected" : "") + '>HTTP+JSON (REST · /message:send)</option>' +
-        '    </select>' +
-        '  </div>' +
+        bindingField +
         '</div>' +
         '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "원격 A2A Endpoint URL (a2a_remote 또는 스텁 a2a-stub://label)" : "Remote A2A Endpoint URL (http(s)://... or a2a-stub://...)") + '</span>' +
         '  <input class="cc-am-input" id="ccAmA2aEndpoint" type="text" placeholder="https://agent.example.com/a2a" value="' + esc(agentA2a.endpoint_url || "") + '"/>' +
@@ -1191,13 +1284,17 @@
         '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "A2A 인증 참조 (env:VAR / keychain:ID)" : "A2A Auth Ref") + '</span>' +
         '    <input class="cc-am-input" id="ccAmA2aAuthRef" type="text" placeholder="env:A2A_TOKEN" value="' + esc(agentA2a.auth_ref || "") + '"/>' +
         '  </div>' +
-        '</div>' +
+        '</div>';
+
+      rightTabBody =
+        localSrvHtml +
+        transportFields +
         '<div class="cc-am-row" style="flex-wrap:wrap">' +
         // 에이전트별 스위치는 원격 호출만 막는다(엔진) — 로컬·메인에는 두지 않는다.
         (!isMain && agentA2a.transport === "a2a_remote"
           ? '  <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="ccAmA2aAgentOn"' + (agentA2a.enabled !== false ? " checked" : "") + '/> ' + esc(ko ? "이 에이전트의 원격 A2A 호출 사용" : "Allow remote A2A calls for this agent") + '</label>'
           : "") +
-        '  <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="ccAmA2aVerifyCall"' + (agentA2a.verify_card_on_call ? " checked" : "") + '/> ' + esc(ko ? "호출 전 AgentCard 검증" : "Verify AgentCard before call") + '</label>' +
+        (isMain ? "" : '  <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="ccAmA2aVerifyCall"' + (agentA2a.verify_card_on_call ? " checked" : "") + '/> ' + esc(ko ? "호출 전 AgentCard 검증" : "Verify AgentCard before call") + '</label>') +
         '  <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="ccAmA2aGlobalLog"' + (a2aGlobal.record_task_log !== false ? " checked" : "") + '/> ' + esc(ko ? "A2A 태스크 로그 기록 (a2a-tasks.jsonl)" : "Log A2A tasks") + '</label>' +
         '</div>' +
         '<div class="cc-am-test-box">' +
@@ -1501,7 +1598,8 @@
       a.click();
       document.body.removeChild(a);
       setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
-      showToast(ko ? "agents_config.json 내보내기 완료 (키체인 참조만 포함)" : "Exported agents_config.json", false);
+      showToast(ko ? "내보냈습니다. API 키는 참조만 들어가고, 모델 서버의 실행 인자와 환경 변수는 적힌 그대로 들어갑니다."
+        : "Exported. API keys are references only; model server arguments and environment variables are included as written.", false);
     });
 
     var impBtn = bd.querySelector("#ccAmImportBtn");
@@ -1669,23 +1767,23 @@
           agent.server.model_id = app.model || agent.server.model_id;
         }
       }
+      forgetConnection(agent.id);
       state.dirty = true;
       render();
     });
     var profSel = bd.querySelector("#ccAmProfile");
     if (profSel && !isMain) profSel.addEventListener("change", function () {
       applyProfile(agent.server, profSel.value);
-      delete state.modelsCache[agent.id];
-      delete state.connTest[agent.id];
+      forgetConnection(agent.id);
       state.dirty = true;
       render();
     });
     var testBtn = bd.querySelector("#ccAmTestConnBtn");
     var fetchBtn = bd.querySelector("#ccAmFetchModelsBtn");
 
-    if (prov) prov.addEventListener("change", function () { agent.server.provider_type = prov.value; state.dirty = true; });
-    if (burl) burl.addEventListener("input", function () { agent.server.base_url = burl.value.trim(); state.dirty = true; });
-    if (kref) kref.addEventListener("input", function () { agent.server.api_key_ref = kref.value.trim(); state.dirty = true; });
+    if (prov) prov.addEventListener("change", function () { agent.server.provider_type = prov.value; forgetConnection(agent.id); state.dirty = true; });
+    if (burl) burl.addEventListener("input", function () { agent.server.base_url = burl.value.trim(); forgetConnection(agent.id); state.dirty = true; });
+    if (kref) kref.addEventListener("input", function () { agent.server.api_key_ref = kref.value.trim(); forgetConnection(agent.id); state.dirty = true; });
     // 창을 다시 그리면(알림이 사라질 때 · 실행 상태) 칸이 새로 만들어진다 — 치던 키를 되살린다.
     if (kraw) {
       kraw.value = state.keyDrafts[agent.id] || "";
@@ -1693,6 +1791,19 @@
     }
     if (saveSecBtn && kraw) saveSecBtn.addEventListener("click", function () {
       var rawVal = kraw.value.trim();
+      // 복제한 에이전트는 원본의 키를 함께 가리킨다 — 지우면 다른 쪽도 키를 잃으므로 여기서만 떼어 낸다.
+      var sharing = rawVal ? [] : othersUsingKey(agent);
+      if (sharing.length) {
+        if (!window.confirm(ko
+          ? "이 키는 다른 에이전트도 씁니다: " + sharing.join(", ") + "\n저장된 키는 두고 이 에이전트에서만 떼어 낼까요?"
+          : "Other agents use this key too: " + sharing.join(", ") + "\nKeep the stored key and detach it from this agent only?")) return;
+        agent.server.api_key_ref = "";
+        forgetConnection(agent.id);
+        state.dirty = true;
+        render();
+        showToast(ko ? "이 에이전트에서 키를 떼어 냈습니다. [저장]을 눌러 적용하세요." : "Key detached from this agent. Click Save to apply.", false);
+        return;
+      }
       // 빈 값 저장은 저장해 둔 키를 지운다 — 묻고 나서 보낸다.
       if (!rawVal && !window.confirm(ko ? "입력한 키가 없습니다. 저장해 둔 API 키를 삭제할까요?" : "No key entered. Delete the stored API key?")) return;
       postHost({ type: "agentManager:saveSecret", agentId: agent.id, apiKey: rawVal });
@@ -1710,17 +1821,21 @@
         if (msel.value) {
           agent.server.model_id = msel.value;
           minp.value = msel.value;
+          forgetConnection(agent.id, true);
           state.dirty = true;
         }
       });
-      minp.addEventListener("input", function () { agent.server.model_id = minp.value.trim(); state.dirty = true; });
+      minp.addEventListener("input", function () { agent.server.model_id = minp.value.trim(); forgetConnection(agent.id, true); state.dirty = true; });
     }
     // RD5-7(실행 QA 5차 2026-12-03): `parseFloat(...) || 기본값` 은 올바른 값 0 도 거짓으로 보고
     // 기본값(0.2 · 0.9)으로 바꿔 저장했다. 숫자가 아닐 때(NaN)만 기본값을 쓴다.
-    // 메인의 생성 값을 고치면 "따로 정한 값" 표시(서버 주소)를 남긴다 — 연결 자체는 항상 활성 프로필이다.
+    // 메인의 생성 값을 고치면 "따로 정한 값" 표시를 남긴다 — 연결 자체는 항상 활성 프로필이다.
+    // 주소는 이 표시를 모르는 이전 버전이 보는 칸이다.
     function markMainEdited() {
       var app = state.appServer;
-      if (!isMain || !app || !app.baseUrl) return;
+      if (!isMain) return;
+      agent.server.own_values = true;
+      if (!app || !app.baseUrl) return;
       agent.server.provider_type = app.provider || agent.server.provider_type;
       agent.server.base_url = app.baseUrl;
       agent.server.model_id = app.model || "";
@@ -1792,6 +1907,7 @@
           });
         };
         reader.readAsText(f);
+        upIn.value = ""; // 고친 파일을 같은 이름으로 다시 골라도 읽는다
       });
     }
 
@@ -2084,10 +2200,11 @@
   }
 
   // 중지 버튼은 엔진을 끝내므로 끝 이벤트가 오지 않는다 — 턴이 끝났으면 "실행 중" 을 남기지 않는다.
-  function closeOpenRuns() {
+  // 뒤에서 도는 위임(`background`)은 턴이 끝나도 계속 돈다 — 엔진이 끝났을 때(`engineGone`)만 닫는다.
+  function closeOpenRuns(engineGone) {
     var changed = false;
     state.runs.forEach(function (r) {
-      if (r.status === "running") { r.status = "cancelled"; r.elapsedMs = Date.now() - r.startedAt; changed = true; }
+      if (r.status === "running" && (engineGone || !r.background)) { r.status = "cancelled"; r.elapsedMs = Date.now() - r.startedAt; changed = true; }
     });
     if (changed) updateRunsPanel();
     // 중지·조기 종료에는 'done' 상태도 오지 않는다 — 툴바 칩과 그래프의 running 을 함께 닫는다.
@@ -2120,7 +2237,7 @@
       runSection(ko ? "사용한 도구" : "Tools", (run.tools || []).join("\n")) +
       live +
       runSection(ko ? "결과 (메인 에이전트에게 전달됨)" : "Result (returned to the main agent)", run.status === "done" ? run.output : "") +
-      runSection(ko ? "실패 사유" : "Error", run.status === "error" ? run.error + (run.fallback ? (ko ? "\n→ 메인 에이전트가 대신 처리합니다." : "\n→ The main agent takes over.") : "") : "", " is-err");
+      runSection(ko ? "실패 사유" : "Error", run.status === "error" ? run.error + (run.fallback && run.stage !== "PARALLEL" && run.stage !== "POST_PROCESS" ? (ko ? "\n→ 메인 에이전트가 대신 처리합니다." : "\n→ The main agent takes over.") : "") : "", " is-err");
   }
 
   function runsPanelHtml() {
@@ -2196,6 +2313,7 @@
     openForAgent: openForAgent,
     close: closeModal,
     applyLanguage: applyLanguage,
+    onEngineExit: function () { closeOpenRuns(true); },
     onConfigLoaded: function (data) {
       // 칸에 초점이 있으면 객체도 화면도 바꾸지 않는다 — 벗어난 뒤에 반영한다.
       if (fieldHasFocus()) { state.lateLoad = data; return; }
@@ -2211,7 +2329,7 @@
           // 그 값은 앱 설정의 것이므로 그 칸들만 새로 받는다 — 서버 객체를 통째로 바꾸면 다른 칸의 편집이 사라진다.
           var mine = state.config.main_agent && state.config.main_agent.server;
           var theirs = data.config.main_agent && data.config.main_agent.server;
-          if (mine && theirs && !mine.base_url) {
+          if (mine && theirs && !mine.base_url && !mine.own_values) {
             ["temperature", "top_p", "top_k", "max_tokens", "timeout_sec"].forEach(function (k) { mine[k] = theirs[k]; });
           }
         } else {
@@ -2240,7 +2358,7 @@
       var revision = res && (res.ok ? res.config && res.config.savedRevision : res.savedRevision);
       if (state.config && typeof revision === "string") state.config.savedRevision = revision;
       if (res && res.ok) {
-        if (res.config && !edited && !fieldHasFocus()) state.config = ensureConfigShape(res.config);
+        if (res.config && (!state.config || (!edited && !fieldHasFocus()))) state.config = ensureConfigShape(res.config);
         if (res.agentCards && typeof res.agentCards === "object") state.agentCards = res.agentCards;
         if (res.localA2aServer !== undefined) state.localA2aServer = res.localA2aServer;
         state.loadWarning = null;
@@ -2265,11 +2383,12 @@
           : (state.config.sub_agents || []).find(function (s) { return s.id === targetId; });
         if (tgt && tgt.server) {
           tgt.server.api_key_ref = res.apiKeyRef || "";
+          forgetConnection(tgt.id);
           state.dirty = true;
         }
         showToast(res.apiKeyRef ? (ko ? "OS 키체인에 안전하게 저장되었습니다 (" + res.apiKeyRef + ")" : "Saved to keychain (" + res.apiKeyRef + ")") : (ko ? "키체인에서 키를 제거했습니다." : "Secret cleared."), false);
         redraw();
-      } else {
+      } else if (!res || !res.ok) {
         showToast((ko ? "키체인 저장 실패: " : "Secret save failed: ") + ((res && res.message) || "error"), true);
       }
     },
@@ -2277,6 +2396,11 @@
       if (!res) return;
       var id = res.agentId || state.selectedId;
       if (typeof res.requestSeq === "number" && state.latestConnSeq[id] && res.requestSeq < state.latestConnSeq[id]) {
+        var late = res.result || res;
+        if (res.requestSeq === state.listOnlySeq[id] && Array.isArray(late.models) && late.models.length > 0) {
+          state.modelsCache[id] = late.models;
+          redraw();
+        }
         return;
       }
       var r = res.result || res;
@@ -2296,7 +2420,7 @@
     },
     onSkillImported: function (res) {
       if (res && res.ok && res.skill) {
-        state.availableSkills.push(res.skill);
+        putSkill(state.availableSkills, res.skill);
         // 가져오기를 누른 에이전트에 붙인다 — 그 사이 다른 에이전트를 골라도 바뀌지 않는다.
         var target = res.agentId && state.config
           ? (res.agentId === state.config.main_agent.id ? state.config.main_agent
@@ -2305,12 +2429,8 @@
         var sel = res.agentId ? (target ? { agent: target } : null) : getSelectedAgent();
         if (sel) {
           if (!Array.isArray(sel.agent.skills)) sel.agent.skills = [];
-          sel.agent.skills.push({
-            skill_id: res.skill.skill_id,
-            source_path: res.skill.source_path,
-            priority: sel.agent.skills.length + 1,
-            enabled: true
-          });
+          putSkill(sel.agent.skills, { skill_id: res.skill.skill_id, source_path: res.skill.source_path },
+            { priority: sel.agent.skills.length + 1, enabled: true });
           state.dirty = true;
         }
         showToast(ko ? ("스킬 업로드 완료: " + res.skill.name) : ("Skill imported: " + res.skill.name), false);

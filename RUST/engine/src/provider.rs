@@ -233,6 +233,18 @@ fn first_token_body_limit_ms(first_token_ms: u64, prompt_tokens: u64, lifetime_m
     first_token_ms.saturating_add(reading).min(lifetime_ms.max(first_token_ms))
 }
 
+/// 하위 에이전트가 첫 글자를 기다리는 한도(plan/49 M-04) — 메인과 같은 어림으로 프롬프트를 읽는 시간을 더한다.
+/// 서버가 아무 신호도 보내지 않는 채로는 메인의 첫 토큰 한도보다 오래 기다리지 않는다. 기본값보다 짧게 정한 한도는 그대로 둔다.
+pub(crate) fn sub_agent_first_reply_limit(limit: std::time::Duration, body: &Value) -> std::time::Duration {
+    const DEFAULT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+    if limit < DEFAULT_LIMIT {
+        return limit;
+    }
+    let tokens = crate::compact::count_value_tokens(&body["messages"]) + crate::compact::count_value_tokens(&body["tools"]);
+    let reading = std::time::Duration::from_secs(tokens / PREFILL_FLOOR_TOKENS_PER_SEC);
+    (limit + reading).min(limit.max(std::time::Duration::from_millis(DEFAULT_FIRST_TOKEN_TIMEOUT_MS)))
+}
+
 /// 어느 한도가 먼저 닿는가 — 시간 초과 문구를 정한다.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum WaitCap {
@@ -1084,6 +1096,7 @@ impl Provider {
         // 줄 사이 대기 한도 — 첫 토큰 전에는 프롬프트 크기에 맞추고, 그 뒤에는 `runtime.streamIdleTimeoutMs`.
         // 스트리밍 없는 답은 통째로 받은 뒤라 첫 토큰 한도를 다시 재지 않는다.
         let mut wait = StreamWait::new(&self.settings, first_token_limit.filter(|_| !plain), sent_at, &body);
+        let server = crate::http_pool::server_key(&self.settings.base_url);
         // SSE 를 **바이트 스트림**으로 읽는다 (L-03) — 줄이 오면 즉시 처리하고
         // 텍스트 조각은 렌더러로 바로 넘긴다.
         loop {
@@ -1107,6 +1120,9 @@ impl Provider {
                 continue;
             }
             let data = line.trim_start_matches("data:").trim();
+            if wait.first.is_none() {
+                crate::http_pool::note_stream_data(&server);
+            }
             if data == "[DONE]" {
                 saw_done = true;
                 break;
@@ -2403,6 +2419,12 @@ fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
         return None;
     }
     resp.headers().get("retry-after")?.to_str().ok()?.trim().parse().ok()
+}
+
+/// 실패 응답의 재시도 힌트 전부 — 하위 에이전트의 요청도 서버가 말한 대기를 따른다(plan/49 M-02).
+pub(crate) fn retry_tags(resp: &reqwest::Response) -> String {
+    let after = retry_after_secs(resp).map(|s| format!(" [retry-after={s}]")).unwrap_or_default();
+    format!("{after}{}", retry_hint_tags(resp.status().as_u16(), resp.headers()))
 }
 
 /// 오류 응답의 재시도 힌트를 문자열 꼬리표로(헤더는 본문을 읽기 전에만 있다) — `recovery.rs` 가 읽는다.

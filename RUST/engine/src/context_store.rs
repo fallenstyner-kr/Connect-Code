@@ -39,10 +39,17 @@ pub fn enabled(settings_raw: &Value) -> bool {
     settings_raw["contextStore"]["enabled"].as_bool().unwrap_or(true)
 }
 
+/// 읽은 파일의 내용을 저장소에 남기는 작업 폴더인가. 하위 에이전트의 워크트리는 끝나면 사라지는 사본이라 남기지 않는다 —
+/// 남기면 원래 프로젝트의 검색에 사본의 내용이 섞인다.
+pub fn keeps_file_facts(cwd: &Path) -> bool {
+    crate::tools::worktree_project(cwd).is_none()
+}
+
 impl ContextStore {
-    /// DB 파일 경로 — 사용자 폴더의 `<storage::root>/context-store.db` (plan/12).
+    /// DB 파일 경로 — 사용자 폴더의 `<storage::root>/context-store.db` (plan/12). 하위 에이전트의 워크트리에서 열면 원래
+    /// 프로젝트의 것이다 — 위임마다 다시 쓰지 않을 폴더가 하나씩 쌓이지 않게.
     pub fn db_path(workspace: &Path) -> std::path::PathBuf {
-        crate::storage::path(workspace, "context-store.db")
+        crate::storage::path(crate::tools::worktree_project(workspace).as_deref().unwrap_or(workspace), "context-store.db")
     }
 
     /// 이 커넥션이 연 작업공간 — plan/02 §B.2(2026-12-06) 커넥션 캐시가 "이전에 연 작업공간과
@@ -621,6 +628,35 @@ mod tests {
         assert!(id.starts_with("art-"));
         let got = store.retrieve(&id).unwrap();
         assert_eq!(got, "hello world\nline2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/49 M-30: 하위 에이전트의 워크트리는 저장소 폴더를 새로 만들지 않고 원래 프로젝트의 것을 연다. 파일 내용은 남기지 않는다.
+    #[test]
+    fn a_worktree_uses_the_store_of_its_project() {
+        let dir = ws();
+        crate::storage::record_workspace_root(&dir);
+        let worktree = crate::storage::root(&dir).join("worktrees").join("t1");
+        std::fs::create_dir_all(worktree.join("sub")).unwrap();
+        std::fs::write(worktree.join("a.txt"), "unique-worktree-words").unwrap();
+        for cwd in [worktree.clone(), worktree.join("sub")] {
+            assert_eq!(ContextStore::db_path(&cwd), ContextStore::db_path(&dir));
+            assert!(!keeps_file_facts(&cwd));
+        }
+        assert!(keeps_file_facts(&dir));
+        let settings = crate::config::Settings::default();
+        let input = serde_json::json!({ "path": "a.txt" });
+        let read = crate::tools::execute("read_file", &input, &worktree, crate::config::PermissionMode::WorkspaceWrite, Some(&settings));
+        assert!(read.ok, "{}", read.message);
+        crate::tools::ToolExecutor::new("m30").store_file_fact(&worktree, "a.txt", "sha256:x", "unique-worktree-words");
+        assert!(!crate::storage::root(&worktree).join("context-store.db").exists(), "위임마다 저장소가 하나씩 생기면 안 된다");
+        let found = ContextStore::open(&dir).unwrap().search(&["unique-worktree-words".to_string()], 5, true).unwrap();
+        assert!(found.is_empty(), "사본의 내용이 프로젝트의 검색에 섞이면 안 된다");
+        // 잘린 도구 출력의 원문도 프로젝트의 것에 보관한다.
+        crate::gate::ArtifactRepository::open(&worktree.join("sub")).put("cut-output", "the whole output").unwrap();
+        assert_eq!(crate::gate::ArtifactRepository::open(&dir).get("cut-output").unwrap(), "the whole output");
+        assert!(!crate::storage::root(&worktree.join("sub")).join("artifacts").exists());
+        let _ = std::fs::remove_dir_all(crate::storage::root(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

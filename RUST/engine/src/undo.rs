@@ -1794,6 +1794,10 @@ impl UndoManager {
         self.step_prior.clear();
         self.after_at.clear();
         crate::user_changes::run_started(&self.workspace);
+        self.push_open()
+    }
+
+    fn push_open(&mut self) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
         self.checkpoints.push(Checkpoint {
             id: id.clone(),
@@ -1807,6 +1811,42 @@ impl UndoManager {
             abandoned: false,
         });
         id
+    }
+
+    /// 실행의 기록과 따로 재는 한 단계 — 하위 에이전트의 도구가 자기 스레드에서 앞뒤를 재고, 결과는 [`Self::absorb`] 가
+    /// 실행의 체크포인트에 합친다. 실행이 새로 시작한 것이 아니므로 사용자 변경 기록은 건드리지 않는다.
+    pub fn side_step(workspace: &Path) -> Self {
+        let mut step = UndoManager::new(workspace);
+        step.push_open();
+        step
+    }
+
+    /// 따로 잰 단계가 기록한 파일과 알림.
+    pub fn into_changes(mut self) -> (Vec<FileSnapshot>, Vec<String>) {
+        (self.checkpoints.pop().map(|cp| cp.files).unwrap_or_default(), self.notices)
+    }
+
+    /// 따로 잰 단계의 변경을 열린 체크포인트에 합친다. 이미 기록이 있는 파일은 되돌릴 자리를 그대로 두고 지금 내용만 다시 적는다.
+    pub fn absorb(&mut self, files: Vec<FileSnapshot>, notices: Vec<String>) {
+        self.notices.extend(notices);
+        if self.open_checkpoint().is_none() {
+            return;
+        }
+        for file in files {
+            self.dirty = true;
+            let rel = workspace_rel(&self.workspace, &file.path);
+            let known = self.open_checkpoint().and_then(|cp| cp.files.iter().find(|f| workspace_rel(&self.workspace, &f.path) == rel)).map(|f| f.path.clone());
+            match known {
+                Some(path) => self.record_after(&path),
+                None => {
+                    self.note_after(&rel);
+                    if let Some(cp) = self.checkpoints.last_mut() {
+                        cp.files.push(file);
+                    }
+                }
+            }
+        }
+        self.bound_open_step();
     }
 
     /// 파일에서 상한에 걸려 빠진 기록을 메모리에서도 놓는다. 상주 엔진은 관리자를 다시 읽지 않고 계속 쓰므로, 놓지 않으면

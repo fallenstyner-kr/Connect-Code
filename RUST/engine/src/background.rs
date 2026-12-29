@@ -224,8 +224,12 @@ pub struct WorkerTaskStore {
 }
 
 impl WorkerTaskStore {
+    fn file(workspace: &Path) -> std::path::PathBuf {
+        crate::storage::root(workspace).join("workers.json")
+    }
+
     pub fn load(workspace: &Path) -> Self {
-        let path = crate::storage::root(&workspace).join("workers.json");
+        let path = Self::file(workspace);
         // 손상된 파일은 `.corrupt-*.bak` 로 보관하고 빈 목록으로 시작한다(다음 저장이 원본을 덮어 소실되지 않게).
         let mut tasks: Vec<WorkerTask> = crate::storage::read_json_or_backup(&path);
         // 실행하던 프로세스가 끝났으면 `running` 이 아니다(plan/46 K-11). 주인이 적히지 않은 예전 기록은 건드리지 않는다.
@@ -253,8 +257,11 @@ impl WorkerTaskStore {
     /// 예전엔 `load`(잠금 없음) → 수정 → `save`(쓰기만 잠금) 였다 — 백그라운드 위임 둘이
     /// 거의 동시에 끝나면 늦게 저장하는 쪽이 낡은 스냅샷으로 먼저 끝난 쪽의 완료 기록을
     /// 덮어써, 이미 끝난 작업이 영구 "running" 으로 남았다. `f` 안의 `save` 는 다시 잠그지 않는다.
+    ///
+    /// 같은 폴더를 연 다른 프로세스(CLI · 데스크톱)도 이 파일을 고친다 — 파일 잠금을 함께 잡고 그 안에서 다시 읽는다.
     pub fn update<R>(workspace: &Path, f: impl FnOnce(&mut WorkerTaskStore) -> R) -> R {
         let _guard = worker_store_lock();
+        let _file = crate::session::lock_shared_state(&Self::file(workspace));
         let mut store = WorkerTaskStore::load(workspace);
         store.lock_held = true;
         f(&mut store)
@@ -263,6 +270,17 @@ impl WorkerTaskStore {
     /// 프로세스 `pid` 가 뒤에서 돌리는 작업이 남아 있는가 — 그 프로세스를 끄면 함께 사라진다.
     pub fn has_work_of(&self, pid: u32) -> bool {
         self.tasks.iter().any(|t| t.owner_pid == Some(pid) && matches!(t.status.as_str(), PENDING | RUNNING))
+    }
+
+    /// 끝나지 않은 `id` 를 다른 프로세스가 돌리고 있으면 그 프로세스 — 여기서는 멈출 수 없다.
+    pub fn running_elsewhere(&self, id: &str) -> Option<u32> {
+        let owner = self.get(id).filter(|t| matches!(t.status.as_str(), PENDING | RUNNING))?.owner_pid?;
+        (owner != std::process::id()).then_some(owner)
+    }
+
+    /// 모든 작업의 상태와 출력 줄 수 — 둘을 견주면 그사이 새 소식이 있었는지 안다.
+    fn progress(&self) -> Vec<(String, String, usize)> {
+        self.tasks.iter().map(|t| (t.id.clone(), t.status.clone(), t.output.len())).collect()
     }
 
     /// 새 작업 생성 — `worker_task`. id 없으면 자동 부여.
@@ -325,10 +343,10 @@ impl WorkerTaskStore {
     /// 완료/실패 기록 — 백그라운드 실행이 끝난 후 상태와 최종 출력을 갱신한다.
     pub fn complete(&mut self, id: &str, ok: bool, final_output: &str) -> bool {
         if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
-            if t.status == STOPPED {
-                return true;
+            // 중지한 작업은 중지로 남지만, 하던 일을 저장한 브랜치 이름이 든 마지막 보고는 버리지 않는다.
+            if t.status != STOPPED {
+                t.status = if ok { COMPLETED } else { FAILED }.into();
             }
-            t.status = if ok { COMPLETED } else { FAILED }.into();
             if !final_output.is_empty() {
                 t.output.push(final_output.to_string());
             }
@@ -384,12 +402,12 @@ impl WorkerTaskStore {
 
     pub fn save(&self) {
         // `update` 안이면 잠금을 이미 쥐고 있다.
-        let _guard = (!self.lock_held).then(worker_store_lock);
-        let dir = crate::storage::root(&self.workspace);
-        if std::fs::create_dir_all(&dir).is_ok() {
+        let path = Self::file(&self.workspace);
+        let _guard = (!self.lock_held).then(|| (worker_store_lock(), crate::session::lock_shared_state(&path)));
+        if path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) {
             let pruned = self.pruned();
             if let Ok(raw) = serde_json::to_string_pretty(pruned.as_deref().unwrap_or(&self.tasks)) {
-                atomic_write_json(&dir.join("workers.json"), &raw);
+                atomic_write_json(&path, &raw);
             }
         }
     }
@@ -398,8 +416,46 @@ impl WorkerTaskStore {
 /// 도구 실행 — `worker_task` · `worker_task_output` · `worker_task_stop`.
 /// `(ok, result, message)`.
 pub fn run_tool(name: &str, input: &Value, workspace: &Path) -> (bool, Value, String) {
+    if name == "background_output" {
+        return run_tool_on(name, input, &mut WorkerTaskStore::load(workspace));
+    }
     // E-5: 도구 하나의 읽기·수정·저장을 한 잠금 안에서 (`WorkerTaskStore::update`).
     WorkerTaskStore::update(workspace, |store| run_tool_on(name, input, store))
+}
+
+/// 아직 도는 작업 `id` 의 소식을 `limit` 까지 기다린다 — 새 출력이 나오거나, 끝나거나, 이 폴더의 다른 작업에 소식이 있으면
+/// 바로 돌아온다. 기다리지 않았으면(끝난 작업 · 모르는 id · 돌리는 프로세스가 적히지 않은 기록) `false`.
+/// `wrapping_up` 은 중지한 작업이 아직 하던 일을 저장하는 중인지다.
+pub fn wait_for_news(workspace: &Path, id: &str, limit: std::time::Duration, wrapping_up: impl Fn() -> bool) -> bool {
+    let waits = |store: &WorkerTaskStore| {
+        store.get(id).is_some_and(|t| match t.status.as_str() {
+            PENDING | RUNNING => t.owner_pid.is_some(),
+            STOPPED => wrapping_up(),
+            _ => false,
+        })
+    };
+    let file = WorkerTaskStore::file(workspace);
+    let mut stamp = crate::storage::file_stamp(&file);
+    let mut store = WorkerTaskStore::load(workspace);
+    if !waits(&store) {
+        return false;
+    }
+    let before = store.progress();
+    let started = std::time::Instant::now();
+    let mut read_at = started;
+    while started.elapsed() < limit {
+        std::thread::sleep(std::time::Duration::from_millis(200).min(limit));
+        // 돌리던 프로세스가 죽으면 파일은 그대로다 — 가끔은 바뀌지 않았어도 다시 읽는다.
+        let now = crate::storage::file_stamp(&file);
+        if now != stamp || read_at.elapsed() >= std::time::Duration::from_secs(5) {
+            (stamp, read_at) = (now, std::time::Instant::now());
+            store = WorkerTaskStore::load(workspace);
+        }
+        if store.progress() != before || !waits(&store) {
+            break;
+        }
+    }
+    true
 }
 
 /// 중지 응답 — 실제 상태를 알린다. 이미 끝난 작업이면 끝난 그대로라고 알린다(`stop` 이 바꾸지 않았다).
@@ -693,6 +749,45 @@ mod tests {
         let s = WorkerTaskStore::load(&dir);
         assert_eq!(s.get(&a).unwrap().status, COMPLETED, "first completion was lost");
         assert_eq!(s.get(&b).unwrap().status, COMPLETED, "second completion was lost");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/49 M-29: 다른 프로세스가 `workers.json` 을 고치는 동안 기다렸다가 다시 읽고 쓴다.
+    #[test]
+    fn records_from_another_process_survive_a_simultaneous_update() {
+        let dir = std::env::temp_dir().join(format!("connect-worker-m29-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = WorkerTaskStore::file(&dir);
+        let other = crate::session::SessionFileLock::acquire_blocking(&file);
+        assert!(other.held());
+        let mine = {
+            let dir = dir.clone();
+            std::thread::spawn(move || WorkerTaskStore::update(&dir, |s| s.create("mine", "p")))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::fs::write(&file, json!([{ "id": "theirs", "title": "theirs", "status": "completed" }]).to_string()).unwrap();
+        drop(other);
+        let mine = mine.join().unwrap();
+        let store = WorkerTaskStore::load(&dir);
+        assert!(store.get(&mine).is_some() && store.get("theirs").is_some(), "{}", store.list());
+        let _ = std::fs::remove_dir_all(crate::storage::root(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/49 M-28: 중지한 작업도 마지막 보고(하던 일을 저장한 브랜치 이름)를 남긴다.
+    #[test]
+    fn a_stopped_task_keeps_its_last_report() {
+        let dir = std::env::temp_dir().join(format!("connect-worker-m28-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = WorkerTaskStore::new(&dir);
+        let id = s.create("t", "p");
+        s.append_output(&id, "started");
+        assert!(s.stop(&id));
+        assert!(s.complete(&id, false, "cancelled; saved on branch connect-medit/x"));
+        let task = WorkerTaskStore::load(&dir).get(&id).cloned().unwrap();
+        assert_eq!(task.status, STOPPED);
+        assert_eq!(task.output.last().map(String::as_str), Some("cancelled; saved on branch connect-medit/x"));
+        let _ = std::fs::remove_dir_all(crate::storage::root(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

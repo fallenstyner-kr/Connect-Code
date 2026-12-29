@@ -66,7 +66,9 @@ fn agent_failure_line(event: &Value) -> Option<String> {
     }
     let name = event["name"].as_str().or_else(|| event["agentId"].as_str()).unwrap_or("?");
     let reason = event["message"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
-    let next = if status == "fallback" {
+    // 병렬 · 후처리의 결과는 메인이 답을 끝낸 뒤에 나온다 — 대신 처리할 메인이 없다(plan/49 M-15).
+    let main_is_done = matches!(event["stage"].as_str(), Some("PARALLEL" | "POST_PROCESS"));
+    let next = if status == "fallback" && !main_is_done {
         i18n::tr(" 메인 에이전트가 대신 처리합니다.", " The main agent handles it instead.")
     } else {
         String::new()

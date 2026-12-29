@@ -1511,6 +1511,16 @@ impl SessionFileLock {
     }
 }
 
+/// 여러 프로세스가 함께 고치는 상태 파일(`agents.json` · `workers.json`)의 잠금 — 쥔 채로 다시 읽고 고쳐 쓴다.
+/// 5초 안에 못 잡으면 알리고 잠금 없이 이어 간다(기록을 버리지 않는다).
+pub(crate) fn lock_shared_state(file: &Path) -> SessionFileLock {
+    let lock = SessionFileLock::acquire_blocking(file);
+    if !lock.held() {
+        eprintln!("[state] {} is locked by another process; saving without the lock", file.display());
+    }
+    lock
+}
+
 impl Drop for SessionFileLock {
     fn drop(&mut self) {
         // 오래 걸려 회수당했으면 지금의 잠금은 남의 것이다.

@@ -23,7 +23,7 @@ impl LiveTurn {
 
     /// 엔진이 낸 줄 하나. `streamEnd` 뒤의 차례는 세션 기록이 갖고 있으므로 비운다.
     pub fn record(&mut self, line: &str) {
-        let Ok(message) = serde_json::from_str::<Value>(line) else {
+        let Ok(mut message) = serde_json::from_str::<Value>(line) else {
             return;
         };
         let kind = message["type"].as_str().unwrap_or("").to_string();
@@ -42,14 +42,23 @@ impl LiveTurn {
                 return;
             }
         }
+        if kind == "agentRun" {
+            // plan/49 M-55: 하위 에이전트의 진행은 실행마다 마지막 상태만 남긴다 — 쌓아 두면 상한을 채워 도구 카드를 밀어낸다.
+            // 화면처럼 새 값을 덧씌운다: 끝 이벤트에는 하던 일이 실려 있지 않다.
+            let seen = self.messages.iter_mut().find(|m| m["type"] == "agentRun" && m["runId"].is_string() && m["runId"] == message["runId"]);
+            if let (Some(seen), Some(new)) = (seen.and_then(Value::as_object_mut), message.as_object_mut()) {
+                seen.append(new);
+                return;
+            }
+        }
         self.messages.push(message);
         if self.messages.len() > LIMIT {
-            // 응답을 기다리는 카드와 차례의 시작은 버리지 않는다.
+            // 응답을 기다리는 카드와 차례의 시작, 끝나지 않은 위임은 버리지 않는다.
             let droppable = self.messages.iter().position(|m| {
                 !matches!(
                     m["type"].as_str(),
                     Some("streamStart" | "permissionRequest" | "permissionResolved" | "userQuestion")
-                )
+                ) && !self.is_open_delegation(m)
             });
             self.messages.remove(droppable.unwrap_or(0));
         }
@@ -61,11 +70,13 @@ impl LiveTurn {
 
     /// 하위 에이전트가 일하거나 그 결과를 병합하는 중인가 — 멈출 때 하던 일을 브랜치에 저장할 시간이 필요하다.
     pub fn agents_at_work(&self) -> bool {
-        self.messages.iter().any(|m| {
-            m["type"] == "toolStart"
-                && matches!(m["toolUse"]["name"].as_str(), Some("delegate_task" | "apply_agent_merge"))
-                && !self.messages.iter().any(|end| end["type"] == "toolEnd" && end["toolUse"]["id"] == m["toolUse"]["id"])
-        })
+        self.messages.iter().any(|m| self.is_open_delegation(m))
+    }
+
+    fn is_open_delegation(&self, m: &Value) -> bool {
+        m["type"] == "toolStart"
+            && matches!(m["toolUse"]["name"].as_str(), Some("delegate_task" | "apply_agent_merge"))
+            && !self.messages.iter().any(|end| end["type"] == "toolEnd" && end["toolUse"]["id"] == m["toolUse"]["id"])
     }
 
     /// 엔진이 "중지됨" 카드를 이미 냈는가.
@@ -315,5 +326,53 @@ mod tests {
         }
         assert_eq!(turn.messages().len(), LIMIT);
         assert_eq!(types(&turn)[..2], ["streamStart", "permissionRequest"]);
+    }
+
+    /// plan/49 M-55 — 하위 에이전트의 진행 이벤트는 실행마다 마지막 상태 하나만 남아 도구 카드를 밀어내지 않는다.
+    #[test]
+    fn agent_progress_keeps_one_entry_per_run_and_does_not_push_out_tool_cards() {
+        let mut turn = LiveTurn::default();
+        turn.record(r#"{"type":"streamStart"}"#);
+        turn.record(r#"{"type":"toolStart","toolUse":{"id":"e1","name":"edit_file"}}"#);
+        turn.record(r#"{"type":"toolEnd","toolUse":{"id":"e1"},"ok":true}"#);
+        turn.record(r#"{"type":"toolStart","toolUse":{"id":"d1","name":"delegate_task"}}"#);
+        for tools in 0..1_000 {
+            for run in ["r1", "r2"] {
+                let event = serde_json::json!({ "type": "agentRun", "runId": run, "status": "running", "objective": "o", "tools": tools });
+                turn.record(&event.to_string());
+            }
+        }
+        assert_eq!(types(&turn), ["streamStart", "toolStart", "toolEnd", "toolStart", "agentRun", "agentRun"]);
+        assert!(turn.agents_at_work(), "위임이 끝나지 않았다");
+        assert_eq!((&turn.messages()[4]["runId"], &turn.messages()[4]["tools"]), (&"r1".into(), &999.into()));
+        // 마지막 상태로 바뀌되, 끝 이벤트에 없는 값(하던 일)은 화면처럼 남긴다.
+        turn.record(r#"{"type":"agentRun","runId":"r1","status":"cancelled"}"#);
+        assert_eq!(turn.messages().len(), 6);
+        assert_eq!((&turn.messages()[4]["status"], &turn.messages()[4]["objective"]), (&"cancelled".into(), &"o".into()));
+        assert_eq!(turn.messages()[5]["status"], "running", "다른 실행은 그대로다");
+        turn.record(r#"{"type":"toolEnd","toolUse":{"id":"d1"},"ok":true}"#);
+        assert!(!turn.agents_at_work());
+    }
+
+    /// plan/49 M-55 — 끝나지 않은 위임 · 병합은 다른 메시지가 아무리 많아도 밀려나지 않는다(중지할 때 저장할 시간을 준다).
+    #[test]
+    fn the_limit_keeps_unfinished_delegations_and_drops_finished_ones() {
+        let flood = |turn: &mut LiveTurn| {
+            for _ in 0..(LIMIT * 2) {
+                turn.record(r#"{"type":"progress","event":{}}"#);
+            }
+        };
+        for name in ["delegate_task", "apply_agent_merge"] {
+            let mut turn = LiveTurn::default();
+            turn.record(&serde_json::json!({ "type": "toolStart", "toolUse": { "id": "d", "name": name } }).to_string());
+            flood(&mut turn);
+            assert!(turn.agents_at_work(), "{name}");
+            turn.record(r#"{"type":"toolEnd","toolUse":{"id":"d"},"ok":true}"#);
+            assert!(!turn.agents_at_work(), "{name}");
+            flood(&mut turn);
+            assert_eq!(turn.messages().len(), LIMIT);
+            assert!(!types(&turn).iter().any(|t| t.starts_with("tool")), "끝난 위임은 여느 카드처럼 밀려난다");
+            assert!(!turn.agents_at_work(), "{name}");
+        }
     }
 }
