@@ -801,8 +801,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 함께 도는 시험이 저장소 잠금을 몇 초씩 쥔다(`workers_json_is_capped_but_never_drops_running_tasks`).
     fn wait_status(dir: &std::path::Path, id: &str, want: &str) -> bool {
-        for _ in 0..200 {
+        for _ in 0..1200 {
             let s = WorkerTaskStore::load(dir);
             if s.get(id).map(|t| t.status.as_str()) == Some(want) {
                 return true;

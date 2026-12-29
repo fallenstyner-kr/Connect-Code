@@ -214,6 +214,14 @@ pub(crate) trait Transport: Send + Sync {
     /// 요청 전송 — 응답 `result` 반환.
     fn send(&self, msg: &Value, timeout: Duration) -> Result<Value, McpError>;
     fn shutdown(&self);
+    /// 서버가 스스로 끝내도록 알리고 `wait` 까지 기다린 뒤, 남아 있으면 `shutdown` 처럼 끝낸다.
+    fn shutdown_gently(&self, _wait: Duration) {
+        self.shutdown();
+    }
+    /// 서버 프로세스의 pid — 프로세스를 띄우지 않는 전송은 `None`.
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
     /// 연결 실패 때 사용자에게 보여 줄 진단(서버 stderr 꼬리 등). 없으면 빈 문자열.
     fn diagnostics(&self) -> String {
         String::new()
@@ -315,6 +323,10 @@ impl McpClient {
 
     pub fn shutdown(&self) {
         self.transport.shutdown();
+    }
+
+    pub(crate) fn process_id(&self) -> Option<u32> {
+        self.transport.process_id()
     }
 
     /// BUG-111 — 지금 블로킹 중인 호출을 즉시 깨운다(지원하는 전송만, 그 외는 no-op).
@@ -433,6 +445,8 @@ enum StdioWriteJob {
     Request { msg: Value, id: u64, pending: PendingMap },
     Notify { msg: Value, done: mpsc::Sender<Result<(), McpError>> },
     ServerReply { msg: Value },
+    /// 서버의 stdin 을 닫는다 — MCP 규약에서 서버에게 끝내라고 알리는 방법.
+    Close,
 }
 
 /// 실행 중인 서버 프로세스 하나 — 죽으면 통째로 바꾼다 (RC5-16).
@@ -716,6 +730,7 @@ impl McpStdioTransport {
                             break;
                         }
                     }
+                    StdioWriteJob::Close => break,
                     StdioWriteJob::ServerReply { msg } => {
                         let res = write_json_line_raw(&mut stdin_writer, &msg);
                         server_waiting_w.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -940,6 +955,24 @@ impl Transport for McpStdioTransport {
             return self.write_line(msg, timeout).map(|_| json!(null));
         }
         self.request(msg, timeout)
+    }
+
+    /// 강제로 끝내면 서버가 따로 띄워 둔 상주 프로그램까지 끝난다 — stdin 을 닫아 스스로 끝내게 한다.
+    fn shutdown_gently(&self, wait: Duration) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + wait;
+        if let Some(process) = self.process.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = process.write_tx.try_send(StdioWriteJob::Close);
+        }
+        let running = || self.process.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|p| matches!(p.child.try_wait(), Ok(None)));
+        while running() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.shutdown();
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        self.process.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.child.id())
     }
 
     fn shutdown(&self) {
@@ -1674,6 +1707,18 @@ impl McpLifecycle {
         self.connected_at = None;
     }
 
+    pub(crate) fn process_id(&self) -> Option<u32> {
+        self.client.as_ref().and_then(|c| c.process_id())
+    }
+
+    /// `close` 와 같되 서버가 스스로 끝낼 시간을 준다.
+    pub(crate) fn close_gently(&mut self, wait: Duration) {
+        if let Some(c) = &self.client {
+            c.transport.shutdown_gently(wait);
+        }
+        self.close();
+    }
+
     /// 연결 시간 반환.
     pub fn connected_at(&self) -> Option<std::time::Instant> {
         self.connected_at
@@ -1783,6 +1828,9 @@ pub struct McpServerConfig {
     pub execution_zone: Option<String>,
     #[serde(default)]
     pub policy: Option<McpServerPolicy>,
+    /// 앱이 이 서버를 앱과 함께 켜고 쉴 때도 끄지 않는다(`mcp_host`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_running: Option<bool>,
 }
 
 /// 작업 폴더가 정의한 서버의 승인 항목 — 실행 내용을 바꾸는 값이 모두 지문에 들어간다.
@@ -1853,6 +1901,7 @@ impl Default for McpServerConfig {
             catalog_id: None,
             execution_zone: None,
             policy: None,
+            keep_running: None,
         }
     }
 }
@@ -2426,6 +2475,13 @@ impl McpManager {
             lc.close();
         }
     }
+
+    /// `close_all` 과 같되 서버가 스스로 끝낼 시간을 준다.
+    pub(crate) fn close_all_gently(&mut self, wait: Duration) {
+        for lc in self.lifecycles.values_mut() {
+            lc.close_gently(wait);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 브리지
@@ -2716,7 +2772,8 @@ pub(crate) fn bridge_result_data_with_images(
     if !metas.is_empty() {
         data["images"] = json!(metas);
     }
-    // 규격상 글에도 같은 값을 싣는 서버가 많다 — 다를 때만 넘긴다.
+    // 규격상 글에도 같은 값을 싣는 서버가 많다 — 다를 때만 넘긴다. 앱이 덧붙인 안내는 서버의 글이 아니다.
+    let texts: Vec<&str> = texts.into_iter().filter(|t| *t != crate::mcp_host::RESTARTED_NOTE).collect();
     let structured = &result["structuredContent"];
     if !structured.is_null() && !repeats_text(structured, &texts) {
         data["structuredContent"] = structured.clone();
@@ -3841,6 +3898,7 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         };
         assert!(wrapped(&["SUM=42"], json!({ "result": "SUM=42" })));
         assert!(wrapped(&["42"], json!({ "result": 42 })));
+        assert!(wrapped(&["42", crate::mcp_host::RESTARTED_NOTE], json!({ "result": 42 })));
         assert!(wrapped(&["a", "b"], json!({ "result": ["a", "b"] })));
         assert!(!wrapped(&["a"], json!({ "result": ["a", "b"] })));
         assert!(!wrapped(&["SUM=42"], json!({ "result": "SUM=42", "unit": "x" })));
@@ -4333,6 +4391,7 @@ fn launch_config(cfg: &McpServerConfig, l: &McpSidecarLaunch) -> McpServerConfig
         catalog_id: cfg.catalog_id.clone(),
         execution_zone: cfg.execution_zone.clone(),
         policy: cfg.policy.clone(),
+        keep_running: cfg.keep_running,
     }
 }
 

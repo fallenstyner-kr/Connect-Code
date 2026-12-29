@@ -46,6 +46,7 @@ pub mod journal;
 pub mod mcp;
 pub mod mcp_host;
 pub mod mcp_pool;
+mod mcp_tool_cache;
 pub mod memory;
 pub mod memory_commands;
 pub mod model;

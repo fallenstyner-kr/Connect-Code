@@ -351,6 +351,11 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
             }
         }
     }
+    match m["keepRunning"].as_bool() {
+        Some(true) => entry["keepRunning"] = json!(true),
+        Some(false) => drop(entry.as_object_mut().and_then(|obj| obj.remove("keepRunning"))),
+        None => {}
+    }
     for extra in ["env", "headers", "cwd", "label"] {
         if let Some(v) = m.get(extra) {
             if !v.is_null() {
@@ -1528,13 +1533,16 @@ mod tests {
             mcp_save_server(cfg, &m).unwrap();
             read_cfg(cfg)["integrations"]["mcp"]["servers"][0].clone()
         };
-        save(json!({ "env": { "A": "secret-a" }, "headers": { "H": "secret-h" }, "requestTimeoutMs": 5000, "enabled": false }));
+        save(json!({ "env": { "A": "secret-a" }, "headers": { "H": "secret-h" }, "requestTimeoutMs": 5000, "enabled": false, "keepRunning": true }));
         let kept = save(json!({ "originalName": "s", "env": { "A": MASKED, "B": "new", "C": MASKED }, "headers": { "H": MASKED } }));
         assert_eq!(kept["env"], json!({ "A": "secret-a", "B": "new" }));
         assert_eq!(kept["headers"], json!({ "H": "secret-h" }));
         assert_eq!(kept["enabled"], json!(false));
         assert_eq!(kept["requestTimeoutMs"], json!(5000));
-        let cleared = save(json!({ "originalName": "s", "env": {}, "requestTimeoutMs": null }));
+        assert_eq!(kept["keepRunning"], json!(true));
+        assert_eq!(parsed_server(&kept).unwrap().keep_running, Some(true));
+        let cleared = save(json!({ "originalName": "s", "env": {}, "requestTimeoutMs": null, "keepRunning": false }));
+        assert!(cleared.get("keepRunning").is_none());
         assert_eq!(cleared["env"], json!({}));
         assert!(cleared.get("requestTimeoutMs").is_none());
         let _ = std::fs::remove_dir_all(&dir);

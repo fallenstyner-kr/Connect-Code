@@ -94,6 +94,23 @@ fn entries() -> Vec<(u32, u32, String)> {
     out
 }
 
+/// `pid` 가 띄운 프로세스와 그 자손 — 콘솔 창을 맡는 `conhost` 는 뺀다.
+pub fn descendants(pid: u32) -> std::collections::HashSet<u32> {
+    let processes = entries();
+    // 끝난 부모의 pid 를 다른 프로세스가 다시 쓰면 남의 자식이 붙는다 — 부모보다 먼저 생긴 것은 뺀다.
+    let older = |child: u32, parent: u32| matches!((Held::open(child), Held::open(parent)), (Some(c), Some(p)) if c.created < p.created);
+    let mut found = std::collections::HashSet::new();
+    let mut next = vec![pid];
+    while let Some(parent) = next.pop() {
+        for (child, _, _) in processes.iter().filter(|(child, of, exe)| *of == parent && *child != pid && !exe.eq_ignore_ascii_case("conhost.exe")) {
+            if !older(*child, parent) && found.insert(*child) {
+                next.push(*child);
+            }
+        }
+    }
+    found
+}
+
 /// 붙잡은 프로세스. 핸들을 쥔 동안에는 그 pid 가 다른 프로세스에 다시 쓰이지 않는다.
 struct Held {
     handle: isize,
@@ -246,6 +263,23 @@ mod tests {
         assert!(took < Duration::from_millis(EXIT_WAIT_MS), "took {took:?}");
         kill(bystander.id());
         let _ = (target.wait(), bystander.wait());
+    }
+
+    #[test]
+    fn descendants_are_the_programs_a_process_started() {
+        let mut root = Command::new("cmd").args(["/C", "cmd /C ping -n 60 127.0.0.1"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let started = Instant::now();
+        while super::descendants(root.id()).len() < 2 && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let found = super::descendants(root.id());
+        // cmd → cmd → ping. 콘솔 창을 맡는 프로세스와 자기 자신은 세지 않는다.
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(!found.contains(&root.id()));
+        assert!(super::descendants(std::process::id()).contains(&root.id()));
+        kill(root.id());
+        let _ = root.wait();
+        assert!(super::descendants(root.id()).is_empty());
     }
 
     #[test]

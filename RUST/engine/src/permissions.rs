@@ -333,7 +333,9 @@ fn is_user_state_file(real: &Path, opts: SensitivePathOptions) -> bool {
     let name = if opts.case_insensitive { name.to_lowercase() } else { name };
     // `project.json` 은 흔한 이름이라 프로젝트 메모리의 폴더까지 본다.
     let is_project_memory = name == "project.json" && real.parent().and_then(Path::file_name).is_some_and(|dir| dir.eq_ignore_ascii_case("memory"));
-    if !USER_STATE_FILES.contains(&name.as_str()) && !is_project_memory {
+    // 기억한 MCP 도구 목록은 모델이 보는 도구 설명이 된다.
+    let is_tool_list = real.parent().and_then(Path::file_name).is_some_and(|dir| dir.eq_ignore_ascii_case("mcp-tools"));
+    if !USER_STATE_FILES.contains(&name.as_str()) && !is_project_memory && !is_tool_list {
         return false;
     }
     let root = crate::workspace_guard::canonical_or_real(&crate::session::data_root());
@@ -3384,7 +3386,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let state_dir = crate::storage::root(&ws);
         std::fs::create_dir_all(&state_dir).unwrap();
-        for name in ["trust.json", "exec-trust.json", "agents_config.json", "hooks.json", "secrets.json", "config.json", "notepad.json", "memory/project.json"] {
+        for name in ["trust.json", "exec-trust.json", "agents_config.json", "hooks.json", "secrets.json", "config.json", "notepad.json", "memory/project.json", "mcp-tools/0a1b.json"] {
             let target = state_dir.join(name);
             assert!(
                 is_sensitive_write_target(&serde_json::json!({ "path": target.to_string_lossy() }), &ws),
@@ -3394,6 +3396,7 @@ mod tests {
         // 작업 폴더의 일반 파일 · 같은 이름이라도 작업 폴더 안의 것은 그대로 통과.
         assert!(!is_sensitive_write_target(&serde_json::json!({ "path": "config.json" }), &ws));
         assert!(!is_sensitive_write_target(&serde_json::json!({ "path": "src/trust.json" }), &ws));
+        assert!(!is_sensitive_write_target(&serde_json::json!({ "path": "mcp-tools/list.json" }), &ws));
         // 사용자 폴더의 스킬 · 노트 같은 파일은 막지 않는다.
         let skill = state_dir.join("skills").join("a").join("SKILL.md");
         assert!(!is_sensitive_write_target(&serde_json::json!({ "path": skill.to_string_lossy() }), &ws));

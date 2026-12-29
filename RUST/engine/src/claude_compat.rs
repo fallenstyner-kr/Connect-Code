@@ -691,6 +691,7 @@ fn convert_claude_mcp_server(
         catalog_id: None,
         execution_zone: None,
         policy: None,
+        keep_running: spec.get("keepRunning").and_then(|v| v.as_bool()),
     })
 }
 
@@ -2539,7 +2540,8 @@ mod tests {
                 },
                 "off-server": {
                     "command": "python",
-                    "disabled": true
+                    "disabled": true,
+                    "keepRunning": true
                 }
             }
         }"#;
@@ -2569,6 +2571,7 @@ mod tests {
 
         let off_srv = entries.iter().find(|e| e.config.name == "off-server").unwrap();
         assert!(!off_srv.config.enabled);
+        assert_eq!((off_srv.config.keep_running, fs_srv.config.keep_running), (Some(true), None));
 
         // Regression test (BUG-002): settings.json containing statusLine with type="command"
         // must NOT be misidentified as an MCP server.

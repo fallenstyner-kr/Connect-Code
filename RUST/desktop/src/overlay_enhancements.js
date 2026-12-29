@@ -3596,6 +3596,7 @@
     var fHeaders = el("textarea", { class: "connect-desktop-input", rows: "3", spellcheck: "false", placeholder: "Authorization: Bearer value" });
     var fTimeout = textInput("");
     fTimeout.setAttribute("inputmode", "numeric");
+    var fKeep = el("input", { type: "checkbox", id: "connectMcpKeep" });
     var editingSrv = null;
     // 한 줄에 하나 — `이름=값`(env) 또는 `이름: 값`(headers). 못 읽는 줄이 있으면 null.
     function parsePairs(value, separator) {
@@ -3634,7 +3635,7 @@
     // LB-5(코드감사 2026-12-02 2차): 이 인라인 추가/수정 폼에는 closeGuard 가 없어
     // 작성 중 내용이 X/배경클릭/Esc 로 바로 사라졌다 — "서버 프로필" 폼과 같은 패턴.
     function mcpFormState() {
-      return [fName.value, fTrans.value, fCmd.value, fArgs.value, fUrl.value, fEnv.value, fHeaders.value, fTimeout.value].join("\u0000");
+      return [fName.value, fTrans.value, fCmd.value, fArgs.value, fUrl.value, fEnv.value, fHeaders.value, fTimeout.value, fKeep.checked].join("\u0000");
     }
     var openedMcpFormState = mcpFormState();
     var mcpTestReqSeq = state.mcpTestReqSeq || 0;
@@ -3667,7 +3668,7 @@
       var liveEntry = (state.mcpLive || []).filter(function (l) { return l && l.name === srv.name; })[0];
       var isConnected = srv.state === "connected" || (liveEntry && (liveEntry.state === "ready" || liveEntry.state === "connected"));
       var stateBadgeText = srv.enabled
-        ? (isConnected ? (ko ? "연결됨" : "connected") : (ko ? "활성" : "enabled"))
+        ? (isConnected ? (ko ? "연결됨" : "connected") : liveEntry && liveEntry.state === "standby" ? (ko ? "대기 중" : "on standby") : (ko ? "활성" : "enabled"))
         : (ko ? "비활성" : "disabled");
       trow.appendChild(el("span", { class: "connect-desktop-badge" + (srv.enabled ? "" : " is-muted") }, stateBadgeText));
       info.appendChild(trow);
@@ -3737,6 +3738,7 @@
         fEnv.value = formatPairs(srv.env, "=");
         fHeaders.value = formatPairs(srv.headers, ": ");
         fTimeout.value = srv.requestTimeoutMs ? String(srv.requestTimeoutMs) : "";
+        fKeep.checked = srv.keepRunning === true;
         cancelEditB.style.display = "";
         fName.focus();
         openedMcpFormState = mcpFormState();
@@ -3787,6 +3789,12 @@
       ? "MCP 서버는 이 PC 의 환경 변수를 물려받습니다. 여기에 적은 값이 우선합니다. 저장된 값은 ******** 로 보이며 그대로 두면 유지됩니다."
       : "MCP servers inherit this PC's environment variables; values written here take precedence. Saved values show as ******** and are kept if left as is."));
     form.appendChild(field("connectMcpTimeout", ko ? "요청 제한 시간 (ms, 비우면 기본값)" : "Request timeout (ms, empty = default)", fTimeout));
+    var keepLab = el("label", { class: "connect-desktop-check" });
+    keepLab.appendChild(fKeep);
+    keepLab.appendChild(el("span", {}, ko
+      ? "항상 켜 두기 (stdio) — 앱을 열 때 켜고, 쓰지 않아도 끄지 않습니다"
+      : "Always on (stdio) — starts with the app and is not stopped when idle"));
+    form.appendChild(keepLab);
     var acts = el("div", { class: "connect-desktop-actions" });
     var closeB = el("button", { type: "button" }, I.TEXT.close);
     closeB.addEventListener("click", I.requestCloseModal || I.closeModal);
@@ -3873,6 +3881,7 @@
       if (Object.keys(env).length || had.env) message.env = env;
       if (Object.keys(headers).length || had.headers) message.headers = headers;
       if (timeout || had.requestTimeoutMs) message.requestTimeoutMs = timeout ? Number(timeout) : null;
+      if (fKeep.checked || had.keepRunning) message.keepRunning = fKeep.checked;
       post(message);
     });
     wrap.appendChild(form);
@@ -3888,9 +3897,11 @@
     }
   }
 
-  // ── MCP 연결 상태 — 서버는 앱이 띄워 두며, 상태가 바뀔 때마다 호스트가 보낸다 ──
+  // ── MCP 연결 상태 — 서버는 앱이 켜고 끄며, 상태가 바뀔 때마다 호스트가 보낸다 ──
   var MCP_STATES = {
     ready: { ko: "연결됨", en: "Connected", color: "var(--success-fg,#64d27f)" },
+    standby: { ko: "대기 중", en: "On standby", color: "#8fb7e0" },
+    waking: { ko: "켜는 중…", en: "Starting…", color: "#d7c56f" },
     connecting: { ko: "연결 중…", en: "Connecting…", color: "#d7c56f" },
     failed: { ko: "연결 실패", en: "Failed", color: "#ff7b72" },
     approval: { ko: "승인 필요", en: "Needs approval", color: "#f2b84b" },
@@ -3909,7 +3920,7 @@
     if (!btn) return;
     var list = state.mcpLive || [];
     var used = list.filter(function (s) { return s.state !== "disabled"; });
-    var ready = used.filter(function (s) { return s.state === "ready"; }).length;
+    var ready = used.filter(function (s) { return s.state === "ready" || s.state === "standby" || s.state === "waking"; }).length;
     var trouble = used.some(function (s) { return s.state === "failed" || s.state === "approval"; });
     var badge = btn.querySelector(".connect-mcp-count");
     if (!badge) {
@@ -3919,7 +3930,7 @@
     badge.textContent = used.length ? ready + "/" + used.length : "";
     badge.style.color = trouble ? MCP_STATES.failed.color : (ready === used.length ? MCP_STATES.ready.color : MCP_STATES.connecting.color);
     btn.title = (ko ? "MCP 서버 상태 · 관리" : "MCP servers: status and settings") +
-      (used.length ? (ko ? " — 연결 " : " — connected ") + ready + " / " + used.length : "");
+      (used.length ? (ko ? " — 쓸 수 있음 " : " — available ") + ready + " / " + used.length : "");
   }
 
   function renderMcpStatus(box) {
@@ -3929,8 +3940,8 @@
     box.innerHTML = "";
     box.appendChild(el("div", { class: "connect-desktop-section-head" }, ko ? "연결 상태" : "Connection status"));
     box.appendChild(el("div", { class: "connect-desktop-hint" }, ko
-      ? "서버는 앱을 실행할 때 연결해 계속 유지합니다. 설정이나 작업 폴더가 바뀌면 달라진 서버만 다시 연결합니다."
-      : "Servers connect when the app starts and stay connected. Only changed servers reconnect after a settings or folder change."));
+      ? "'대기 중'인 서버는 메모리를 쓰지 않고 있다가, AI 가 그 도구를 부르면 켜집니다. 한동안 쓰지 않으면 다시 대기합니다. 늘 켜 두려면 그 서버를 '항상 켜 두기'로 저장하세요(읽기 전용 서버는 그 파일의 항목에 \"keepRunning\": true). '다시 연결'을 누르면 도구 목록을 새로 받습니다."
+      : "A server on standby uses no memory and starts when the AI calls one of its tools. After a while without use it goes back to standby. To keep one running, save it as 'Always on' (for a read-only server, add \"keepRunning\": true to its entry in the file). 'Reconnect' reads the tool list again."));
     if (!list.length) {
       box.appendChild(el("div", { class: "connect-desktop-hint" }, ko ? "연결할 서버가 없습니다(등록한 서버가 없거나 MCP 가 꺼져 있습니다)." : "No servers to connect (none registered, or MCP is off)."));
       return;
@@ -3947,6 +3958,8 @@
       if (s.state === "ready") {
         head.appendChild(el("span", { class: "connect-desktop-hint" },
           (ko ? "도구 " : "tools ") + s.toolCount + (ko ? "개 · 연결 " : " · up ") + mcpDuration(s.connectedSeconds)));
+      } else if (s.state === "standby" || s.state === "waking") {
+        head.appendChild(el("span", { class: "connect-desktop-hint" }, (ko ? "도구 " : "tools ") + s.toolCount + (ko ? "개 · 부르면 켜짐" : " · starts when called")));
       }
       info.appendChild(head);
       if (s.detail) info.appendChild(el("div", { class: "connect-desktop-hint connect-mcp-cmd", title: s.detail }, s.detail));
@@ -3969,7 +3982,7 @@
         var ok = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "승인하고 연결" : "Approve & connect");
         ok.addEventListener("click", function () { post({ type: "desktop:approveMcp", name: s.name }); });
         btns.appendChild(ok);
-      } else if (s.state === "ready" || s.state === "failed") {
+      } else if (s.state === "ready" || s.state === "standby" || s.state === "failed") {
         var again = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "↻ 다시 연결" : "↻ Reconnect");
         again.addEventListener("click", function () { again.disabled = true; post({ type: "desktop:reconnectMcp", name: s.name }); });
         btns.appendChild(again);

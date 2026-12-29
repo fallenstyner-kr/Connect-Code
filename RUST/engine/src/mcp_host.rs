@@ -1,13 +1,14 @@
 //! MCP 서버를 앱이 띄워 두고, 채팅 엔진은 도구 호출만 맡긴다.
 //!
-//! - 호스트(데스크톱): [`McpHost`] — 실행할 때와 설정이 바뀔 때만 연결하고, 상태를 알려 주며,
-//!   요청 폴더에 들어온 도구 호출을 대신 처리한다.
+//! - 호스트(데스크톱): [`McpHost`] — 설정에 맞춰 연결하고, 상태를 알려 주며, 요청 폴더에 들어온 도구 호출을
+//!   대신 처리한다. 도구 목록을 아는 서버는 켜지 않고 있다가 부를 때 켜고, 쓰지 않으면 끈다(메모리).
 //! - 엔진: [`use_host`] 뒤의 `McpManager::connect` 는 프로세스를 띄우지 않고 이 통로를 쓴다.
 //!
 //! 둘은 앱의 데이터 폴더 안 한 폴더로만 말한다: `catalog.json`(서버 상태 · 도구),
 //! `requests/<id>.json`(호출), `responses/<id>.json`(결과). 네트워크 포트를 열지 않는다.
 
 use crate::mcp::{McpClient, McpError, McpManager, Transport};
+use crate::mcp_tool_cache::ToolCache;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,25 @@ const RESPONSES: &str = "responses";
 const DEFAULT_CALL_MS: u64 = 30_000;
 /// 호스트가 응답 파일을 쓰는 데 주는 여유.
 const REPLY_MARGIN: Duration = Duration::from_secs(5);
+/// 쉬게 할 서버가 스스로 끝내기를 기다리는 시간.
+const GENTLE_STOP: Duration = Duration::from_secs(3);
+/// 껐다 켠 서버의 첫 결과에 붙이는 안내(모델이 읽는다).
+pub(crate) const RESTARTED_NOTE: &str = "[Connect Code] This MCP server was stopped while it was idle and has just been started again. Anything it kept in memory (open sessions, documents, pages) is gone; open it again if you need it.";
+
+/// 꺼져 있던 서버를 켜는 데 주는 시간. 켜기는 요청 두 번(`initialize` · `tools/list`)이고 차례를 기다릴 수 있다.
+fn start_allowance(call: Duration) -> Duration {
+    call.max(Duration::from_secs(5)) * 2 + Duration::from_secs(30)
+}
+
+/// 서버를 부를 때만 켜는가 — 설정 `integrations.mcp.startOnDemand`.
+pub fn start_on_demand(settings: &Value) -> bool {
+    settings["integrations"]["mcp"]["startOnDemand"].as_bool().unwrap_or(true)
+}
+
+/// 쓰던 서버를 몇 분 쉬면 끄는가 — 설정 `integrations.mcp.idleMinutes`. 0 이면 끄지 않는다.
+pub fn idle_minutes(settings: &Value) -> u64 {
+    settings["integrations"]["mcp"]["idleMinutes"].as_u64().unwrap_or(10)
+}
 
 // ---------------------------------------------------------------- 공통
 
@@ -175,7 +195,8 @@ impl Transport for HostTransport {
             return Err(McpError::Protocol("only tool calls go through the host".into()));
         }
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let wait = self.timeout.max(timeout);
+        // 호출 제한은 호스트가 지킨다. 여기서는 서버를 켜는 시간까지 넣어, 호스트가 답하지 못할 때만 포기한다.
+        let wait = self.timeout.max(timeout) + start_allowance(self.timeout);
         let req_payload = json!({
             "id": id,
             "server": self.server,
@@ -392,13 +413,33 @@ enum Status {
     Failed,
     Approval,
     Disabled,
+    /// 도구 목록만 알고 꺼져 있다 — 부르면 켠다.
+    Standby,
+    /// 부른 도구 때문에 켜는 중.
+    Waking,
 }
 
 impl Status {
+    /// 엔진이 이 서버의 도구를 부를 수 있는가. 셋을 오가도 엔진이 보는 목록은 그대로다.
+    fn callable(self) -> bool {
+        matches!(self, Status::Ready | Status::Standby | Status::Waking)
+    }
+
+    /// 엔진이 읽는 목록에 쓰는 이름.
+    fn link_state(self) -> &'static str {
+        if self.callable() {
+            Status::Ready.as_str()
+        } else {
+            self.as_str()
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Status::Connecting => "connecting",
             Status::Ready => "ready",
+            Status::Standby => "standby",
+            Status::Waking => "waking",
             Status::Failed => "failed",
             Status::Approval => "approval",
             Status::Disabled => "disabled",
@@ -422,6 +463,34 @@ struct Entry {
     detail: String,
     timeout_ms: u64,
     approval: Option<crate::exec_trust::ExecItem>,
+    /// 쓰지 않을 때 꺼도 되는 서버면 도구 목록을 기억하는 이름(`ToolCache::key`).
+    sleeps: Option<String>,
+    /// 지금 처리 중인 호출 수.
+    active: usize,
+    /// 켠 뒤로 부른 적이 있는가. 있으면 서버가 무언가 기억하고 있을 수 있다.
+    used: bool,
+    /// 마지막으로 쓴(또는 켠) 때.
+    last_used: Instant,
+    /// 켰을 때 서버가 이미 띄워 둔 프로세스 — 그 뒤에 늘었으면(브라우저 등) 끄지 않는다.
+    children: Option<HashSet<u32>>,
+    /// 쓰던 서버를 껐다 — 다시 켠 뒤 첫 결과에 알린다.
+    lost_memory: bool,
+}
+
+/// 호스트를 띄우는 쪽이 정하는 것.
+pub struct HostOptions {
+    /// 도구 목록을 기억할 폴더. 없으면 앱을 켤 때 모든 서버를 켠다.
+    pub tool_cache: Option<PathBuf>,
+    /// 실행이 도는 중인가 — 그동안에는 쓰던 서버를 끄지 않는다.
+    pub busy: Arc<AtomicBool>,
+    /// "1분" 의 길이 — 시험에서 줄인다.
+    pub minute: Duration,
+}
+
+impl Default for HostOptions {
+    fn default() -> Self {
+        HostOptions { tool_cache: None, busy: Arc::default(), minute: Duration::from_secs(60) }
+    }
 }
 
 #[derive(Default)]
@@ -522,6 +591,51 @@ pub struct McpHost {
     ipc_stop_tx: tokio::sync::watch::Sender<bool>,
     /// plan/16 SM-2: 연결에 실패했거나 도중에 죽은 서버의 (연속 실패 횟수, 다음 시도 시각).
     retry: Arc<Mutex<std::collections::HashMap<String, (u32, Instant)>>>,
+    options: Arc<HostOptions>,
+    /// 설정을 적용하는 일을 한 줄로 세운다 — 옛 설정을 복제해 둔 쪽이 새 설정을 되돌리지 않게.
+    applying: Arc<Mutex<()>>,
+    /// 끄는 중인 서버. 같은 서버를 다시 켜는 쪽은 끝나기를 기다린다(포트 · 잠긴 파일).
+    stopping: Arc<Mutex<HashSet<String>>>,
+    /// 화면에 알리는 차례와, 아직 시작하지 않은 알림이 있는가([`McpHost::tell`]).
+    telling: Arc<(Mutex<()>, AtomicBool)>,
+}
+
+/// 부르는 동안 서버를 끄지 못하게 잡는다.
+struct InUse {
+    host: McpHost,
+    name: String,
+    epoch: u64,
+    manager: Arc<Mutex<McpManager>>,
+    /// 쓰던 서버를 껐다 켰고, 그 사실을 아직 모델에 알리지 않았다.
+    untold: bool,
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        if let Some(entry) = lock(&self.host.state).servers.get_mut(&self.name).filter(|e| e.epoch == self.epoch) {
+            entry.active = entry.active.saturating_sub(1);
+            entry.last_used = Instant::now();
+            // 취소된 호출이면 다음 호출의 결과에 알린다.
+            entry.lost_memory |= self.untold;
+        }
+    }
+}
+
+fn not_connected(name: &str) -> String {
+    crate::i18n::tr(&format!("MCP 서버 '{name}' 가 연결되어 있지 않습니다."), &format!("MCP server '{name}' is not connected."))
+}
+
+/// 결과 글 끝에 서버를 다시 켰다는 안내를 붙인다.
+fn with_restart_note(outcome: Result<Value, String>) -> Result<Value, String> {
+    match outcome {
+        Ok(mut result) => {
+            if let Some(content) = result["content"].as_array_mut() {
+                content.push(json!({ "type": "text", "text": RESTARTED_NOTE }));
+            }
+            Ok(result)
+        }
+        Err(error) => Err(format!("{error}\n\n{RESTARTED_NOTE}")),
+    }
 }
 
 /// plan/16 SM-2: 실패한 서버를 다시 연결하기까지 기다리는 시간 — 5초, 30초, 60초, 2분, 4분, 이후 10분.
@@ -578,6 +692,10 @@ impl Drop for IpcListenerGuard {
 impl McpHost {
     /// `dir` 을 비우고 요청 처리 스레드(고정 워커 풀 + Named Pipe/UDS IPC)를 시작한다.
     pub fn start(dir: PathBuf, changed: impl Fn() + Send + Sync + 'static) -> std::io::Result<Self> {
+        Self::start_with(dir, HostOptions::default(), changed)
+    }
+
+    pub fn start_with(dir: PathBuf, options: HostOptions, changed: impl Fn() + Send + Sync + 'static) -> std::io::Result<Self> {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(REQUESTS))?;
         std::fs::create_dir_all(dir.join(RESPONSES))?;
@@ -605,6 +723,10 @@ impl McpHost {
             ipc_alive: Arc::new(AtomicBool::new(true)),
             ipc_stop_tx,
             retry: Arc::default(),
+            options: Arc::new(options),
+            applying: Arc::default(),
+            stopping: Arc::default(),
+            telling: Arc::default(),
         };
 
         // 고정 워커 풀(MCP_HOST_WORKERS 스레드) 기동 — 요청당 OS 스레드 스폰 제거.
@@ -622,42 +744,12 @@ impl McpHost {
                         guard.recv_timeout(Duration::from_millis(100))
                     };
                     match job {
-                        Ok(HostJob::FileRequest { taken, stem_id }) => {
-                            let mut parsed = read_json(&taken);
-                            for _ in 0..5 {
-                                if parsed.is_some() {
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(20));
-                                parsed = read_json(&taken);
-                            }
-                            if let Some(request) = parsed {
-                                h.answer(&request);
-                            } else if !stem_id.is_empty() && stem_id.chars().all(|c| c.is_ascii_alphanumeric()) {
-                                let reply = json!({
-                                    "ok": false,
-                                    "error": "invalid or unreadable MCP host request"
-                                });
-                                let _ = write_atomic(
-                                    &h.dir.join(RESPONSES).join(format!("{stem_id}.json")),
-                                    &reply,
-                                );
-                            }
-                            let _ = std::fs::remove_file(taken);
-                            h.calls().cancelled.remove(&stem_id);
+                        // 서버가 켜지기를 기다릴 호출이 워커를 붙잡으면 다른 서버의 호출까지 멈춘다.
+                        Ok(job) if h.must_wait(&job) => {
+                            let h = h.clone();
+                            std::thread::spawn(move || h.handle(job));
                         }
-                        Ok(HostJob::IpcRequest { request, reply_tx, done }) => {
-                            let id = request["id"].as_str().unwrap_or("").to_string();
-                            let reply = h.answer_value(&request);
-                            {
-                                let mut calls = h.calls();
-                                done.store(true, Ordering::SeqCst);
-                                if !id.is_empty() {
-                                    calls.cancelled.remove(&id);
-                                }
-                            }
-                            let _ = reply_tx.send(reply);
-                        }
+                        Ok(job) => h.handle(job),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
@@ -672,6 +764,56 @@ impl McpHost {
         let pump = host.clone();
         std::thread::spawn(move || pump.serve());
         Ok(host)
+    }
+
+    /// 부를 서버가 꺼져 있거나 켜지는 중인가.
+    fn must_wait(&self, job: &HostJob) -> bool {
+        let name = match job {
+            HostJob::FileRequest { taken, .. } => read_json(taken).and_then(|r| r["server"].as_str().map(str::to_string)),
+            HostJob::IpcRequest { request, .. } => request["server"].as_str().map(str::to_string),
+        };
+        name.is_some_and(|name| lock(&self.state).servers.get(&name).is_some_and(|e| matches!(e.status, Status::Standby | Status::Waking)))
+    }
+
+    fn handle(&self, job: HostJob) {
+        match job {
+            HostJob::FileRequest { taken, stem_id } => {
+                let mut parsed = read_json(&taken);
+                for _ in 0..5 {
+                    if parsed.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    parsed = read_json(&taken);
+                }
+                if let Some(request) = parsed {
+                    self.answer(&request);
+                } else if !stem_id.is_empty() && stem_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    let reply = json!({
+                        "ok": false,
+                        "error": "invalid or unreadable MCP host request"
+                    });
+                    let _ = write_atomic(
+                        &self.dir.join(RESPONSES).join(format!("{stem_id}.json")),
+                        &reply,
+                    );
+                }
+                let _ = std::fs::remove_file(taken);
+                self.calls().cancelled.remove(&stem_id);
+            }
+            HostJob::IpcRequest { request, reply_tx, done } => {
+                let id = request["id"].as_str().unwrap_or("").to_string();
+                let reply = self.answer_value(&request);
+                {
+                    let mut calls = self.calls();
+                    done.store(true, Ordering::SeqCst);
+                    if !id.is_empty() {
+                        calls.cancelled.remove(&id);
+                    }
+                }
+                let _ = reply_tx.send(reply);
+            }
+        }
     }
 
     pub fn ipc_endpoint(&self) -> Option<&str> {
@@ -862,20 +1004,38 @@ impl McpHost {
         &self.dir
     }
 
+    fn tool_cache(&self) -> Option<ToolCache> {
+        self.options.tool_cache.clone().map(ToolCache::new)
+    }
+
     /// 설정 · 작업 폴더에 맞춘다. 새로 생겼거나 정의가 바뀐 서버만 연결하고, 없어진 서버는 끊는다.
+    /// 도구 목록을 기억하는 서버는 연결하지 않고 `Standby` 로 둔다.
     pub fn sync(&self, settings: &Value, workspace: &Path) {
-        self.apply(settings, workspace, &HashSet::new());
+        let _turn = self.applying.lock().unwrap_or_else(|e| e.into_inner());
+        // 앱을 닫는 중이면 다시 켜지 않는다.
+        if !self.stop.load(Ordering::SeqCst) {
+            self.apply(settings, workspace, &HashSet::new());
+        }
+    }
+
+    /// 마지막에 받은 설정으로 다시 맞춘다. 차례가 온 뒤의 상태를 보고 `force` 가 다시 연결할 서버를 고른다.
+    fn reapply(&self, force: impl FnOnce(&State) -> HashSet<String>) {
+        let _turn = self.applying.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let (settings, workspace, force) = {
+            let state = lock(&self.state);
+            (state.settings.clone(), state.workspace.clone(), force(&state))
+        };
+        self.apply(&settings, &workspace, &force);
     }
 
     /// 마지막 설정 그대로 `name` 서버를 다시 연결한다.
     pub fn reconnect(&self, name: &str) {
-        let (settings, workspace) = {
-            let state = lock(&self.state);
-            (state.settings.clone(), state.workspace.clone())
-        };
         // 사용자가 직접 다시 연결하면 후퇴 단계를 처음부터 센다.
         self.retry.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
-        self.apply(&settings, &workspace, &HashSet::from([name.to_string()]));
+        self.reapply(|_| HashSet::from([name.to_string()]));
     }
 
     /// 승인을 기다리는 서버가 실행하려는 것.
@@ -885,16 +1045,13 @@ impl McpHost {
 
     /// 사용자가 확인한 `item` 을 승인 기록에 남기고 연결한다.
     pub fn approve(&self, item: &crate::exec_trust::ExecItem) -> std::io::Result<()> {
-        let (settings, workspace) = {
-            let state = lock(&self.state);
-            (state.settings.clone(), state.workspace.clone())
-        };
+        let workspace = lock(&self.state).workspace.clone();
         let mut trust = crate::exec_trust::ExecTrust::load();
         trust.trust(&workspace, item);
         trust.save()?;
         // 강제로 다시 연결하지 않는다 — 승인 파일의 변화를 본 감시 쪽과 겹치면 두 번 띄운다.
         // 승인 대기에서 벗어나는 서버는 먼저 도착한 쪽이 한 번만 연결한다.
-        self.apply(&settings, &workspace, &HashSet::new());
+        self.reapply(|_| HashSet::new());
         Ok(())
     }
 
@@ -904,6 +1061,14 @@ impl McpHost {
         let manager = McpManager::from_settings_and_workspace(settings, workspace);
         let approvals: BTreeMap<String, crate::exec_trust::ExecItem> = manager.workspace_items().into_iter().collect();
         let trust = crate::exec_trust::ExecTrust::load();
+        // 쓰지 않을 때 꺼도 되는 서버와 그 도구 목록의 이름 — 파일을 보므로 잠금 밖에서 만든다.
+        let may_sleep: BTreeMap<String, String> = manager
+            .configs()
+            .iter()
+            .filter(|c| start_on_demand(settings) && c.enabled && c.transport == "stdio" && c.keep_running != Some(true))
+            .map(|c| (c.name.clone(), ToolCache::key(c, workspace)))
+            .collect();
+        let cache = self.tool_cache();
         let mut dropped = Vec::new();
         let mut starting = Vec::new();
         let mut reset_retry = Vec::new();
@@ -924,15 +1089,29 @@ impl McpHost {
                 } else {
                     Status::Connecting
                 };
-                let fingerprint = format!("{}|{}", serde_json::to_string(config).unwrap_or_default(), workspace.display());
+                // `keepRunning` 만 바꿨다고 쓰던 서버를 다시 켜지 않는다.
+                let defined = crate::mcp::McpServerConfig { keep_running: None, ..config.clone() };
+                let fingerprint = format!("{}|{}", serde_json::to_string(&defined).unwrap_or_default(), workspace.display());
+                let sleeps = may_sleep.get(&name).cloned();
                 let prev_fp_diff = state.servers.get(&name).is_some_and(|e| e.fingerprint != fingerprint);
                 let same = state.servers.get(&name).is_some_and(|e| {
-                    let live = matches!(e.status, Status::Connecting | Status::Ready | Status::Failed);
-                    e.fingerprint == fingerprint && (e.status == wanted || (wanted == Status::Connecting && live))
+                    let live = e.status.callable() || matches!(e.status, Status::Connecting | Status::Failed);
+                    // 꺼 둔 서버를 항상 켜 두기로 바꿨으면 켠다.
+                    let must_start = e.status == Status::Standby && sleeps.is_none();
+                    e.fingerprint == fingerprint && !must_start && (e.status == wanted || (wanted == Status::Connecting && live))
                 });
                 if same && !force.contains(&name) {
+                    if let Some(entry) = state.servers.get_mut(&name) {
+                        entry.sleeps = sleeps;
+                    }
                     continue;
                 }
+                let known = sleeps
+                    .as_ref()
+                    .filter(|_| wanted == Status::Connecting && !force.contains(&name))
+                    .and_then(|key| cache.as_ref()?.load(key));
+                let status = if known.is_some() { Status::Standby } else { wanted };
+                let lost_memory = state.servers.get(&name).is_some_and(|e| e.fingerprint == fingerprint && e.lost_memory);
                 if prev_fp_diff {
                     reset_retry.push(name.clone());
                 }
@@ -946,9 +1125,9 @@ impl McpHost {
                 let entry = Entry {
                     fingerprint,
                     epoch,
-                    status: wanted,
+                    status,
                     error: None,
-                    tools: Vec::new(),
+                    tools: known.unwrap_or_default(),
                     manager: None,
                     since: None,
                     elapsed_ms: 0,
@@ -956,9 +1135,15 @@ impl McpHost {
                     detail,
                     timeout_ms: config.request_timeout_ms.unwrap_or(DEFAULT_CALL_MS),
                     approval,
+                    sleeps,
+                    active: 0,
+                    used: false,
+                    last_used: Instant::now(),
+                    children: None,
+                    lost_memory,
                 };
                 dropped.extend(state.servers.insert(name.clone(), entry));
-                if wanted == Status::Connecting {
+                if status == Status::Connecting {
                     starting.push((name, epoch));
                 }
                 changed = true;
@@ -1023,11 +1208,8 @@ impl McpHost {
         if due.is_empty() {
             return;
         }
-        let (settings, workspace) = {
-            let state = lock(&self.state);
-            (state.settings.clone(), state.workspace.clone())
-        };
-        self.apply(&settings, &workspace, &due);
+        // 차례를 기다리는 동안 사용자가 다시 연결했으면 그대로 둔다.
+        self.reapply(|state| due.into_iter().filter(|name| state.servers.get(name).is_some_and(|e| e.status == Status::Failed)).collect());
     }
 
     #[cfg(test)]
@@ -1035,20 +1217,56 @@ impl McpHost {
         self.retry.lock().unwrap_or_else(|e| e.into_inner()).get(name).map(|(n, _)| *n)
     }
 
+    /// 쉬던 서버를 켠다. 쉬는 동안 바뀐 정의나 거둔 승인이 있으면 먼저 그것을 따른다 — 승인하지 않은 명령을 켜지 않는다.
+    fn wake(&self, name: String, epoch: u64) {
+        let host = self.clone();
+        std::thread::spawn(move || {
+            host.reapply(|_| HashSet::new());
+            let (settings, workspace) = {
+                let state = lock(&host.state);
+                // 정의가 바뀌었으면 `apply` 가 새 번호로 켰거나 승인을 기다린다.
+                if state.servers.get(&name).is_none_or(|e| e.epoch != epoch) {
+                    return;
+                }
+                (state.settings.clone(), state.workspace.clone())
+            };
+            host.connect(name, epoch, settings, workspace);
+        });
+    }
+
     fn connect(&self, name: String, epoch: u64, settings: Value, workspace: PathBuf) {
         let host = self.clone();
         std::thread::spawn(move || {
+            // 끄는 중인 앞의 프로세스가 끝나기를 기다린다. 끝내지 못해도 영원히 기다리지는 않는다.
+            let since = Instant::now();
+            while host.stopping.lock().unwrap_or_else(|e| e.into_inner()).contains(&name)
+                && since.elapsed() < GENTLE_STOP * 4
+                && !host.stop.load(Ordering::SeqCst)
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
             let mut succeeded = false;
             let mut manager = McpManager::from_settings_and_workspace(&settings, &workspace);
+            // `apply` 가 승인을 확인한 뒤에 작업 폴더의 정의가 바뀌었을 수 있다.
+            crate::exec_trust::sync_require_exec_approval(&settings);
+            manager.block_unapproved(&workspace, &crate::exec_trust::ExecTrust::load());
             // plan2 P2-32: 프로세스를 띄우는 서버는 동시에 3개까지만 — `npx`·`uvx` 가 한꺼번에 몰리지 않게.
             let _slot = manager
                 .configs()
                 .iter()
                 .any(|c| c.name == name && c.url.trim().is_empty())
                 .then(|| StartSlot::acquire(&host.stop));
+            // 기다리는 동안 설정이 바뀌었으면(끔 · 승인 필요 · 다시 연결) 옛 설정으로 켜지 않는다.
+            if lock(&host.state).servers.get(&name).is_none_or(|e| e.epoch != epoch) {
+                return;
+            }
             let started = Instant::now();
             // 앱이 끝나면 응답 없는 서버의 접속을 붙들지 않는다.
             let result = manager.connect_abortable(&name, &workspace, &host.stop);
+            let children = manager.lifecycles.get(&name).and_then(|l| l.process_id()).and_then(crate::tools::child_processes);
+            // 쉬던 서버가 같은 도구로 켜졌으면 엔진에 알릴 것이 없다.
+            let mut same_link = false;
+            let learned: Option<(String, Vec<Value>)>;
             {
                 let mut state = lock(&host.state);
                 let current = state.servers.get_mut(&name).filter(|e| e.epoch == epoch);
@@ -1060,27 +1278,190 @@ impl McpHost {
                 entry.elapsed_ms = started.elapsed().as_millis() as u64;
                 match result {
                     Ok(()) => {
-                        entry.tools = manager.lifecycles.get(&name).map(|l| l.tools.clone()).unwrap_or_default();
+                        let tools = manager.lifecycles.get(&name).map(|l| l.tools.clone()).unwrap_or_default();
+                        same_link = entry.status == Status::Waking && entry.tools == tools;
+                        learned = entry.sleeps.clone().map(|key| (key, tools.clone()));
+                        entry.tools = tools;
+                        entry.children = children;
+                        entry.used = false;
+                        entry.last_used = Instant::now();
                         entry.manager = Some(Arc::new(Mutex::new(manager)));
                         entry.status = Status::Ready;
                         entry.since = Some(Instant::now());
                         succeeded = true;
                     }
                     Err(e) => {
+                        // 다음에 앱을 켤 때는 기억한 목록을 믿지 않고 연결해 본다.
+                        learned = entry.sleeps.clone().map(|key| (key, Vec::new()));
+                        entry.tools.clear();
                         entry.status = Status::Failed;
                         entry.error = Some(e.msg());
                     }
                 }
+            }
+            // 앱을 닫느라 끊긴 연결은 실패가 아니다 — 기억한 목록을 지우지 않는다.
+            let learned = learned.filter(|_| !host.stop.load(Ordering::SeqCst));
+            if let (Some(cache), Some((key, tools))) = (host.tool_cache(), learned) {
+                cache.store(&key, &tools);
             }
             if succeeded {
                 host.retry.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
             } else if host.is_current_failure(&name, epoch) {
                 host.note_failure(&name);
             }
-            if !host.stop.load(Ordering::SeqCst) {
+            if host.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            if same_link {
+                host.tell();
+            } else {
                 host.publish();
             }
         });
+    }
+
+    /// 화면에 알린다. 화면이 바쁘면 몇 초 걸리므로 부른 쪽을 붙잡지 않게 따로 띄운다. 알림은 하나씩 나가고,
+    /// 아직 시작하지 않은 알림이 있으면 그것이 지금 상태까지 싣는다.
+    fn tell(&self) {
+        if self.telling.1.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let host = self.clone();
+        std::thread::spawn(move || {
+            let _turn = host.telling.0.lock().unwrap_or_else(|e| e.into_inner());
+            host.telling.1.store(false, Ordering::SeqCst);
+            if !host.stop.load(Ordering::SeqCst) {
+                (host.changed)();
+            }
+        });
+    }
+
+    /// 호출에 쓸 서버. 꺼져 있으면 켜고 기다린다. `None` 은 기다리는 동안 취소됐다는 뜻이다.
+    fn checkout(&self, name: &str, id: &str) -> Option<Result<InUse, String>> {
+        let started = Instant::now();
+        let mut waited = false;
+        loop {
+            if self.calls().cancelled.remove(id) {
+                return None;
+            }
+            let mut wake = None;
+            let limit;
+            {
+                let mut state = lock(&self.state);
+                let State { servers, next_epoch, .. } = &mut *state;
+                let Some(entry) = servers.get_mut(name) else { return Some(Err(not_connected(name))) };
+                limit = start_allowance(Duration::from_millis(entry.timeout_ms));
+                match (entry.status, &entry.manager) {
+                    (Status::Ready, Some(manager)) => {
+                        let manager = manager.clone();
+                        entry.active += 1;
+                        entry.used = true;
+                        let untold = std::mem::take(&mut entry.lost_memory);
+                        return Some(Ok(InUse { host: self.clone(), name: name.to_string(), epoch: entry.epoch, manager, untold }));
+                    }
+                    (Status::Standby, _) => {
+                        *next_epoch += 1;
+                        entry.epoch = *next_epoch;
+                        entry.status = Status::Waking;
+                        wake = Some(entry.epoch);
+                    }
+                    (Status::Waking, _) => {}
+                    // 기다리는 동안 사용자가 다시 연결했다.
+                    (Status::Connecting, _) if waited => {}
+                    (Status::Failed, _) if waited => {
+                        let why = entry.error.clone().unwrap_or_default();
+                        return Some(Err(crate::i18n::tr(
+                            &format!("MCP 서버 '{name}' 를 켜지 못했습니다: {why}"),
+                            &format!("MCP server '{name}' could not be started: {why}"),
+                        )));
+                    }
+                    (Status::Approval, _) => {
+                        return Some(Err(crate::i18n::tr(
+                            &format!("MCP 서버 '{name}' 는 작업 폴더가 정의한 서버라 승인이 필요합니다(🔗 MCP 창)."),
+                            &format!("MCP server '{name}' is defined by this folder and needs approval in the 🔗 MCP window."),
+                        )))
+                    }
+                    _ => return Some(Err(not_connected(name))),
+                }
+            }
+            if let Some(epoch) = wake {
+                self.wake(name.to_string(), epoch);
+                self.tell();
+            }
+            waited = true;
+            if self.stop.load(Ordering::SeqCst) || started.elapsed() > limit {
+                return Some(Err(not_connected(name)));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// 쓰지 않는 서버를 끈다 — 켠 뒤 부른 적이 없으면 1분, 쓰던 서버는 `idleMinutes` 뒤에.
+    /// 실행이 도는 동안의 쓰던 서버와, 켠 뒤에 다른 프로그램(브라우저 등)을 띄운 서버는 끄지 않는다.
+    fn rest_idle(&self) {
+        // 다시 켤 때 보여 줄 목록을 기억하지 못하면 끄지 않는다.
+        if self.options.tool_cache.is_none() {
+            return;
+        }
+        let rested = |entry: &mut Entry, settings: &Value| {
+            if entry.status != Status::Ready || entry.sleeps.is_none() || entry.active > 0 || entry.tools.is_empty() {
+                return false;
+            }
+            if entry.used && self.options.busy.load(Ordering::SeqCst) {
+                entry.last_used = Instant::now();
+            }
+            let minutes = if entry.used { u32::try_from(idle_minutes(settings)).unwrap_or(u32::MAX) } else { 1 };
+            minutes > 0 && entry.last_used.elapsed() >= self.options.minute * minutes
+        };
+        let mut due = Vec::new();
+        {
+            let mut state = lock(&self.state);
+            let State { servers, settings, .. } = &mut *state;
+            for (name, entry) in servers.iter_mut() {
+                if !rested(entry, settings) {
+                    continue;
+                }
+                if let Some(manager) = &entry.manager {
+                    due.push((name.clone(), entry.epoch, manager.clone(), entry.used, entry.children.clone()));
+                }
+            }
+        }
+        for (name, epoch, manager, used, before) in due {
+            let now = {
+                let Ok(guard) = manager.try_lock() else { continue };
+                guard.lifecycles.get(&name).and_then(|l| l.process_id()).and_then(crate::tools::child_processes)
+            };
+            let holding = match (&before, &now) {
+                (Some(before), Some(now)) => !now.is_subset(before),
+                // 알 수 없으면 쓰던 서버는 그대로 둔다.
+                _ => used,
+            };
+            {
+                let mut state = lock(&self.state);
+                let State { servers, settings, .. } = &mut *state;
+                // 살펴보는 동안 불렸거나 설정이 바뀌었을 수 있다.
+                let Some(entry) = servers.get_mut(&name).filter(|e| e.epoch == epoch && e.used == used) else { continue };
+                if !rested(entry, settings) {
+                    continue;
+                }
+                if holding {
+                    entry.last_used = Instant::now();
+                    continue;
+                }
+                entry.status = Status::Standby;
+                entry.manager = None;
+                entry.since = None;
+                entry.lost_memory |= used;
+                self.stopping.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone());
+            }
+            // 스스로 끝내기를 기다리는 동안 요청을 받는 스레드를 붙잡지 않는다.
+            let stopping = self.stopping.clone();
+            std::thread::spawn(move || {
+                manager.lock().unwrap_or_else(|e| e.into_inner()).close_all_gently(GENTLE_STOP);
+                stopping.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+            });
+            self.tell();
+        }
     }
 
     /// 엔진이 읽는 목록을 쓰고 화면에 알린다.
@@ -1095,7 +1476,7 @@ impl McpHost {
                 .servers
                 .iter()
                 .map(|(name, e)| {
-                    let body = json!({ "state": e.status.as_str(), "error": e.error, "tools": e.tools, "timeoutMs": e.timeout_ms });
+                    let body = json!({ "state": e.status.link_state(), "error": e.error, "tools": e.tools, "timeoutMs": e.timeout_ms });
                     (name.clone(), body)
                 })
                 .collect();
@@ -1115,7 +1496,7 @@ impl McpHost {
                 }
             }
         }
-        (self.changed)();
+        self.tell();
     }
 
     /// 상태 창에 보일 서버 목록.
@@ -1193,6 +1574,7 @@ impl McpHost {
                 checked = Instant::now();
                 self.check_alive();
                 self.retry_failed();
+                self.rest_idle();
             }
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -1214,11 +1596,10 @@ impl McpHost {
             return None;
         }
         let name = request["server"].as_str().unwrap_or("");
-        let manager = lock(&self.state).servers.get(name).and_then(|e| e.manager.clone());
-        let outcome = match &manager {
-            Some(manager) => {
+        let outcome = match self.checkout(name, id)? {
+            Ok(mut server) => {
                 let client_res = {
-                    let guard = manager.lock().unwrap_or_else(|e| e.into_inner());
+                    let guard = server.manager.lock().unwrap_or_else(|e| e.into_inner());
                     match guard.lifecycles.get(name) {
                         Some(server) => server
                             .client_handle()
@@ -1246,12 +1627,16 @@ impl McpHost {
                         if cancelled {
                             return None;
                         }
-                        result
+                        if std::mem::take(&mut server.untold) {
+                            with_restart_note(result)
+                        } else {
+                            result
+                        }
                     }
                     Err(e) => Err(e),
                 }
             }
-            None => Err(crate::i18n::tr(&format!("MCP 서버 '{name}' 가 연결되어 있지 않습니다."), &format!("MCP server '{name}' is not connected."))),
+            Err(e) => Err(e),
         };
         let reply = match outcome {
             Ok(result) => json!({ "ok": true, "result": result }),
@@ -1336,7 +1721,7 @@ impl McpHost {
             host.calls().in_flight.insert(key.clone(), client.clone());
             let _guard = InFlightRelist { host: &host, key };
             let Ok(tools) = client.list_changed_tools() else { return };
-            {
+            let key = {
                 let mut state = lock(&host.state);
                 let Some(entry) = state.servers.get_mut(&name).filter(|e| {
                     e.tools != tools && e.manager.as_ref().is_some_and(|m| Arc::ptr_eq(m, &manager))
@@ -1344,6 +1729,10 @@ impl McpHost {
                     return;
                 };
                 entry.tools = tools.clone();
+                entry.sleeps.clone()
+            };
+            if let (Some(cache), Some(key)) = (host.tool_cache(), key) {
+                cache.store(&key, &tools);
             }
             if let Some(server) = manager.lock().unwrap_or_else(|e| e.into_inner()).lifecycles.get_mut(&name) {
                 server.tools = tools;
@@ -1629,7 +2018,15 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         let host = McpHost::start(dir.join("host"), || {}).unwrap();
         host.publish();
         let ep = host.ipc_endpoint().unwrap().to_string();
-        let silent = std::fs::OpenOptions::new().read(true).write(true).open(&ep).unwrap();
+        // 파이프는 뒤에서 만들어진다 — 생길 때까지 기다린다.
+        let opening = Instant::now();
+        let silent = loop {
+            match std::fs::OpenOptions::new().read(true).write(true).open(&ep) {
+                Ok(pipe) => break pipe,
+                Err(e) => assert!(opening.elapsed() < Duration::from_secs(10), "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let started = Instant::now();
         let mut line = String::new();
         std::io::BufReader::new(&silent).read_line(&mut line).unwrap();
@@ -1786,6 +2183,458 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // ---- 부를 때 켜고 쉬면 끄기
+
+    /// 켜고 끌 때마다 `log` 에 한 줄 남기는 서버. `spawn` 도구는 다른 프로그램을 띄워 둔다.
+    fn logged_server(log: &Path) -> String {
+        r#"
+# Add-Content 는 시험이 기록을 읽는 순간과 겹치면 쓰지 못한다.
+function Note($text) {
+  $file = [IO.File]::Open('@LOG@', 'Append', 'Write', 'ReadWrite,Delete')
+  $bytes = [Text.Encoding]::ASCII.GetBytes($text + "`n")
+  $file.Write($bytes, 0, $bytes.Length)
+  $file.Dispose()
+}
+Note "start $PID"
+$stdin = [System.Console]::OpenStandardInput()
+$stdout = [System.Console]::OpenStandardOutput()
+$reader = New-Object System.IO.StreamReader($stdin, [System.Text.Encoding]::UTF8)
+while ($null -ne ($line = $reader.ReadLine())) {
+  if ([string]::IsNullOrEmpty($line)) { continue }
+  try { $req = $line | ConvertFrom-Json } catch { continue }
+  $id = $req.id
+  switch ($req.method) {
+    'initialize' { $result = @{ protocolVersion = '2025-03-26'; capabilities = @{}; serverInfo = @{ name = 'l'; version = '1' } } }
+    'tools/list' { $result = @{ tools = @(@{ name = 'echo'; description = 'e'; inputSchema = @{ type = 'object' } }) } }
+    'tools/call' {
+      if ($req.params.name -eq 'spawn') { Start-Process ping -ArgumentList '-n','60','127.0.0.1' -WindowStyle Hidden }
+      $result = @{ content = @(@{ type = 'text'; text = 'done' }) }
+    }
+    default { $result = @{} }
+  }
+  if ($null -eq $id) { continue }
+  $out = @{ jsonrpc = '2.0'; id = $id; result = $result } | ConvertTo-Json -Compress -Depth 8
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($out + "`n")
+  $stdout.Write($bytes, 0, $bytes.Length)
+  $stdout.Flush()
+}
+Note "end"
+"#
+        .replace("@LOG@", &log.to_string_lossy())
+    }
+
+    /// 로그를 남기는 서버 하나와, 도구 목록을 기억하는 호스트.
+    struct Bench {
+        dir: PathBuf,
+        busy: Arc<AtomicBool>,
+        settings: Value,
+        minute: Duration,
+    }
+
+    impl Bench {
+        fn new(tag: &str, minute: Duration) -> Bench {
+            let dir = tmp(tag);
+            let script = dir.join("s.ps1");
+            std::fs::write(&script, logged_server(&dir.join("log.txt"))).unwrap();
+            Bench { busy: Arc::default(), settings: server_settings_for("s", &script, true), minute, dir }
+        }
+
+        fn host(&self) -> McpHost {
+            self.host_with(&self.settings)
+        }
+
+        fn host_with(&self, settings: &Value) -> McpHost {
+            let options = HostOptions { tool_cache: Some(self.dir.join("tools")), busy: self.busy.clone(), minute: self.minute };
+            let host = McpHost::start_with(self.dir.join("host"), options, || {}).unwrap();
+            host.sync(settings, &self.dir);
+            host
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.dir.join("log.txt")).unwrap_or_default()
+        }
+
+        fn starts(&self) -> usize {
+            self.log().matches("start").count()
+        }
+
+        /// 서버가 `count` 번 스스로 끝낼 때까지 기다린다.
+        fn wait_ends(&self, count: usize) {
+            let started = Instant::now();
+            while self.log().matches("end").count() < count {
+                assert!(started.elapsed() < Duration::from_secs(20), "the server was not asked to end: {}", self.log());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// 엔진이 부르는 길 그대로 부르고 결과의 글들을 돌려준다.
+    fn call(host: &McpHost, tool: &str) -> Result<Vec<String>, String> {
+        call_server(host, "s", tool)
+    }
+
+    fn call_server(host: &McpHost, server: &str, tool: &str) -> Result<Vec<String>, String> {
+        let request = json!({ "method": "tools/call", "params": { "name": tool, "arguments": {} } });
+        let result = HostTransport::new(host.dir(), server, Duration::from_secs(20)).send(&request, Duration::from_secs(20)).map_err(|e| e.msg())?;
+        Ok(result["content"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_string()).collect())
+    }
+
+    #[test]
+    fn a_server_whose_tools_are_known_starts_only_when_called_and_rests_again() {
+        let bench = Bench::new("ondemand", Duration::from_millis(1500));
+        // 처음에는 목록을 모르므로 켠다. 부르지 않으면 곧 스스로 끝내게 한다.
+        let host = bench.host();
+        wait_for(&host, "s", "ready");
+        let revision = catalog_revision(host.dir());
+        let resting = wait_for(&host, "s", "standby");
+        assert_eq!(resting["toolCount"], 1, "{resting}");
+        bench.wait_ends(1);
+        host.shutdown();
+        assert_eq!(bench.starts(), 1);
+
+        // 다음 실행에서는 켜지 않고도 도구가 보인다.
+        let host = bench.host();
+        wait_for(&host, "s", "standby");
+        assert!(matches!(link_in(host.dir(), "s"), Link::Ready { ref tools, .. } if tools.len() == 1));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(bench.starts(), 1, "{}", bench.log());
+
+        // 부르면 켜서 답한다. 엔진이 보는 목록은 바뀌지 않는다.
+        let before = catalog_revision(host.dir());
+        assert_eq!(call(&host, "echo").unwrap(), ["done"]);
+        assert_eq!(bench.starts(), 2);
+        wait_for(&host, "s", "ready");
+
+        // 쓰던 서버는 오래 쉰 뒤에 끄고, 다시 켰을 때 첫 결과에만 알린다.
+        let mut settings = bench.settings.clone();
+        settings["integrations"]["mcp"]["idleMinutes"] = json!(1);
+        host.sync(&settings, &bench.dir);
+        wait_for(&host, "s", "standby");
+        bench.wait_ends(2);
+        assert_eq!(call(&host, "echo").unwrap(), ["done", RESTARTED_NOTE]);
+        assert_eq!(call(&host, "echo").unwrap(), ["done"]);
+        assert_eq!(bench.starts(), 3);
+        assert_eq!(catalog_revision(host.dir()), before, "sleeping and waking must not look like a change to the engine");
+        assert!(revision > 0);
+        host.shutdown();
+    }
+
+    #[test]
+    fn a_used_server_is_kept_while_a_run_is_going_or_while_it_holds_another_program() {
+        let bench = Bench::new("keep", Duration::from_millis(1200));
+        let mut settings = bench.settings.clone();
+        settings["integrations"]["mcp"]["idleMinutes"] = json!(1);
+        let host = bench.host();
+        host.sync(&settings, &bench.dir);
+        wait_for(&host, "s", "ready");
+        bench.busy.store(true, Ordering::SeqCst);
+        call(&host, "echo").unwrap();
+        std::thread::sleep(Duration::from_millis(3500));
+        wait_for(&host, "s", "ready");
+        assert_eq!(bench.log().matches("end").count(), 0, "a run is going");
+
+        // 서버가 띄운 프로그램(브라우저 등)이 있으면 실행이 끝나도 끄지 않는다.
+        call(&host, "spawn").unwrap();
+        bench.busy.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(4000));
+        #[cfg(windows)]
+        {
+            assert_eq!(host.snapshot()[0]["state"], "ready");
+            assert_eq!(bench.log().matches("end").count(), 0, "it holds another program");
+        }
+        host.shutdown();
+        assert_eq!(bench.starts(), 1);
+    }
+
+    #[test]
+    fn a_server_marked_keep_running_or_with_the_setting_off_is_started_with_the_app() {
+        let bench = Bench::new("always", Duration::from_millis(1200));
+        let host = bench.host();
+        wait_for(&host, "s", "standby");
+        // 꺼 둔 서버에 표시하면 바로 켜고, 쉬어도 끄지 않는다.
+        let mut always = bench.settings.clone();
+        always["integrations"]["mcp"]["servers"][0]["keepRunning"] = json!(true);
+        host.sync(&always, &bench.dir);
+        wait_for(&host, "s", "ready");
+        std::thread::sleep(Duration::from_millis(3000));
+        assert_eq!(host.snapshot()[0]["state"], "ready");
+        // 표시를 지워도 쓰던 서버를 다시 켜지 않는다 — 쉴 때 끌 뿐이다.
+        host.sync(&bench.settings, &bench.dir);
+        wait_for(&host, "s", "standby");
+        assert_eq!(bench.starts(), 2, "{}", bench.log());
+        host.shutdown();
+
+        let mut off = bench.settings.clone();
+        off["integrations"]["mcp"]["startOnDemand"] = json!(false);
+        let host = bench.host_with(&off);
+        wait_for(&host, "s", "ready");
+        std::thread::sleep(Duration::from_millis(3000));
+        assert_eq!(host.snapshot()[0]["state"], "ready");
+        host.shutdown();
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_started_when_called_says_why_and_is_not_trusted_again() {
+        let bench = Bench::new("wakefail", Duration::from_millis(1200));
+        let host = bench.host();
+        wait_for(&host, "s", "standby");
+        // 정의는 그대로인데 스크립트가 켜지자마자 끝난다.
+        std::fs::write(bench.dir.join("s.ps1"), "[Console]::Error.WriteLine('no license'); exit 3").unwrap();
+        let error = call(&host, "echo").unwrap_err();
+        assert!(error.contains("'s'") && error.contains("no license"), "{error}");
+        // 목록 파일은 답을 돌려준 바로 뒤에 써진다.
+        let answered = Instant::now();
+        while matches!(link_in(host.dir(), "s"), Link::Ready { .. }) {
+            assert!(answered.elapsed() < Duration::from_secs(10), "a failed server must not look ready");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // 실패한 서버는 스스로 다시 켜 보고, 되살아나면 다시 부를 수 있다.
+        std::fs::write(bench.dir.join("s.ps1"), logged_server(&bench.dir.join("log.txt"))).unwrap();
+        wait_for(&host, "s", "ready");
+        assert_eq!(call(&host, "echo").unwrap(), ["done"]);
+        host.shutdown();
+    }
+
+    #[test]
+    fn giving_up_a_call_that_is_waiting_for_the_server_to_start_returns_at_once() {
+        let bench = Bench::new("wakecancel", Duration::from_secs(60));
+        let host = bench.host();
+        wait_for(&host, "s", "ready");
+        host.shutdown();
+        // 켜지는 데 오래 걸리는 서버로 바꾸고, 그 정의의 목록을 기억한 것으로 한다.
+        let script = bench.dir.join("s.ps1");
+        std::fs::write(&script, format!("Start-Sleep -Seconds 15\n{}", logged_server(&bench.dir.join("log.txt")))).unwrap();
+        let manager = McpManager::from_settings_and_workspace(&bench.settings, &bench.dir);
+        let key = ToolCache::key(&manager.configs()[0], &bench.dir);
+        ToolCache::new(bench.dir.join("tools")).store(&key, &[json!({ "name": "echo" })]);
+        let host = bench.host();
+        wait_for(&host, "s", "standby");
+        let transport = Arc::new(HostTransport::new(host.dir(), "s", Duration::from_secs(20)));
+        let t = transport.clone();
+        let request = json!({ "method": "tools/call", "params": { "name": "echo", "arguments": {} } });
+        let worker = std::thread::spawn(move || t.send(&request, Duration::from_secs(20)));
+        wait_for(&host, "s", "waking");
+        let started = Instant::now();
+        transport.abort();
+        assert!(matches!(worker.join().unwrap(), Err(McpError::Aborted)));
+        let freed = Instant::now();
+        while !host.calls().cancelled.is_empty() && freed.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(host.calls().cancelled.is_empty(), "the host must stop waiting too");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        host.shutdown();
+    }
+
+    /// 쉬는 동안 작업 폴더의 정의가 바뀌면, 불러도 승인 없이 켜지 않는다.
+    #[test]
+    fn a_resting_folder_server_whose_definition_changed_is_not_started_without_approval() {
+        let bench = Bench::new("wakeapproval", Duration::from_millis(1200));
+        let define = |extra: &str| {
+            let script = bench.dir.join("s.ps1");
+            let args = json!(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.to_string_lossy(), extra]);
+            std::fs::write(bench.dir.join(".mcp.json"), json!({ "mcpServers": { "s": { "command": "powershell", "args": args } } }).to_string()).unwrap();
+        };
+        define("one");
+        let settings = json!({ "tools": { "requireExecApproval": true }, "integrations": { "mcp": { "enabled": true } } });
+        let host = bench.host_with(&settings);
+        wait_for(&host, "s", "approval");
+        assert_eq!(bench.starts(), 0);
+        host.approve(&host.approval_item("s").unwrap()).unwrap();
+        wait_for(&host, "s", "ready");
+        wait_for(&host, "s", "standby");
+        bench.wait_ends(1);
+
+        define("two");
+        let error = call(&host, "echo").unwrap_err();
+        assert!(error.contains("'s'"), "{error}");
+        wait_for(&host, "s", "approval");
+        assert_eq!(bench.starts(), 1, "{}", bench.log());
+
+        // 승인하면 새 정의로 켜고 답한다.
+        host.approve(&host.approval_item("s").unwrap()).unwrap();
+        wait_for(&host, "s", "ready");
+        assert_eq!(call(&host, "echo").unwrap(), ["done"]);
+        host.shutdown();
+    }
+
+    /// 앞의 프로세스가 아직 끝나는 중이면 기다렸다가 켠다 — 같은 포트 · 파일을 두 프로세스가 잡지 않는다.
+    #[test]
+    fn a_server_called_while_it_is_still_stopping_starts_after_the_old_one_has_ended() {
+        let bench = Bench::new("stopping", Duration::from_millis(1200));
+        let slow_end = logged_server(&bench.dir.join("log.txt")).replace("Note \"end\"", "Start-Sleep -Milliseconds 1500\nNote \"end\"");
+        std::fs::write(bench.dir.join("s.ps1"), slow_end).unwrap();
+        let host = bench.host();
+        wait_for(&host, "s", "ready");
+        wait_for(&host, "s", "standby");
+        assert_eq!(call(&host, "echo").unwrap(), ["done"]);
+        let order: Vec<String> = bench.log().lines().map(|l| l.split(' ').next().unwrap().to_string()).collect();
+        assert_eq!(order, ["start", "end", "start"]);
+        host.shutdown();
+    }
+
+    /// 켜질 차례를 기다리는 동안 끈 서버는 켜지 않는다. 앱을 닫은 뒤에 온 설정도 아무것도 켜지 않는다.
+    #[test]
+    fn a_server_disabled_while_it_waits_to_start_is_not_started() {
+        let bench = Bench::new("waitoff", Duration::from_millis(1200));
+        let slow_end = logged_server(&bench.dir.join("log.txt")).replace("Note \"end\"", "Start-Sleep -Milliseconds 1500\nNote \"end\"");
+        std::fs::write(bench.dir.join("s.ps1"), slow_end).unwrap();
+        let host = bench.host();
+        wait_for(&host, "s", "ready");
+        wait_for(&host, "s", "standby");
+        let caller = { let host = host.clone(); std::thread::spawn(move || call(&host, "echo")) };
+        wait_for(&host, "s", "waking");
+        let mut off = bench.settings.clone();
+        off["integrations"]["mcp"]["servers"][0]["enabled"] = json!(false);
+        host.sync(&off, &bench.dir);
+        assert!(caller.join().unwrap().is_err());
+        bench.wait_ends(1);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(bench.starts(), 1, "{}", bench.log());
+
+        host.shutdown();
+        host.sync(&bench.settings, &bench.dir);
+        host.reconnect("s");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(host.snapshot().is_empty());
+        assert_eq!(bench.starts(), 1, "{}", bench.log());
+    }
+
+    /// 다시 시도할 차례를 기다리는 동안 되살아난 서버를 또 켜지 않는다.
+    #[test]
+    fn a_retry_leaves_a_server_alone_that_was_reconnected_in_the_meantime() {
+        let bench = Bench::new("retryrace", Duration::from_secs(60));
+        let host = bench.host();
+        wait_for(&host, "s", "ready");
+        let turn = host.applying.lock().unwrap();
+        lock(&host.state).servers.get_mut("s").unwrap().status = Status::Failed;
+        host.retry.lock().unwrap().insert("s".into(), (1, Instant::now()));
+        let retrying = { let host = host.clone(); std::thread::spawn(move || host.retry_failed()) };
+        std::thread::sleep(Duration::from_millis(500));
+        lock(&host.state).servers.get_mut("s").unwrap().status = Status::Ready;
+        drop(turn);
+        retrying.join().unwrap();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(host.snapshot()[0]["state"], "ready");
+        assert_eq!(bench.starts(), 1, "{}", bench.log());
+        host.shutdown();
+    }
+
+    /// 화면이 바빠도 설정 적용이 기다리지 않고, 밀린 알림은 마지막 상태를 한 번만 싣는다.
+    #[test]
+    fn a_busy_window_does_not_hold_up_the_host_and_hears_the_last_state() {
+        let dir = tmp("busywindow");
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let cell: Arc<std::sync::OnceLock<McpHost>> = Arc::default();
+        let (sink, host_cell) = (heard.clone(), cell.clone());
+        let host = McpHost::start(dir.join("host"), move || {
+            let Some(host) = host_cell.get() else { return };
+            let count = host.snapshot().len();
+            std::thread::sleep(Duration::from_millis(1000));
+            sink.lock().unwrap().push(count);
+        })
+        .unwrap();
+        let _ = cell.set(host.clone());
+        let servers = |count: usize| {
+            let list: Vec<Value> = (0..count).map(|i| json!({ "name": format!("off{i}"), "transport": "stdio", "command": "x", "enabled": false })).collect();
+            json!({ "integrations": { "mcp": { "enabled": true, "servers": list } } })
+        };
+        let started = Instant::now();
+        for count in 1..=5 {
+            host.sync(&servers(count), &dir);
+        }
+        assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+        std::thread::sleep(Duration::from_millis(3500));
+        let heard = heard.lock().unwrap().clone();
+        assert_eq!(heard.last(), Some(&5), "{heard:?}");
+        assert!(heard.len() <= 3, "{heard:?}");
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 쉬라는 신호를 무시하는 서버는 기다린 뒤 끝낸다.
+    #[cfg(windows)]
+    #[test]
+    fn a_server_that_ignores_the_stop_signal_is_ended_after_the_wait() {
+        let bench = Bench::new("ignores", Duration::from_millis(1200));
+        let stubborn = format!("{}Start-Sleep -Seconds 120\n", logged_server(&bench.dir.join("log.txt")));
+        std::fs::write(bench.dir.join("s.ps1"), stubborn).unwrap();
+        let host = bench.host();
+        wait_for(&host, "s", "standby");
+        bench.wait_ends(1);
+        let pid: u32 = bench.log().lines().next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+        let started = Instant::now();
+        while crate::process_tree::started_at(pid).is_some() {
+            assert!(started.elapsed() < GENTLE_STOP * 4, "the server is still running");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(call(&host, "echo").unwrap(), ["done"]);
+        host.shutdown();
+    }
+
+    /// 켜지다 멈춘 서버를 여럿이 기다려도 다른 서버의 호출은 바로 답한다.
+    #[test]
+    fn a_server_that_hangs_while_starting_does_not_hold_up_the_others() {
+        let bench = Bench::new("hang", Duration::from_secs(60));
+        let hang = bench.dir.join("hang.ps1");
+        std::fs::write(&hang, "Start-Sleep -Seconds 60").unwrap();
+        let mut settings = bench.settings.clone();
+        let other = server_settings_for("hang", &hang, true)["integrations"]["mcp"]["servers"][0].clone();
+        settings["integrations"]["mcp"]["servers"].as_array_mut().unwrap().push(other);
+        let manager = McpManager::from_settings_and_workspace(&settings, &bench.dir);
+        let config = manager.configs().iter().find(|c| c.name == "hang").unwrap();
+        ToolCache::new(bench.dir.join("tools")).store(&ToolCache::key(config, &bench.dir), &[json!({ "name": "echo" })]);
+        let host = bench.host_with(&settings);
+        wait_for(&host, "s", "ready");
+        wait_for(&host, "hang", "standby");
+        for _ in 0..MCP_HOST_WORKERS + 2 {
+            let host = host.clone();
+            std::thread::spawn(move || call_server(&host, "hang", "echo"));
+        }
+        wait_for(&host, "hang", "waking");
+        std::thread::sleep(Duration::from_millis(500));
+        let started = Instant::now();
+        assert_eq!(call(&host, "echo").unwrap(), ["done"]);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        host.shutdown();
+    }
+
+    #[test]
+    fn calls_made_together_start_a_resting_server_once() {
+        let bench = Bench::new("together", Duration::from_millis(1200));
+        let host = bench.host();
+        wait_for(&host, "s", "ready");
+        wait_for(&host, "s", "standby");
+        let calls: Vec<_> = (0..6).map(|_| { let host = host.clone(); std::thread::spawn(move || call(&host, "echo")) }).collect();
+        for answer in calls {
+            assert_eq!(answer.join().unwrap().unwrap(), ["done"]);
+        }
+        assert_eq!(bench.starts(), 2, "{}", bench.log());
+        host.shutdown();
+    }
+
+    /// `idleMinutes: 0` 은 쓰던 서버를 끄지 않는다. 주소가 남아 있어도 stdio 서버면 쓸 때 켠다.
+    #[test]
+    fn a_used_server_is_never_stopped_when_the_idle_time_is_zero() {
+        let mut bench = Bench::new("zero", Duration::from_millis(1200));
+        bench.settings["integrations"]["mcp"]["idleMinutes"] = json!(0);
+        bench.settings["integrations"]["mcp"]["servers"][0]["url"] = json!("http://127.0.0.1:9/mcp");
+        let host = bench.host();
+        wait_for(&host, "s", "ready");
+        wait_for(&host, "s", "standby");
+        call(&host, "echo").unwrap();
+        std::thread::sleep(Duration::from_millis(3500));
+        assert_eq!(host.snapshot()[0]["state"], "ready");
+        assert_eq!(bench.starts(), 2);
+        host.shutdown();
     }
 
     #[test]

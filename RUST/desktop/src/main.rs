@@ -30,6 +30,7 @@ mod bridge;
 mod config_file;
 mod desktop_control;
 mod mark_overlay;
+mod webview_options;
 #[cfg(target_os = "windows")]
 mod close_forward;
 
@@ -43,14 +44,13 @@ use std::time::Duration;
 
 use connect_engine::config::KeyPlace;
 use connect_engine::mcp::{McpManager, McpServerConfig};
-use connect_engine::mcp_host::McpHost;
+use connect_engine::mcp_host::{HostOptions, McpHost};
 use serde_json::Value;
 use tao::dpi::{LogicalSize, PhysicalSize, Size};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
 use tao::window::WindowBuilder;
 use wry::http::Request;
-use wry::WebViewBuilder;
 
 enum Cmd {
     Eval(String, mpsc::Sender<String>),
@@ -1691,6 +1691,11 @@ fn main() {
     }
 }
 
+/// 화면을 그래픽 카드로 그리는가. 기본은 꺼짐 — 메모리를 크게 줄이고, 이 화면에서는 속도 차이가 없다.
+fn gpu_acceleration(config_file: &str) -> bool {
+    connect_engine::config::Settings::load(&Some(config_file.into())).is_ok_and(|s| s.raw_bool("ui.gpuAcceleration", false))
+}
+
 /// WebView 만들기를 다시 시도하는 횟수 (0.3초 간격 · 약 12초).
 const WEBVIEW_ATTEMPTS: u32 = 40;
 
@@ -1749,14 +1754,16 @@ fn remove_dead_mcp_dirs(runtime: &std::path::Path) {
     }
 }
 
-/// 앱 실행과 함께 MCP 서버를 연결하고, 설정이나 작업 폴더가 바뀔 때만 다시 맞춘다.
+/// 앱 실행과 함께 MCP 서버를 준비하고(도구 목록을 아는 서버는 부를 때 켠다), 설정이나 작업 폴더가 바뀔 때만 다시 맞춘다.
 fn start_mcp_host(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
     // 시험 실행은 서버를 띄우지 않는다.
     if cfg!(test) {
         return;
     }
-    let runtime = connect_engine::session::ensure_shared_home_layout().join("runtime");
+    let data = connect_engine::session::ensure_shared_home_layout();
+    let runtime = data.join("runtime");
     remove_dead_mcp_dirs(&runtime);
+    let options = HostOptions { tool_cache: Some(data.join("mcp-tools")), busy: ctx.engine_busy.clone(), ..Default::default() };
     let dir = runtime.join(format!("mcp-host-{}", std::process::id()));
     let cell = ctx.mcp_host.clone();
     let on_change = {
@@ -1776,7 +1783,7 @@ fn start_mcp_host(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
             }
         }
     };
-    let host = match McpHost::start(dir, on_change) {
+    let host = match McpHost::start_with(dir, options, on_change) {
         Ok(host) => host,
         Err(e) => {
             eprintln!("[mcp] 호스트를 시작하지 못했습니다: {e}");
@@ -4074,7 +4081,7 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
     let proxy_nav = proxy.clone();
     let proxy_popup = proxy.clone();
     let page = PageInbox::new(ctx, proxy.clone());
-    WebViewBuilder::new()
+    webview_options::builder()
         // Desktop 전용 덧씌움 — 공용 화면 자산은 고치지 않고 overlay.js + overlay_enhancements.js + overlay_agent_manager.js 를 순차 주입한다.
         // BUG-015: about:blank(load_html) 대신 커스텀 origin 으로 서빙해 F5 새로고침 시 ready 를 안정적으로 재실행한다.
         // SEC-L02: 릴리스 빌드에서는 WebView DevTools 를 명시적으로 비활성화한다.
@@ -4117,12 +4124,16 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
     };
     // 방금 닫은 창의 WebView2 프로세스가 정리되는 동안에는 만들기가 실패한다 — 말없이 꺼지지 않고
     // 기다렸다 다시 시도한다 (BUG-006).
+    let gpu = gpu_acceleration(&ctx.config_file);
     let mut attempt = 0;
+    let mut mismatched = 0;
     let webview = loop {
+        webview_options::use_gpu(webview_options::for_attempt(gpu, mismatched));
         match build_webview() {
             Ok(webview) => break webview,
             Err(error) => {
                 attempt += 1;
+                mismatched += u32::from(webview_options::other_options_in_use(&error));
                 eprintln!("webview creation failed (attempt {attempt}): {error}");
                 if attempt >= WEBVIEW_ATTEMPTS {
                     let text = tr!("화면(WebView2)을 만들지 못했습니다.\n방금 닫은 창이 아직 정리 중이면 잠시 뒤 다시 실행하세요. 계속 실패하면 Microsoft Edge WebView2 런타임을 확인하세요.\n\n{error}", "Could not create the window content (WebView2).\nIf a window you just closed is still shutting down, start the app again in a moment. If it keeps failing, check the Microsoft Edge WebView2 Runtime.\n\n{error}");
@@ -12531,6 +12542,8 @@ mod tests {
                 "retry.maxAttempts" => serde_json::json!(connect_engine::recovery::RetryPolicy::default().max_attempts),
                 "contextStore.enabled" => serde_json::json!(connect_engine::context_store::enabled(&empty)),
                 "integrations.mcp.enabled" => serde_json::json!(connect_engine::mcp::McpManager::enabled_in(&empty)),
+                "integrations.mcp.startOnDemand" => serde_json::json!(connect_engine::mcp_host::start_on_demand(&empty)),
+                "integrations.mcp.idleMinutes" => serde_json::json!(connect_engine::mcp_host::idle_minutes(&empty)),
                 "integrations.webSearch.enabled" => serde_json::json!(connect_engine::web_search::enabled(&empty)),
                 "integrations.claudeCompat.autoLoadGlobalPlugins" => {
                     serde_json::json!(connect_engine::claude_compat::auto_load_global_claude_plugins(&empty))

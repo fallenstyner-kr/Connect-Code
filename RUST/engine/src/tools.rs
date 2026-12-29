@@ -6720,6 +6720,17 @@ pub fn kill_process_tree(pid: u32) {
     }
 }
 
+/// `pid` 가 띄운 프로세스들. 이 OS 에서 알 수 없으면 `None`.
+pub(crate) fn child_processes(pid: u32) -> Option<std::collections::HashSet<u32>> {
+    #[cfg(target_os = "windows")]
+    return Some(crate::process_tree::descendants(pid));
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) struct ChildJobGuard(isize);
 

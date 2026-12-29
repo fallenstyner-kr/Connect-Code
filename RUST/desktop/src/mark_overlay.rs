@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use tao::event_loop::EventLoopWindowTarget;
 use tao::window::{Window, WindowBuilder};
-use wry::{WebView, WebViewBuilder};
+use wry::WebView;
 
 /// 떠 있는 덧씌움 창의 `HWND` — 종료 신호 가드(`close_forward`)가 이 창에는 소유자를 붙이지 않는다.
 /// 본 창이 소유하면 앱을 최소화할 때 표시까지 숨는다.
@@ -63,7 +63,7 @@ impl MarkOverlay {
         OVERLAY.store(hwnd, Ordering::SeqCst);
         window.set_ignore_cursor_events(true).ok()?;
         // 자료는 문서보다 먼저 실린다(JSON 은 그대로 올바른 JS 값이다). 글자는 페이지가 textContent 로만 넣는다.
-        let webview = WebViewBuilder::new()
+        let webview = crate::webview_options::builder()
             .with_transparent(true)
             .with_focused(false)
             .with_devtools(false)
